@@ -62,6 +62,12 @@ const STUDY_CHART_DATA: ChartData = {
             numericValues: {},
             categoricalValues: {},
           },
+          {
+            wid: '3',
+            state: 'INITIALIZING',
+            numericValues: undefined as unknown as Record<string, number>,
+            categoricalValues: undefined as unknown as Record<string, string>,
+          },
         ],
       },
     },
@@ -116,7 +122,7 @@ describe('ParallelCoordinatesDashboard', () => {
     });
     expect(state.workUnitsService.searchWorkUnits).not.toHaveBeenCalled();
     expect(await harness.hasCanvas()).toBe(true);
-    expect(await harness.getRows()).toHaveLength(2);
+    expect(await harness.getRows()).toHaveLength(3);
 
     // Row 0 preserves 0, "", lossless >53-bit wid, and objective 0
     expect(await harness.getCellText(0, 'wid')).toBe(BIG_WID);
@@ -129,6 +135,10 @@ describe('ParallelCoordinatesDashboard', () => {
     expect(await harness.getCellText(1, 'param_lr')).toBe('—');
     expect(await harness.getCellText(1, 'param_opt')).toBe('—');
     expect(await harness.getCellText(1, 'objective')).toBe('—');
+
+    // Row 2 handles omitted/undefined parameter maps without throwing
+    expect(await harness.getCellText(2, 'param_lr')).toBe('—');
+    expect(await harness.getCellText(2, 'param_opt')).toBe('—');
   });
 
   it('shows loading bar while GetChartData is pending', async () => {
@@ -165,6 +175,6 @@ describe('ParallelCoordinatesDashboard', () => {
     await banner!.clickRetry();
     expect(await harness.getErrorBanner()).toBeNull();
     expect(await harness.hasCanvas()).toBe(true);
-    expect(await harness.getRows()).toHaveLength(2);
+    expect(await harness.getRows()).toHaveLength(3);
   });
 });

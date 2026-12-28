@@ -198,13 +198,14 @@ export class ParallelCoordinatesDashboard implements OnDestroy {
 
   protected formatParamValue(trajectory: RunTrajectory, axis: ParallelAxis): string | null {
     if (axis.categoricalValues !== undefined) {
-      if (!Object.prototype.hasOwnProperty.call(trajectory.categoricalValues, axis.parameterId))
-        return null;
-      const val = trajectory.categoricalValues[axis.parameterId];
+      const values = trajectory.categoricalValues;
+      if (!values || !Object.prototype.hasOwnProperty.call(values, axis.parameterId)) return null;
+      const val = values[axis.parameterId];
       return val === '' ? '""' : val;
     }
-    return Object.prototype.hasOwnProperty.call(trajectory.numericValues, axis.parameterId)
-      ? String(trajectory.numericValues[axis.parameterId])
+    const values = trajectory.numericValues;
+    return values && Object.prototype.hasOwnProperty.call(values, axis.parameterId)
+      ? String(values[axis.parameterId])
       : null;
   }
 
