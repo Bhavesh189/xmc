@@ -54,7 +54,7 @@ class HelmDeployer:
         self.values_file = os.path.join(self.cfg.temp_dir, "values.yaml")
 
     def _prepare_helm_chart(self) -> None:
-        """Copies chart and removes cloud-only resources incompatible with local KinD."""
+        """Copies the chart into temp_dir and prunes templates that conflict with KinD setup."""
         if os.path.exists(self.helm_dir):
             shutil.rmtree(self.helm_dir)
         shutil.copytree(
@@ -62,29 +62,15 @@ class HelmDeployer:
             self.helm_dir,
         )
 
-        # Remove templates that require GKE-specific CRDs not present in local KinD
-        for prune_target in [
-            "certs",
-            "kueue",
-            "dashboard-service",
-            "health-service",
-            "log-monitor",
-            "rod",
-            "ess/gateway.yaml",
-            "ess/httproute.yaml",
-            "ess/grpc-healthcheck-policy.yaml",
-            "ess/bootstrap-tls.yaml",
-            "ess/secretproviderclass.yaml",
-            "ess/hpa.yaml",
-            "xid/hpa.yaml",
-            "actuator/vpa.yaml",
-            "reconciler/vpa.yaml",
-        ]:
-            path = os.path.join(self.helm_dir, "templates", prune_target)
-            if os.path.isdir(path):
-                shutil.rmtree(path)
-            elif os.path.isfile(path):
-                os.remove(path)
+        # Value-gated templates (certs, gateway, VPA, log-monitor) are controlled via Helm values.
+        # Keep ess/secretproviderclass.yaml pruned because its non-CSI fallback unconditionally
+        # renders Secret/backend-oauth-secrets without key.json, colliding with the secret
+        # pre-created by KindClusterManager._create_secrets (which xid-service mounts for ADC).
+        secret_provider_template = os.path.join(
+            self.helm_dir, "templates", "ess", "secretproviderclass.yaml"
+        )
+        if os.path.isfile(secret_provider_template):
+            os.remove(secret_provider_template)
 
     def _patch_image_pull_policy(self) -> None:
         """Replaces imagePullPolicy: Always with IfNotPresent so KinD uses local images."""
@@ -152,6 +138,9 @@ xid_custom_image: "xid_service_image:latest"
 actuator_custom_image: "actuator_image:latest"
 reconciler_custom_image: "reconciler_image:latest"
 ess_custom_image: "experiment_state_server_image:latest"
+health_service_custom_image: "health_service_image:latest"
+dashboard_service_custom_image: "dashboard_service_image:latest"
+rod_custom_image: "rod_data_provider_image:latest"
 hpo_custom_image: "study_controller_image:latest"
 xmc_bridge_custom_image: "xmc_bridge_image:latest"
 postgres_migrator_custom_image: "postgres_migrator_image:latest"
@@ -167,6 +156,30 @@ essDeployment:
   hpa:
     minReplicas: 1
     maxReplicas: 1
+
+healthServiceDeployment:
+  enabled: true
+
+dashboardServiceDeployment:
+  enabled: true
+
+rodDeployment:
+  enabled: true
+
+logMonitorDeployment:
+  enabled: false
+
+gateway:
+  enabled: false
+  gke:
+    enabled: false
+
+vpa:
+  enabled: false
+
+certs:
+  validator:
+    existingSecret: "validation-secret"
 
 auth:
   disableAuthentication: false
@@ -297,6 +310,9 @@ ui:
             for deploy in [
                 "xid-service-deployment",
                 "experiment-state-server-deployment",
+                "health-service-deployment",
+                "dashboard-service-deployment",
+                "rod-data-provider-deployment",
                 "actuator-deployment",
                 "reconciler-deployment",
                 "xmc-bridge-deployment",

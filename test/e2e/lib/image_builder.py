@@ -41,6 +41,9 @@ def _get_service_specs() -> list[tuple[str, str, str]]:
     standard_services = [
         "experiment_state_server",
         "xid_service",
+        "health_service",
+        "dashboard_service",
+        "rod_data_provider",
         "actuator",
         "reconciler",
         "xmc_bridge",
