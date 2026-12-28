@@ -104,13 +104,18 @@ describe('ParallelCoordinatesDashboard', () => {
 
   it('skips GetChartData and falls back to WorkUnitsTable when feature flag is disabled', async () => {
     state.featureFlagService.isPerformanceDashboardEnabled = false;
-    bootstrap(ParallelCoordinatesDashboard, { xid: '42' });
+    const comp = bootstrap(ParallelCoordinatesDashboard, { xid: '42' });
     const harness = await getHarness(ParallelCoordinatesDashboardHarness);
 
     expect(state.dashboardService.getChartData).not.toHaveBeenCalled();
     expect(await harness.getDisabledNoticeText()).toContain('Performance dashboards are disabled');
     expect(await harness.hasWorkUnitsTableFallback()).toBe(true);
     expect(await harness.hasCanvas()).toBe(false);
+    expect(state.workUnitsService.searchWorkUnits).toHaveBeenCalledTimes(1);
+
+    comp.refresh();
+    expect(state.dashboardService.getChartData).not.toHaveBeenCalled();
+    expect(state.workUnitsService.searchWorkUnits).toHaveBeenCalledTimes(2);
   });
 
   it('fetches chart data in a single RPC and renders canvas and trajectories table', async () => {
@@ -123,22 +128,98 @@ describe('ParallelCoordinatesDashboard', () => {
     expect(state.workUnitsService.searchWorkUnits).not.toHaveBeenCalled();
     expect(await harness.hasCanvas()).toBe(true);
     expect(await harness.getRows()).toHaveLength(3);
+    expect(await harness.getHeaderTexts()).toEqual([
+      'WID',
+      'Status',
+      'lr',
+      'opt',
+      'loss',
+      'Created',
+      'Completed',
+    ]);
 
-    // Row 0 preserves 0, "", lossless >53-bit wid, and objective 0
+    // Row 0 preserves 0, "", lossless >53-bit wid, objective 0, and timestamps
     expect(await harness.getCellText(0, 'wid')).toBe(BIG_WID);
     expect(await harness.getWidLinkHref(0)).toBe(`/experiments/42/workUnits/${BIG_WID}`);
     expect(await harness.getCellText(0, 'param_lr')).toBe('0');
     expect(await harness.getCellText(0, 'param_opt')).toBe('""');
     expect(await harness.getCellText(0, 'objective')).toBe('0');
+    expect(await harness.getCellText(0, 'created')).toMatch(/\d/);
+    expect(await harness.getCellText(0, 'completed')).toMatch(/\d/);
 
-    // Row 1 distinguishes absent values with em-dash
+    // Row 1 distinguishes absent values and missing completeTime with em-dash
     expect(await harness.getCellText(1, 'param_lr')).toBe('—');
     expect(await harness.getCellText(1, 'param_opt')).toBe('—');
     expect(await harness.getCellText(1, 'objective')).toBe('—');
+    expect(await harness.getCellText(1, 'created')).toMatch(/\d/);
+    expect(await harness.getCellText(1, 'completed')).toBe('—');
 
-    // Row 2 handles omitted/undefined parameter maps without throwing
+    // Row 2 handles omitted/undefined parameter maps and timestamps without throwing
     expect(await harness.getCellText(2, 'param_lr')).toBe('—');
     expect(await harness.getCellText(2, 'param_opt')).toBe('—');
+    expect(await harness.getCellText(2, 'created')).toBe('—');
+    expect(await harness.getCellText(2, 'completed')).toBe('—');
+  });
+
+  it('renders empty-study state when trajectories is empty', async () => {
+    const emptyTrajectoriesData: ChartData = {
+      ...STUDY_CHART_DATA,
+      plotsData: [
+        {
+          ...STUDY_CHART_DATA.plotsData![0],
+          parallelCoordinatesData: {
+            ...STUDY_CHART_DATA.plotsData![0].parallelCoordinatesData!,
+            trajectories: [],
+          },
+        },
+      ],
+    };
+    state.dashboardService.getChartData.mockReturnValue(of(emptyTrajectoriesData));
+    bootstrap(ParallelCoordinatesDashboard, { xid: '42' });
+    const harness = await getHarness(ParallelCoordinatesDashboardHarness);
+
+    expect(await harness.hasCanvas()).toBe(true);
+    expect(await harness.getRows()).toHaveLength(0);
+    expect(await harness.getNoDataMessage()).toBe('No trials recorded for this study yet.');
+  });
+
+  it('omits objective column when objective is undefined', async () => {
+    const withoutObjectiveData: ChartData = {
+      ...STUDY_CHART_DATA,
+      plotsData: [
+        {
+          ...STUDY_CHART_DATA.plotsData![0],
+          parallelCoordinatesData: {
+            ...STUDY_CHART_DATA.plotsData![0].parallelCoordinatesData!,
+            objective: undefined,
+          },
+        },
+      ],
+    };
+    state.dashboardService.getChartData.mockReturnValue(of(withoutObjectiveData));
+    bootstrap(ParallelCoordinatesDashboard, { xid: '42' });
+    const harness = await getHarness(ParallelCoordinatesDashboardHarness);
+
+    expect(await harness.getHeaderTexts()).toEqual([
+      'WID',
+      'Status',
+      'lr',
+      'opt',
+      'Created',
+      'Completed',
+    ]);
+  });
+
+  it('falls back to WorkUnitsTable with retryable notice when plotsData is empty', async () => {
+    state.dashboardService.getChartData.mockReturnValue(of({ plotsData: [] }));
+    bootstrap(ParallelCoordinatesDashboard, { xid: '42' });
+    const harness = await getHarness(ParallelCoordinatesDashboardHarness);
+
+    const banner = await harness.getErrorBanner();
+    expect(banner).not.toBeNull();
+    expect(await banner!.getMessage()).toContain('Parallel coordinates data is unavailable');
+    expect(await harness.hasWorkUnitsTableFallback()).toBe(true);
+    expect(await harness.hasCanvas()).toBe(false);
   });
 
   it('shows loading bar while GetChartData is pending', async () => {
@@ -176,5 +257,22 @@ describe('ParallelCoordinatesDashboard', () => {
     expect(await harness.getErrorBanner()).toBeNull();
     expect(await harness.hasCanvas()).toBe(true);
     expect(await harness.getRows()).toHaveLength(3);
+  });
+
+  it('keeps fallback WorkUnitsTable mounted and refreshes it during pending error retry', async () => {
+    state.dashboardService.getChartData
+      .mockReturnValueOnce(throwError(() => ({ status: 404 })))
+      .mockReturnValueOnce(NEVER);
+    const comp = bootstrap(ParallelCoordinatesDashboard, { xid: '42' });
+    const harness = await getHarness(ParallelCoordinatesDashboardHarness);
+
+    expect(await harness.hasWorkUnitsTableFallback()).toBe(true);
+    expect(state.workUnitsService.searchWorkUnits).toHaveBeenCalledTimes(1);
+
+    comp.refresh();
+    expect(await harness.hasLoadingBar()).toBe(true);
+    expect(await harness.getErrorBanner()).not.toBeNull();
+    expect(await harness.hasWorkUnitsTableFallback()).toBe(true);
+    expect(state.workUnitsService.searchWorkUnits).toHaveBeenCalledTimes(2);
   });
 });

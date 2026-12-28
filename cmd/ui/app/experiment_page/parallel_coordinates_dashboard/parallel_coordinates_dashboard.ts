@@ -38,6 +38,7 @@ import { ErrorBannerComponent } from 'app/common/components/error_banner/error_b
 import { LoadingBar } from 'app/common/components/loading_bar/loading_bar';
 import { StatusChip, StatusOption } from 'app/common/components/status_chip/status_chip';
 import {
+  ChartData,
   ParallelAxis,
   ParallelCoordinatesData,
   PlotType,
@@ -133,6 +134,7 @@ const TRAJECTORY_STATUS_MAP: Readonly<Record<TrajectoryWorkUnitState, StatusOpti
 export class ParallelCoordinatesDashboard implements OnDestroy {
   readonly xid = input.required<string>();
   readonly chartCanvas = viewChild<ElementRef<HTMLDivElement>>('chartCanvas');
+  private readonly fallbackWorkUnitsTable = viewChild(WorkUnitsTable);
 
   private readonly dashboardService = inject(DashboardService);
   private readonly featureFlagService = inject(FeatureFlagService);
@@ -152,13 +154,9 @@ export class ParallelCoordinatesDashboard implements OnDestroy {
     ),
   );
 
-  protected readonly parallelData = computed<ParallelCoordinatesData | undefined>(() => {
-    const plots = this.chartData()?.plotsData ?? [];
-    const plot =
-      plots.find((p) => p.type === PlotType.PARALLEL_COORDINATES || p.parallelCoordinatesData) ??
-      plots[0];
-    return plot?.parallelCoordinatesData ?? plot?.content?.parallelCoordinatesData;
-  });
+  protected readonly parallelData = computed<ParallelCoordinatesData | undefined>(() =>
+    extractParallelData(this.chartData()),
+  );
 
   protected readonly axes = computed<readonly ParallelAxis[]>(
     () => this.parallelData()?.axes ?? [],
@@ -189,7 +187,10 @@ export class ParallelCoordinatesDashboard implements OnDestroy {
   }
 
   refresh(): void {
-    if (this.isDashboardEnabled) this.refreshTrigger$.next();
+    this.fallbackWorkUnitsTable()?.refresh();
+    if (this.isDashboardEnabled) {
+      this.refreshTrigger$.next();
+    }
   }
 
   protected getStatusOption(state: TrajectoryWorkUnitState): StatusOption {
@@ -215,9 +216,15 @@ export class ParallelCoordinatesDashboard implements OnDestroy {
       return of(undefined);
     }
     this.isLoading.set(true);
-    this.fallbackNotice.set(null);
     return this.dashboardService.getChartData({ name: buildStudyChartName(xid) }).pipe(
-      tap(() => this.isLoading.set(false)),
+      tap((data) => {
+        this.isLoading.set(false);
+        this.fallbackNotice.set(
+          extractParallelData(data)
+            ? null
+            : 'Parallel coordinates data is unavailable for this study. Showing work units table.',
+        );
+      }),
       catchError((err: { status?: number; message?: string }) => {
         this.isLoading.set(false);
         this.fallbackNotice.set(
@@ -260,4 +267,12 @@ export class ParallelCoordinatesDashboard implements OnDestroy {
     this.chartInstance = undefined;
     this.lastWidth = 0;
   }
+}
+
+function extractParallelData(data?: ChartData): ParallelCoordinatesData | undefined {
+  const plots = data?.plotsData ?? [];
+  const plot =
+    plots.find((p) => p.type === PlotType.PARALLEL_COORDINATES || p.parallelCoordinatesData) ??
+    plots[0];
+  return plot?.parallelCoordinatesData ?? plot?.content?.parallelCoordinatesData;
 }

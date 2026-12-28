@@ -33,6 +33,7 @@ export class ParallelCoordinatesDashboardHarness extends ComponentHarness {
   private readonly _table = this.locatorForOptional(
     MatTableHarness.with({ selector: '.trajectories-table' }),
   );
+  private readonly _noDataCell = this.locatorForOptional('.no-trajectories-cell');
   private readonly _workUnitsTable = this.locatorForOptional(WorkUnitsTableHarness);
 
   async hasLoadingBar(): Promise<boolean> {
@@ -59,6 +60,20 @@ export class ParallelCoordinatesDashboardHarness extends ComponentHarness {
   async getRows(): Promise<MatRowHarness[]> {
     const table = await this._table();
     return table ? table.getRows() : [];
+  }
+
+  async getHeaderTexts(): Promise<string[]> {
+    const table = await this._table();
+    if (!table) return [];
+    const headerRows = await table.getHeaderRows();
+    if (!headerRows[0]) return [];
+    const cells = await headerRows[0].getCells();
+    return Promise.all(cells.map(async (c) => (await c.getText()).trim()));
+  }
+
+  async getNoDataMessage(): Promise<string | null> {
+    const cell = await this._noDataCell();
+    return cell ? (await cell.text()).trim() : null;
   }
 
   async getCellText(rowIndex: number, columnName: string): Promise<string | null> {

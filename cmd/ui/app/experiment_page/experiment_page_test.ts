@@ -21,6 +21,7 @@ import { ConfirmDialogService } from 'app/common/components/confirmation_dialog/
 import { Experiment } from 'app/protos/experiment_state_server';
 import { ArtifactService } from 'app/service/artifact_service';
 import { AUTO_REFRESH_INTERVAL_MS, DEFAULT_REFRESH_INTERVAL_MS } from 'app/service/constants';
+import { PlotType } from 'app/service/dashboard_models';
 import { DashboardService } from 'app/service/dashboard_service';
 import { ExperimentService } from 'app/service/experiment_service';
 import { FeatureFlagService } from 'app/service/feature_flag_service';
@@ -90,7 +91,17 @@ describe('ExperimentPage Component', () => {
     workUnitsService.searchWorkUnits.mockReturnValue(of({ workUnits: [] }));
     artifactService.listArtifacts.mockReturnValue(of({ artifacts: [] }));
     statusMessageService.listStatusMessages.mockReturnValue(of({ statusMessages: [] }));
-    dashboardService.getChartData.mockReturnValue(of({ plotsData: [] }));
+    dashboardService.getChartData.mockReturnValue(
+      of({
+        plotsData: [
+          {
+            plotId: 'parallel',
+            type: PlotType.PARALLEL_COORDINATES,
+            parallelCoordinatesData: { axes: [], trajectories: [] },
+          },
+        ],
+      }),
+    );
 
     const paramMap = new BehaviorSubject<ParamMap>(convertToParamMap({ xid: '123' }));
     const mockActivatedRoute = {
@@ -291,19 +302,21 @@ describe('ExperimentPage Component', () => {
     });
   });
 
-  it('should render WorkUnitsTable for STANDARD experiments and ParallelCoordinatesDashboard for STUDY', async () => {
+  it('should render WorkUnitsTable for STANDARD experiments', async () => {
     bootstrap(ExperimentPage);
-    const standardHarness = await getHarness(ExperimentPageHarness);
-    expect(await standardHarness.hasWorkUnitsTable()).toBe(true);
-    expect(await standardHarness.hasParallelCoordinatesDashboard()).toBe(false);
+    const harness = await getHarness(ExperimentPageHarness);
+    expect(await harness.hasWorkUnitsTable()).toBe(true);
+    expect(await harness.hasParallelCoordinatesDashboard()).toBe(false);
+  });
 
+  it('should render ParallelCoordinatesDashboard for STUDY experiments and forward refresh', async () => {
     state.experimentService.getExperiment.mockReturnValue(
       of({ ...MOCK_EXPERIMENT, experimentType: 'STUDY' }),
     );
     const comp = bootstrap(ExperimentPage);
-    const studyHarness = await getHarness(ExperimentPageHarness);
-    expect(await studyHarness.hasParallelCoordinatesDashboard()).toBe(true);
-    expect(await studyHarness.hasWorkUnitsTable()).toBe(false);
+    const harness = await getHarness(ExperimentPageHarness);
+    expect(await harness.hasParallelCoordinatesDashboard()).toBe(true);
+    expect(await harness.hasWorkUnitsTable()).toBe(false);
 
     comp.refresh();
     expect(state.dashboardService.getChartData).toHaveBeenCalledTimes(2);

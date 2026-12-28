@@ -25,7 +25,7 @@ limitations under the License.
   <xmc-work-units-table [xid]="xid()" />
 } @else {
   @if (isLoading()) {
-    <xmc-loading-bar [isRefreshing]="!!parallelData()" />
+    <xmc-loading-bar [isRefreshing]="!!parallelData() || !!fallbackNotice()" />
   }
   @if (fallbackNotice(); as notice) {
     <div class="fallback-container">
