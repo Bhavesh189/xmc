@@ -30,6 +30,7 @@ import (
 
 	"cloud.google.com/go/longrunning/autogen/longrunningpb"
 	"github.com/google/go-cmp/cmp"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -39,6 +40,7 @@ import (
 	"google.golang.org/protobuf/testing/protocmp"
 	emptypb "google.golang.org/protobuf/types/known/emptypb"
 	"google.golang.org/protobuf/types/known/structpb"
+	"google.golang.org/protobuf/types/known/timestamppb"
 	spb "xmanager_cloud/api/protos/experiment"
 	taskpb "xmanager_cloud/api/protos/task_queue"
 	"xmanager_cloud/cmd/study_controller/essclient"
@@ -46,6 +48,7 @@ import (
 	"xmanager_cloud/internal/logging"
 	"xmanager_cloud/internal/redislock"
 	"xmanager_cloud/internal/task_queue_redis/redisclient"
+	"xmanager_cloud/pkg/metricsquery"
 	"xmanager_cloud/pkg/study"
 	"xmanager_cloud/pkg/study/vizier"
 	"xmanager_cloud/pkg/study/vizierpb"
@@ -255,17 +258,43 @@ func (f *fakeStudyEngine) CompleteTrial(ctx context.Context, params study.Comple
 	return f.completeErr
 }
 
+type fakeObjectiveMetricsReader struct {
+	mu     sync.Mutex
+	values []metricsquery.WorkUnitMetricValue
+	err    error
+	calls  int
+}
+
+func (f *fakeObjectiveMetricsReader) QueryLatestByWorkUnit(context.Context, int64, string) ([]metricsquery.WorkUnitMetricValue, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls++
+	return f.values, f.err
+}
+
+func defaultTestMetrics() *fakeObjectiveMetricsReader {
+	vals := make([]metricsquery.WorkUnitMetricValue, 20)
+	for i := range vals {
+		vals[i] = metricsquery.WorkUnitMetricValue{WorkUnitID: int64(i + 1), Value: 0.75, Step: 10}
+	}
+	return &fakeObjectiveMetricsReader{values: vals}
+}
+
 func TestNewESSReconciler_RejectsNilDependencies(t *testing.T) {
 	t.Parallel()
 	sched := redisclient.NewFakeClient()
-	if _, err := NewESSReconciler(nil, &fakeStudyEngine{}, sched); err == nil {
-		t.Fatal("NewESSReconciler(nil, engine, sched) error = nil, want error")
+	metrics := defaultTestMetrics()
+	if _, err := NewESSReconciler(nil, &fakeStudyEngine{}, sched, metrics); err == nil {
+		t.Fatal("NewESSReconciler(nil, engine, sched, metrics) error = nil, want error")
 	}
-	if _, err := NewESSReconciler(&fakeExperimentReader{}, nil, sched); err == nil {
-		t.Fatal("NewESSReconciler(reader, nil, sched) error = nil, want error")
+	if _, err := NewESSReconciler(&fakeExperimentReader{}, nil, sched, metrics); err == nil {
+		t.Fatal("NewESSReconciler(reader, nil, sched, metrics) error = nil, want error")
 	}
-	if _, err := NewESSReconciler(&fakeExperimentReader{}, &fakeStudyEngine{}, nil); err == nil {
-		t.Fatal("NewESSReconciler(reader, engine, nil) error = nil, want error")
+	if _, err := NewESSReconciler(&fakeExperimentReader{}, &fakeStudyEngine{}, nil, metrics); err == nil {
+		t.Fatal("NewESSReconciler(reader, engine, nil, metrics) error = nil, want error")
+	}
+	if _, err := NewESSReconciler(&fakeExperimentReader{}, &fakeStudyEngine{}, sched, nil); err == nil {
+		t.Fatal("NewESSReconciler(reader, engine, sched, nil) error = nil, want error")
 	}
 }
 
@@ -435,7 +464,7 @@ func TestESSReconciler_GateMatrix(t *testing.T) {
 					scheduledBeforeCreate = sched.AddDelayedMessageCalls > 0
 				},
 			}
-			reconcile, err := NewESSReconciler(reader, engine, sched)
+			reconcile, err := NewESSReconciler(reader, engine, sched, defaultTestMetrics())
 			if err != nil {
 				t.Fatalf("NewESSReconciler() error = %v", err)
 			}
@@ -519,7 +548,7 @@ func TestESSReconciler_GateMatrix(t *testing.T) {
 		reader := &fakeExperimentReader{err: essErr}
 		sched := redisclient.NewFakeClient()
 		sched.AddDelayedMessageError = schedErr
-		reconcile, err := NewESSReconciler(reader, &fakeStudyEngine{}, sched)
+		reconcile, err := NewESSReconciler(reader, &fakeStudyEngine{}, sched, defaultTestMetrics())
 		if err != nil {
 			t.Fatalf("NewESSReconciler() error = %v", err)
 		}
@@ -548,7 +577,7 @@ func TestESSReconciler_GateMatrix(t *testing.T) {
 				var events []string
 				recSched := &recordingScheduler{inner: sched, onAdd: func() { events = append(events, "schedule") }}
 				lease := &hookLease{onRelease: func() { events = append(events, "release") }}
-				reconcile, err := NewESSReconciler(reader, &fakeStudyEngine{}, recSched)
+				reconcile, err := NewESSReconciler(reader, &fakeStudyEngine{}, recSched, defaultTestMetrics())
 				if err != nil {
 					t.Fatalf("NewESSReconciler() error = %v", err)
 				}
@@ -590,7 +619,7 @@ func TestESSReconciler_GateMatrix(t *testing.T) {
 				if tc.prePending {
 					sched.DelayedMessages["42"] = redisclient.FakeDelayedMessage{Data: `{"experiment":"experiments/42"}`, Delay: 10 * time.Second, DedupKey: "42"}
 				}
-				reconcile, err := NewESSReconciler(reader, &fakeStudyEngine{}, sched)
+				reconcile, err := NewESSReconciler(reader, &fakeStudyEngine{}, sched, defaultTestMetrics())
 				if err != nil {
 					t.Fatalf("NewESSReconciler() error = %v", err)
 				}
@@ -612,7 +641,7 @@ func TestESSReconciler_GateMatrix(t *testing.T) {
 		sched := redisclient.NewFakeClient()
 		sched.AddDelayedMessageError = errors.New("transient pre-arm error")
 		engine := &fakeStudyEngine{}
-		reconcile, err := NewESSReconciler(reader, engine, sched)
+		reconcile, err := NewESSReconciler(reader, engine, sched, defaultTestMetrics())
 		if err != nil {
 			t.Fatalf("NewESSReconciler() error = %v", err)
 		}
@@ -664,7 +693,7 @@ func TestESSReconciler_GateMatrix(t *testing.T) {
 					contendedRes = contendedH.HandleTask(context.Background(), "worker-2", `{"experiment":"experiments/42"}`)
 				},
 			}
-			reconcile, err := NewESSReconciler(reader, engine, recSched)
+			reconcile, err := NewESSReconciler(reader, engine, recSched, defaultTestMetrics())
 			if err != nil {
 				t.Fatalf("NewESSReconciler() error = %v", err)
 			}
@@ -708,7 +737,7 @@ func TestESSReconciler_GateMatrix(t *testing.T) {
 					err:      tc.createErr,
 					onCreate: func() { sched.AddDelayedMessageError = rearmErr },
 				}
-				reconcile, err := NewESSReconciler(reader, engine, sched)
+				reconcile, err := NewESSReconciler(reader, engine, sched, defaultTestMetrics())
 				if err != nil {
 					t.Fatalf("NewESSReconciler() error = %v", err)
 				}
@@ -734,7 +763,7 @@ func TestESSReconciler_GateMatrix(t *testing.T) {
 			err:      fmt.Errorf("%w: SECRET_PAYLOAD", study.ErrInvalidStudyConfig),
 			onCreate: cancel,
 		}
-		reconcile, err := NewESSReconciler(reader, engine, sched)
+		reconcile, err := NewESSReconciler(reader, engine, sched, defaultTestMetrics())
 		if err != nil {
 			t.Fatalf("NewESSReconciler() error = %v", err)
 		}
@@ -759,7 +788,7 @@ func TestESSReconciler_GateMatrix(t *testing.T) {
 		reader := &fakeExperimentReader{exp: activeStudy}
 		engine := &fakeStudyEngine{}
 		sched := redisclient.NewFakeClient()
-		reconcile, err := NewESSReconciler(reader, engine, sched)
+		reconcile, err := NewESSReconciler(reader, engine, sched, defaultTestMetrics())
 		if err != nil {
 			t.Fatalf("NewESSReconciler() error = %v", err)
 		}
@@ -778,10 +807,16 @@ func TestESSReconciler_GateMatrix(t *testing.T) {
 
 func makeWorkUnitsWithStates(states ...spb.WorkUnitStatus_WorkUnitState) []*spb.WorkUnit {
 	wus := make([]*spb.WorkUnit, 0, len(states))
+	completedAt := timestamppb.New(time.Now().Add(-time.Minute))
 	for i, st := range states {
+		exec := &spb.WorkUnitExecution{Status: &spb.WorkUnitStatus{State: st}}
+		if st == spb.WorkUnitStatus_COMPLETED {
+			exec.CompleteTime = completedAt
+		}
 		wus = append(wus, &spb.WorkUnit{
+			Name:                     fmt.Sprintf("experiments/42/workUnits/%d", i+1),
 			TrialId:                  fmt.Sprintf("existing-%d", i+1),
-			CurrentWorkUnitExecution: &spb.WorkUnitExecution{Status: &spb.WorkUnitStatus{State: st}},
+			CurrentWorkUnitExecution: exec,
 		})
 	}
 	return wus
@@ -834,7 +869,7 @@ func TestESSReconciler_TrialDispatch(t *testing.T) {
 				engine := &fakeStudyEngine{
 					suggestions: []study.TrialSuggestion{{TrialID: "suggested-1"}},
 				}
-				reconcile, err := NewESSReconciler(reader, engine, redisclient.NewFakeClient())
+				reconcile, err := NewESSReconciler(reader, engine, redisclient.NewFakeClient(), defaultTestMetrics())
 				if err != nil {
 					t.Fatalf("NewESSReconciler() = %v", err)
 				}
@@ -881,7 +916,7 @@ func TestESSReconciler_TrialDispatch(t *testing.T) {
 				{TrialID: "t-2", Parameters: srcParams},
 			},
 		}
-		reconcile, err := NewESSReconciler(reader, engine, redisclient.NewFakeClient())
+		reconcile, err := NewESSReconciler(reader, engine, redisclient.NewFakeClient(), defaultTestMetrics())
 		if err != nil {
 			t.Fatalf("NewESSReconciler() = %v", err)
 		}
@@ -925,7 +960,7 @@ func TestESSReconciler_TrialDispatch(t *testing.T) {
 		engine := &fakeStudyEngine{
 			suggestions: []study.TrialSuggestion{{TrialID: "t-1", Parameters: &structpb.Struct{}}},
 		}
-		reconcile, _ := NewESSReconciler(reader, engine, redisclient.NewFakeClient())
+		reconcile, _ := NewESSReconciler(reader, engine, redisclient.NewFakeClient(), defaultTestMetrics())
 
 		if delay, err := reconcile(context.Background(), 42); err == nil || delay != defaultReconcileTickDelay {
 			t.Fatalf("first reconcile() = (%v, %v), want (%v, err)", delay, err, defaultReconcileTickDelay)
@@ -972,7 +1007,7 @@ func TestESSReconciler_TrialDispatch(t *testing.T) {
 				completeFn:      tc.completeFn,
 				suggestErr:      tc.suggestErr,
 			}
-			reconcile, _ := NewESSReconciler(reader, engine, redisclient.NewFakeClient())
+			reconcile, _ := NewESSReconciler(reader, engine, redisclient.NewFakeClient(), defaultTestMetrics())
 			delay, err := reconcile(context.Background(), 42)
 			if err == nil || delay != defaultReconcileTickDelay || errors.Is(err, study.ErrInvalidStudyConfig) {
 				t.Fatalf("%s: reconcile() = (%v, %v), want retryable non-ErrInvalidStudyConfig", tc.name, delay, err)
@@ -989,32 +1024,41 @@ func TestESSReconciler_TrialDispatch(t *testing.T) {
 	t.Run("reports newly terminal trials before SuggestTrials and skips non-terminal or already-reported WUs", func(t *testing.T) {
 		t.Parallel()
 		const studyName = "owners/xmc/studies/study-42"
-		wuWithState := func(trialID string, st spb.WorkUnitStatus_WorkUnitState) *spb.WorkUnit {
+		completedAt := timestamppb.New(time.Now().Add(-time.Minute))
+		wuWithState := func(wid int64, trialID string, st spb.WorkUnitStatus_WorkUnitState) *spb.WorkUnit {
+			exec := &spb.WorkUnitExecution{Status: &spb.WorkUnitStatus{State: st}}
+			if st == spb.WorkUnitStatus_COMPLETED {
+				exec.CompleteTime = completedAt
+			}
 			return &spb.WorkUnit{
+				Name:                     fmt.Sprintf("experiments/42/workUnits/%d", wid),
 				TrialId:                  trialID,
-				CurrentWorkUnitExecution: &spb.WorkUnitExecution{Status: &spb.WorkUnitStatus{State: st}},
+				CurrentWorkUnitExecution: exec,
 			}
 		}
 		reader := &fakeExperimentReader{
 			exp: makeActiveStudy(6, 20),
 			workUnits: []*spb.WorkUnit{
 				nil,
-				wuWithState("", spb.WorkUnitStatus_COMPLETED),
-				wuWithState("t-unspec", spb.WorkUnitStatus_WORK_UNIT_STATE_UNSPECIFIED),
-				wuWithState("t-sched", spb.WorkUnitStatus_SCHEDULING),
-				wuWithState("t-run", spb.WorkUnitStatus_RUNNING),
-				wuWithState("t-stopping", spb.WorkUnitStatus_STOPPING),
-				wuWithState("t-already", spb.WorkUnitStatus_COMPLETED),
-				wuWithState("t-comp", spb.WorkUnitStatus_COMPLETED),
-				wuWithState("t-comp", spb.WorkUnitStatus_COMPLETED),
-				wuWithState("t-fail", spb.WorkUnitStatus_FAILED),
-				wuWithState("t-stop", spb.WorkUnitStatus_STOPPED),
+				wuWithState(1, "", spb.WorkUnitStatus_COMPLETED),
+				wuWithState(2, "t-unspec", spb.WorkUnitStatus_WORK_UNIT_STATE_UNSPECIFIED),
+				wuWithState(3, "t-sched", spb.WorkUnitStatus_SCHEDULING),
+				wuWithState(4, "t-run", spb.WorkUnitStatus_RUNNING),
+				wuWithState(5, "t-stopping", spb.WorkUnitStatus_STOPPING),
+				wuWithState(6, "t-already", spb.WorkUnitStatus_COMPLETED),
+				wuWithState(7, "t-comp", spb.WorkUnitStatus_COMPLETED),
+				wuWithState(8, "t-comp", spb.WorkUnitStatus_COMPLETED),
+				wuWithState(9, "t-fail", spb.WorkUnitStatus_FAILED),
+				wuWithState(10, "t-stop", spb.WorkUnitStatus_STOPPED),
 			},
 		}
 		engine := &fakeStudyEngine{
 			terminalTrialIDs: map[string]bool{"t-already": true},
 		}
-		reconcile, err := NewESSReconciler(reader, engine, redisclient.NewFakeClient())
+		metrics := &fakeObjectiveMetricsReader{
+			values: []metricsquery.WorkUnitMetricValue{{WorkUnitID: 7, Value: 0.91, Step: 25}},
+		}
+		reconcile, err := NewESSReconciler(reader, engine, redisclient.NewFakeClient(), metrics)
 		if err != nil {
 			t.Fatalf("NewESSReconciler() = %v", err)
 		}
@@ -1022,7 +1066,7 @@ func TestESSReconciler_TrialDispatch(t *testing.T) {
 			t.Fatalf("reconcile() = (%v, %v), want (%v, nil)", delay, err, defaultReconcileTickDelay)
 		}
 		wantCompletes := []study.CompleteTrialParams{
-			{StudyName: studyName, TrialID: "t-comp", MetricID: "accuracy"},
+			{StudyName: studyName, TrialID: "t-comp", MetricID: "accuracy", Value: 0.91, Step: 25},
 			{StudyName: studyName, TrialID: "t-fail", Infeasible: true, InfeasibleReason: "work unit failed"},
 			{StudyName: studyName, TrialID: "t-stop", Infeasible: true, InfeasibleReason: "work unit stopped"},
 		}
@@ -1044,7 +1088,7 @@ func TestESSReconciler_TrialDispatch(t *testing.T) {
 			workUnits: makeWorkUnitsWithStates(spb.WorkUnitStatus_COMPLETED, spb.WorkUnitStatus_FAILED),
 		}
 		engine := &fakeStudyEngine{}
-		reconcile, err := NewESSReconciler(reader, engine, redisclient.NewFakeClient())
+		reconcile, err := NewESSReconciler(reader, engine, redisclient.NewFakeClient(), defaultTestMetrics())
 		if err != nil {
 			t.Fatalf("NewESSReconciler() = %v", err)
 		}
@@ -1073,12 +1117,24 @@ func studyExperiment(active spb.ExperimentStatus_ActiveState, launch spb.Experim
 }
 
 func makeTrialWU(trialID string, st spb.WorkUnitStatus_WorkUnitState) *spb.WorkUnit {
-	return &spb.WorkUnit{TrialId: trialID, CurrentWorkUnitExecution: &spb.WorkUnitExecution{Status: &spb.WorkUnitStatus{State: st}}}
+	wid := int64(1)
+	if n, err := strconv.ParseInt(strings.TrimPrefix(trialID, "t-"), 10, 64); err == nil && n > 0 {
+		wid = n
+	}
+	exec := &spb.WorkUnitExecution{Status: &spb.WorkUnitStatus{State: st}}
+	if st == spb.WorkUnitStatus_COMPLETED {
+		exec.CompleteTime = timestamppb.New(time.Now().Add(-time.Minute))
+	}
+	return &spb.WorkUnit{
+		Name:                     fmt.Sprintf("experiments/42/workUnits/%d", wid),
+		TrialId:                  trialID,
+		CurrentWorkUnitExecution: exec,
+	}
 }
 
 func mustReconcileHandler(t *testing.T, reader ExperimentReader, engine study.StudyEngine, sched StudyReconcileScheduler, lease Lease) *Handler {
 	t.Helper()
-	reconcile, err := NewESSReconciler(reader, engine, sched)
+	reconcile, err := NewESSReconciler(reader, engine, sched, defaultTestMetrics())
 	if err != nil {
 		t.Fatalf("NewESSReconciler() = %v", err)
 	}
@@ -1111,6 +1167,7 @@ type flakyVizierServer struct {
 	ambiguousOnce bool
 	trials        map[string]vizierpb.Trial_State
 	getTrialCalls []string
+	completeCalls int
 	suggestCalls  int
 }
 
@@ -1125,6 +1182,7 @@ func (s *flakyVizierServer) ListTrials(context.Context, *vizierpb.ListTrialsRequ
 func (s *flakyVizierServer) CompleteTrial(_ context.Context, req *vizierpb.CompleteTrialRequest) (*vizierpb.Trial, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.completeCalls++
 	id := req.GetName()[strings.LastIndex(req.GetName(), "/")+1:]
 	if _, already := s.trials[id]; already {
 		return nil, status.Error(codes.FailedPrecondition, "trial already terminal")
@@ -1147,7 +1205,7 @@ func (s *flakyVizierServer) GetTrial(_ context.Context, req *vizierpb.GetTrialRe
 	id := req.GetName()[strings.LastIndex(req.GetName(), "/")+1:]
 	st, ok := s.trials[id]
 	if !ok {
-		return nil, status.Error(codes.NotFound, "trial not found")
+		st = vizierpb.Trial_ACTIVE
 	}
 	return &vizierpb.Trial{Name: req.GetName(), Id: id, State: st}, nil
 }
@@ -1235,7 +1293,7 @@ func TestESSReconciler_LastTrialDelivery(t *testing.T) {
 		if res := h.HandleTask(context.Background(), "worker-1", `{"experiment":"experiments/42"}`); !res.WasRunSuccessful || res.ShouldBeRetried {
 			t.Fatalf("finalization tick HandleTask() = %+v, want success", res)
 		}
-		wantCompletes := []study.CompleteTrialParams{{StudyName: "owners/xmc/studies/study-42", TrialID: "t-2", MetricID: "accuracy"}}
+		wantCompletes := []study.CompleteTrialParams{{StudyName: "owners/xmc/studies/study-42", TrialID: "t-2", MetricID: "accuracy", Value: 0.75, Step: 10}}
 		if diff := cmp.Diff(wantCompletes, engine.completeCalls); diff != "" {
 			t.Fatalf("finalization completeCalls mismatch (-want +got):\n%s", diff)
 		}
@@ -1286,8 +1344,8 @@ func TestESSReconciler_LastTrialDelivery(t *testing.T) {
 			t.Fatalf("HandleTask() = %+v, want success", res)
 		}
 		wantCompletes := []study.CompleteTrialParams{
-			{StudyName: "owners/xmc/studies/study-42", TrialID: "t-1", MetricID: "accuracy"},
-			{StudyName: "owners/xmc/studies/study-42", TrialID: "t-2", MetricID: "accuracy"},
+			{StudyName: "owners/xmc/studies/study-42", TrialID: "t-1", MetricID: "accuracy", Value: 0.75, Step: 10},
+			{StudyName: "owners/xmc/studies/study-42", TrialID: "t-2", MetricID: "accuracy", Value: 0.75, Step: 10},
 		}
 		if listCalls != 2 || len(sched.DelayedMessages) != 0 {
 			t.Fatalf("listCalls=%d delayed=%v, want 2 and empty", listCalls, sched.DelayedMessages)
@@ -1335,7 +1393,7 @@ func TestESSReconciler_LastTrialDelivery(t *testing.T) {
 			t.Fatalf("tick 1 completeFinal=%v delay=%v, want none and %v", reader.completeFinalCalls, sched.DelayedMessages["42"].Delay, defaultLeaseTTL+5*time.Second)
 		}
 
-		// Tick 2: retry hits FailedPrecondition -> GetTrial confirms SUCCEEDED/INFEASIBLE -> CompleteStudyFinalization + cancel tick.
+		// Tick 2: retry checks GetTrial first, sees SUCCEEDED/INFEASIBLE without calling CompleteTrial again -> CompleteStudyFinalization + cancel tick.
 		flakyViz.ambiguousOnce = false
 		h2 := mustReconcileHandler(t, reader, engine, sched, nil)
 		if res := h2.HandleTask(context.Background(), "worker-2", `{"experiment":"experiments/42"}`); !res.WasRunSuccessful || res.ShouldBeRetried {
@@ -1344,8 +1402,8 @@ func TestESSReconciler_LastTrialDelivery(t *testing.T) {
 		if diff := cmp.Diff([]string{"experiments/42"}, reader.completeFinalCalls); diff != "" {
 			t.Fatalf("tick 2 completeFinalCalls mismatch (-want +got):\n%s", diff)
 		}
-		if len(flakyViz.getTrialCalls) != 2 || flakyViz.suggestCalls != 0 || len(reader.batchReqs) != 0 || len(sched.DelayedMessages) != 0 {
-			t.Fatalf("tick 2 getTrials=%v suggest=%d batch=%d delayed=%v", flakyViz.getTrialCalls, flakyViz.suggestCalls, len(reader.batchReqs), sched.DelayedMessages)
+		if len(flakyViz.getTrialCalls) != 4 || flakyViz.completeCalls != 2 || flakyViz.suggestCalls != 0 || len(reader.batchReqs) != 0 || len(sched.DelayedMessages) != 0 {
+			t.Fatalf("tick 2 getTrials=%v completeCalls=%d suggest=%d batch=%d delayed=%v", flakyViz.getTrialCalls, flakyViz.completeCalls, flakyViz.suggestCalls, len(reader.batchReqs), sched.DelayedMessages)
 		}
 
 		// Tick 3: stray tick sees StudyFinalizationPending=false -> immediate skip, zero periodic inactive ticks.
@@ -1375,7 +1433,7 @@ func TestESSReconciler_LastTrialDelivery(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				t.Parallel()
 				sched := redisclient.NewFakeClient()
-				reconcile, _ := NewESSReconciler(tc.reader, &fakeStudyEngine{}, sched)
+				reconcile, _ := NewESSReconciler(tc.reader, &fakeStudyEngine{}, sched, defaultTestMetrics())
 				if delay, err := reconcile(context.Background(), 42); err == nil || delay != defaultReconcileTickDelay || sched.CancelDelayedMessageCalls != 0 {
 					t.Fatalf("reconcile() = (%v, %v) cancels=%d, want (10s, err, 0)", delay, err, sched.CancelDelayedMessageCalls)
 				}
@@ -1417,7 +1475,7 @@ func TestESSReconciler_ExhaustionMatrix(t *testing.T) {
 				t.Parallel()
 				reader := &fakeExperimentReader{exp: studyExperiment(spb.ExperimentStatus_ACTIVE, spb.ExperimentStatus_LAUNCHING, false, tc.cfg), workUnits: tc.workUnits}
 				engine := &fakeStudyEngine{suggestions: tc.suggestions, suggestErr: tc.suggestErr}
-				reconcile, _ := NewESSReconciler(reader, engine, redisclient.NewFakeClient())
+				reconcile, _ := NewESSReconciler(reader, engine, redisclient.NewFakeClient(), defaultTestMetrics())
 				delay, err := reconcile(context.Background(), 42)
 				if (err != nil) != tc.wantErr || delay != defaultReconcileTickDelay {
 					t.Fatalf("reconcile() = (%v, %v), wantErr=%v delay=%v", delay, err, tc.wantErr, defaultReconcileTickDelay)
@@ -1463,7 +1521,7 @@ func TestESSReconciler_ExhaustionMatrix(t *testing.T) {
 		}
 
 		engine := &fakeStudyEngine{terminalTrialIDs: terminal, suggestions: []study.TrialSuggestion{{TrialID: "t-126"}, {TrialID: "t-127"}}}
-		reconcile, _ := NewESSReconciler(client, engine, redisclient.NewFakeClient())
+		reconcile, _ := NewESSReconciler(client, engine, redisclient.NewFakeClient(), defaultTestMetrics())
 		if delay, err := reconcile(context.Background(), 42); err != nil || delay != defaultReconcileTickDelay {
 			t.Fatalf("reconcile() = (%v, %v), want (10s, nil)", delay, err)
 		}
@@ -1532,7 +1590,7 @@ func TestESSReconciler_ExhaustionMatrix(t *testing.T) {
 			terminalTrialIDs: map[string]bool{"existing-1": true, "existing-2": true, "existing-3": true, "existing-4": true},
 			suggestions:      []study.TrialSuggestion{{TrialID: "t-6"}, {TrialID: "t-7"}, {TrialID: "t-8"}},
 		}
-		reconcile, _ := NewESSReconciler(reader, engine, redisclient.NewFakeClient())
+		reconcile, _ := NewESSReconciler(reader, engine, redisclient.NewFakeClient(), defaultTestMetrics())
 		if delay, err := reconcile(context.Background(), 42); err != nil || delay != defaultReconcileTickDelay {
 			t.Fatalf("reconcile(finite grid) = (%v, %v), want (10s, nil)", delay, err)
 		}
@@ -1564,7 +1622,7 @@ func TestESSReconciler_RecordStudyReconcileHeartbeat(t *testing.T) {
 		engine := &fakeStudyEngine{
 			suggestions: []study.TrialSuggestion{{TrialID: "t-1"}},
 		}
-		reconcile, _ := NewESSReconciler(reader, engine, redisclient.NewFakeClient())
+		reconcile, _ := NewESSReconciler(reader, engine, redisclient.NewFakeClient(), defaultTestMetrics())
 
 		delay, err := reconcile(context.Background(), 42)
 		if err != nil || delay != defaultReconcileTickDelay {
@@ -1609,7 +1667,7 @@ func TestESSReconciler_RecordStudyReconcileHeartbeat(t *testing.T) {
 					terminalTrialIDs: map[string]bool{"t-1": true},
 					suggestions:      tc.suggestions,
 				}
-				reconcile, _ := NewESSReconciler(reader, engine, redisclient.NewFakeClient())
+				reconcile, _ := NewESSReconciler(reader, engine, redisclient.NewFakeClient(), defaultTestMetrics())
 
 				delay, err := reconcile(context.Background(), 42)
 				if err != nil || delay != defaultReconcileTickDelay {
@@ -1655,7 +1713,7 @@ func TestESSReconciler_RecordStudyReconcileHeartbeat(t *testing.T) {
 
 		for _, tc := range tests {
 			t.Run(tc.name, func(t *testing.T) {
-				reconcile, _ := NewESSReconciler(tc.reader, tc.engine, redisclient.NewFakeClient())
+				reconcile, _ := NewESSReconciler(tc.reader, tc.engine, redisclient.NewFakeClient(), defaultTestMetrics())
 				_, _ = reconcile(context.Background(), 42)
 				if len(tc.reader.heartbeatCalls) != 0 {
 					t.Errorf("heartbeatCalls = %v, want empty", tc.reader.heartbeatCalls)
@@ -1679,7 +1737,7 @@ func TestESSReconciler_RecordStudyReconcileHeartbeat(t *testing.T) {
 		engine := &fakeStudyEngine{
 			suggestions: []study.TrialSuggestion{{TrialID: "t-1"}},
 		}
-		reconcile, _ := NewESSReconciler(reader, engine, redisclient.NewFakeClient())
+		reconcile, _ := NewESSReconciler(reader, engine, redisclient.NewFakeClient(), defaultTestMetrics())
 
 		delay, err := reconcile(context.Background(), 42)
 		if err != nil {
@@ -1697,6 +1755,154 @@ func TestESSReconciler_RecordStudyReconcileHeartbeat(t *testing.T) {
 		logs := logBuf.String()
 		if !strings.Contains(logs, "level=WARN") || !strings.Contains(logs, "Failed to record study reconcile heartbeat") {
 			t.Errorf("expected WARN log for heartbeat failure, got:\n%s", logs)
+		}
+	})
+}
+
+func TestESSReconciler_ObjectiveReporting(t *testing.T) {
+	baseTime := time.Date(2026, 8, 11, 12, 0, 0, 0, time.UTC)
+	const studyName = "owners/xmc/studies/study-42"
+
+	completedWU := func(wid int64, trialID string, ct, sut *time.Time) *spb.WorkUnit {
+		st := &spb.WorkUnitStatus{State: spb.WorkUnitStatus_COMPLETED}
+		if sut != nil {
+			st.StateUpdateTime = timestamppb.New(*sut)
+		}
+		exec := &spb.WorkUnitExecution{Status: st}
+		if ct != nil {
+			exec.CompleteTime = timestamppb.New(*ct)
+		}
+		return &spb.WorkUnit{Name: fmt.Sprintf("experiments/42/workUnits/%d", wid), TrialId: trialID, CurrentWorkUnitExecution: exec}
+	}
+	activeStudyCfg := func(maxP, maxB int32, goal spb.MetricSpec_GoalType, metricID string) *spb.Experiment {
+		cfg := experimenttest.StudyConfig()
+		cfg.MaxParallelTrials, cfg.MaxTrialBudget = maxP, maxB
+		cfg.Metrics = []*spb.MetricSpec{{MetricId: metricID, Goal: goal}}
+		return studyExperiment(spb.ExperimentStatus_ACTIVE, spb.ExperimentStatus_LAUNCHING, false, cfg)
+	}
+
+	t.Run("boundaries, fallback timestamp, real zero, and goals", func(t *testing.T) {
+		tests := []struct {
+			name, metricID string
+			goal           spb.MetricSpec_GoalType
+			useFallback    bool
+			elapsed        time.Duration
+			values         []metricsquery.WorkUnitMetricValue
+			wantQ          int
+			wantC          []study.CompleteTrialParams
+			wantS          int32
+		}{
+			{"before 15s settle skips query and holds slot", "acc", spb.MetricSpec_MAXIMIZE, false, objectiveSettleWindow - time.Nanosecond, []metricsquery.WorkUnitMetricValue{{WorkUnitID: 1, Value: 0.9, Step: 10}}, 0, nil, 0},
+			{"exact 15s settle reports maximize objective", "acc", spb.MetricSpec_MAXIMIZE, false, objectiveSettleWindow, []metricsquery.WorkUnitMetricValue{{WorkUnitID: 1, Value: 0.9, Step: 10}}, 1, []study.CompleteTrialParams{{StudyName: studyName, TrialID: "t-1", MetricID: "acc", Value: 0.9, Step: 10}}, 1},
+			{"minimize goal reports real 0.0 distinct from missing", "loss", spb.MetricSpec_MINIMIZE, false, 30 * time.Second, []metricsquery.WorkUnitMetricValue{{WorkUnitID: 1, Value: 0.0, Step: 5}}, 1, []study.CompleteTrialParams{{StudyName: studyName, TrialID: "t-1", MetricID: "loss", Value: 0.0, Step: 5}}, 1},
+			{"missing metric before 5m stays awaiting", "acc", spb.MetricSpec_MAXIMIZE, false, objectiveMissingDeadline - time.Nanosecond, nil, 1, nil, 0},
+			{"missing metric at exact 5m reports infeasible", "acc", spb.MetricSpec_MAXIMIZE, false, objectiveMissingDeadline, nil, 1, []study.CompleteTrialParams{{StudyName: studyName, TrialID: "t-1", Infeasible: true, InfeasibleReason: infeasibleReasonNoMetric}}, 1},
+			{"missing complete_time falls back to state_update_time", "loss", spb.MetricSpec_MINIMIZE, true, objectiveMissingDeadline, nil, 1, []study.CompleteTrialParams{{StudyName: studyName, TrialID: "t-1", Infeasible: true, InfeasibleReason: infeasibleReasonNoMetric}}, 1},
+		}
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				var ct, sut *time.Time
+				if tc.useFallback {
+					sut = &baseTime
+				} else {
+					ct = &baseTime
+				}
+				reader := &fakeExperimentReader{exp: activeStudyCfg(1, 5, tc.goal, tc.metricID), workUnits: []*spb.WorkUnit{completedWU(1, "t-1", ct, sut)}}
+				engine := &fakeStudyEngine{suggestions: []study.TrialSuggestion{{TrialID: "t-2"}}}
+				metrics := &fakeObjectiveMetricsReader{values: tc.values}
+				reconcile, _ := NewESSReconciler(reader, engine, redisclient.NewFakeClient(), metrics, WithClock(func() time.Time { return baseTime.Add(tc.elapsed) }))
+				if delay, err := reconcile(context.Background(), 42); err != nil || delay != defaultReconcileTickDelay {
+					t.Fatalf("reconcile() = (%v, %v), want (%v, nil)", delay, err, defaultReconcileTickDelay)
+				}
+				if metrics.calls != tc.wantQ {
+					t.Errorf("metrics.calls = %d, want %d", metrics.calls, tc.wantQ)
+				}
+				if diff := cmp.Diff(tc.wantC, engine.completeCalls); diff != "" {
+					t.Errorf("completeCalls mismatch (-want +got):\n%s", diff)
+				}
+				var gotS int32
+				if len(engine.suggestCalls) > 0 {
+					gotS = engine.suggestCalls[0].count
+				}
+				if gotS != tc.wantS {
+					t.Errorf("suggested count = %d, want %d", gotS, tc.wantS)
+				}
+			})
+		}
+	})
+
+	recordTerminal := func(e *fakeStudyEngine) {
+		e.terminalTrialIDs = map[string]bool{}
+		e.completeFn = func(_ context.Context, p study.CompleteTrialParams) error {
+			e.terminalTrialIDs[p.TrialID] = true
+			return nil
+		}
+	}
+
+	t.Run("late arrival, single batched query, and parallelism cap while awaiting", func(t *testing.T) {
+		now := baseTime.Add(30 * time.Second)
+		reader := &fakeExperimentReader{exp: activeStudyCfg(2, 5, spb.MetricSpec_MAXIMIZE, "acc"), workUnits: []*spb.WorkUnit{completedWU(1, "t-1", &baseTime, nil), completedWU(2, "t-2", &baseTime, nil)}}
+		engine, metrics := &fakeStudyEngine{suggestions: []study.TrialSuggestion{{TrialID: "t-3"}}}, &fakeObjectiveMetricsReader{}
+		recordTerminal(engine)
+		reconcile, _ := NewESSReconciler(reader, engine, redisclient.NewFakeClient(), metrics, WithClock(func() time.Time { return now }))
+
+		if _, err := reconcile(context.Background(), 42); err != nil || metrics.calls != 1 || len(engine.completeCalls) != 0 || len(engine.suggestCalls) != 0 {
+			t.Fatalf("tick 1: err=%v calls=%d completes=%v suggests=%v", err, metrics.calls, engine.completeCalls, engine.suggestCalls)
+		}
+		now, metrics.values = baseTime.Add(2*time.Minute), []metricsquery.WorkUnitMetricValue{{WorkUnitID: 1, Value: 0.82, Step: 12}}
+		if _, err := reconcile(context.Background(), 42); err != nil || metrics.calls != 2 || len(engine.suggestCalls) != 1 || engine.suggestCalls[0].count != 1 {
+			t.Fatalf("tick 2: err=%v calls=%d suggests=%+v", err, metrics.calls, engine.suggestCalls)
+		}
+		if diff := cmp.Diff([]study.CompleteTrialParams{{StudyName: studyName, TrialID: "t-1", MetricID: "acc", Value: 0.82, Step: 12}}, engine.completeCalls); diff != "" {
+			t.Fatalf("tick 2 completeCalls mismatch (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("ClickHouse outage and recovery", func(t *testing.T) {
+		beforeErrs := testutil.ToFloat64(objectiveQueryErrorsTotal)
+		reader := &fakeExperimentReader{exp: activeStudyCfg(4, 10, spb.MetricSpec_MAXIMIZE, "acc"), workUnits: []*spb.WorkUnit{completedWU(1, "t-comp", &baseTime, nil), makeTrialWU("t-fail", spb.WorkUnitStatus_FAILED), makeTrialWU("t-stop", spb.WorkUnitStatus_STOPPED)}}
+		engine, metrics := &fakeStudyEngine{suggestions: []study.TrialSuggestion{{TrialID: "t-next"}}}, &fakeObjectiveMetricsReader{err: errors.New("clickhouse unreachable")}
+		recordTerminal(engine)
+		reconcile, _ := NewESSReconciler(reader, engine, redisclient.NewFakeClient(), metrics, WithClock(func() time.Time { return baseTime.Add(10 * time.Minute) }))
+
+		if delay, err := reconcile(context.Background(), 42); err != nil || delay != defaultReconcileTickDelay || testutil.ToFloat64(objectiveQueryErrorsTotal)-beforeErrs != 1 {
+			t.Fatalf("outage tick = (%v, %v), counter delta = %v", delay, err, testutil.ToFloat64(objectiveQueryErrorsTotal)-beforeErrs)
+		}
+		wantOutage := []study.CompleteTrialParams{{StudyName: studyName, TrialID: "t-fail", Infeasible: true, InfeasibleReason: "work unit failed"}, {StudyName: studyName, TrialID: "t-stop", Infeasible: true, InfeasibleReason: "work unit stopped"}}
+		if diff := cmp.Diff(wantOutage, engine.completeCalls); diff != "" || len(engine.suggestCalls) != 0 || len(reader.batchReqs) != 0 {
+			t.Fatalf("outage mismatch diff=%s suggest=%v batch=%v", diff, engine.suggestCalls, reader.batchReqs)
+		}
+		metrics.err, metrics.values, engine.completeCalls = nil, []metricsquery.WorkUnitMetricValue{{WorkUnitID: 1, Value: 0.94, Step: 30}}, nil
+		if _, err := reconcile(context.Background(), 42); err != nil || len(engine.suggestCalls) != 1 || len(reader.batchReqs) != 1 {
+			t.Fatalf("recovery err=%v suggest=%d batch=%d", err, len(engine.suggestCalls), len(reader.batchReqs))
+		}
+		if diff := cmp.Diff([]study.CompleteTrialParams{{StudyName: studyName, TrialID: "t-comp", MetricID: "acc", Value: 0.94, Step: 30}}, engine.completeCalls); diff != "" {
+			t.Fatalf("recovery mismatch (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("finalize waits while last trial awaits objective after INACTIVE", func(t *testing.T) {
+		now, sched := baseTime.Add(5*time.Second), redisclient.NewFakeClient()
+		reader := &fakeExperimentReader{exp: studyExperiment(spb.ExperimentStatus_INACTIVE, spb.ExperimentStatus_COMPLETED, true, nil), workUnits: []*spb.WorkUnit{completedWU(1, "t-last", &baseTime, nil)}}
+		engine, metrics := &fakeStudyEngine{}, &fakeObjectiveMetricsReader{}
+		reconcile, _ := NewESSReconciler(reader, engine, sched, metrics, WithClock(func() time.Time { return now }))
+
+		if delay, err := reconcile(context.Background(), 42); err != nil || delay != defaultReconcileTickDelay || metrics.calls != 0 || len(reader.completeFinalCalls) != 0 {
+			t.Fatalf("tick 1: delay=%v err=%v calls=%d fin=%v", delay, err, metrics.calls, reader.completeFinalCalls)
+		}
+		now = baseTime.Add(30 * time.Second)
+		if delay, err := reconcile(context.Background(), 42); err != nil || delay != defaultReconcileTickDelay || metrics.calls != 1 || len(reader.completeFinalCalls) != 0 {
+			t.Fatalf("tick 2: delay=%v err=%v calls=%d fin=%v", delay, err, metrics.calls, reader.completeFinalCalls)
+		}
+		now, metrics.values = baseTime.Add(45*time.Second), []metricsquery.WorkUnitMetricValue{{WorkUnitID: 1, Value: 0.77, Step: 8}}
+		if delay, err := reconcile(context.Background(), 42); err != nil || delay != 0 || sched.DelayedMessages["42"].Data != "" {
+			t.Fatalf("tick 3: delay=%v err=%v delayed=%v", delay, err, sched.DelayedMessages)
+		}
+		if diff := cmp.Diff([]study.CompleteTrialParams{{StudyName: studyName, TrialID: "t-last", MetricID: "accuracy", Value: 0.77, Step: 8}}, engine.completeCalls); diff != "" {
+			t.Fatalf("tick 3 completeCalls mismatch (-want +got):\n%s", diff)
+		}
+		if diff := cmp.Diff([]string{"experiments/42"}, reader.completeFinalCalls); diff != "" {
+			t.Fatalf("tick 3 completeFinalCalls mismatch (-want +got):\n%s", diff)
 		}
 	})
 }

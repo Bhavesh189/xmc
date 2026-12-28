@@ -89,6 +89,15 @@ const clickHouseBestByWorkUnitSQL = `%s
 	LIMIT 1 BY work_unit_id;
 `
 
+// clickHouseLatestByWorkUnitSQL selects each work unit's highest step from step_metrics, breaking
+// ties deterministically by latest timestamp. Placeholder: dedupedStepMetricsCTE.
+const clickHouseLatestByWorkUnitSQL = `%s
+	SELECT work_unit_id, step_value, step, step_timestamp
+	FROM step_metrics
+	ORDER BY work_unit_id ASC, step DESC, step_timestamp DESC
+	LIMIT 1 BY work_unit_id;
+`
+
 // QueryBestByWorkUnit returns the goal-best per-step aggregated value of metricName for each work
 // unit of experiment xid, ordered by ascending work unit ID. Each step is deduplicated to the
 // maximum execution_id across all jobs and replicas and then averaged across jobs and replicas,
@@ -108,6 +117,23 @@ func (q *Querier) QueryBestByWorkUnit(ctx context.Context, xid int64, metricName
 	pred := buildWhereClause(MetricFilter{XID: xid, MetricNames: []string{metricName}})
 	query := fmt.Sprintf(clickHouseBestByWorkUnitSQL, dedupedStepMetricsCTE(q.table, pred.whereClause), orderDir)
 	return queryAll(ctx, q.backend, "best metric by work unit", query, pred.args, scanWorkUnitMetricValue)
+}
+
+// QueryLatestByWorkUnit returns the highest-step per-step aggregated value of metricName for each
+// work unit of experiment xid, ordered by ascending work unit ID. Each step is deduplicated to the
+// maximum execution_id across all jobs and replicas and then averaged across jobs and replicas,
+// ignoring non-finite values. Ties on equal step break by latest timestamp.
+func (q *Querier) QueryLatestByWorkUnit(ctx context.Context, xid int64, metricName string) ([]WorkUnitMetricValue, error) {
+	if metricName == "" {
+		return nil, fmt.Errorf("metric name must not be empty")
+	}
+	if q.backend.dialect() == dialectBigQuery {
+		return nil, status.Errorf(codes.Unimplemented, "latest metric query by work unit is not supported on BigQuery")
+	}
+
+	pred := buildWhereClause(MetricFilter{XID: xid, MetricNames: []string{metricName}})
+	query := fmt.Sprintf(clickHouseLatestByWorkUnitSQL, dedupedStepMetricsCTE(q.table, pred.whereClause))
+	return queryAll(ctx, q.backend, "latest metric by work unit", query, pred.args, scanWorkUnitMetricValue)
 }
 
 // dedupedStepMetricsCTE formats the shared ClickHouse per-step dedup and average CTE for table and

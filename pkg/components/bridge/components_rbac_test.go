@@ -409,8 +409,16 @@ func TestComponentsRBAC_HelmLifecycleEnvtest(t *testing.T) {
 		if err != nil || len(dep.Spec.Template.Spec.Containers) != 1 || dep.Spec.Template.Spec.Containers[0].Image != studyControllerImage {
 			t.Fatalf("Deployment xmc-study-controller after upgrade = %+v, %v; want image %s", dep, err, studyControllerImage)
 		}
-		if _, err := adminKube.RbacV1().Roles("xmc").Get(ctx, "xmc-study-controller-components-reader", metav1.GetOptions{}); err != nil {
+		role, err := adminKube.RbacV1().Roles("xmc").Get(ctx, "xmc-study-controller-components-reader", metav1.GetOptions{})
+		if err != nil {
 			t.Fatalf("Role xmc-study-controller-components-reader after upgrade: %v", err)
+		}
+		wantRules := []rbacv1.PolicyRule{
+			{APIGroups: []string{"xmc.dev"}, Resources: []string{"components"}, ResourceNames: []string{"vizier", "clickhouse"}, Verbs: []string{"get"}},
+			{APIGroups: []string{""}, Resources: []string{"secrets"}, ResourceNames: []string{"clickhouse-secret"}, Verbs: []string{"get"}},
+		}
+		if diff := cmp.Diff(wantRules, role.Rules); diff != "" {
+			t.Fatalf("Role xmc-study-controller-components-reader rules mismatch (-want +got):\n%s", diff)
 		}
 		if _, err := adminKube.RbacV1().RoleBindings("xmc").Get(ctx, "xmc-study-controller-components-reader-binding", metav1.GetOptions{}); err != nil {
 			t.Fatalf("RoleBinding xmc-study-controller-components-reader-binding after upgrade: %v", err)

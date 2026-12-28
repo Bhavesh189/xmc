@@ -124,6 +124,18 @@ func TestQueryBestByWorkUnitClickHouseIntegration(t *testing.T) {
 		// Different metric on xid=1 and different study xid=2 -> isolated.
 		row(1, 1, 3, "worker", "0", "loss", 0.01, 10, 80),
 		row(2, 1, 1, "worker", "0", "acc", 0.99, 1, 90),
+		// xid=3: latest step differs from maximize-best (step 5=0.95, step 10=0.35 averaged across replicas),
+		// plus conflicting executions at highest step (exec=1 0.90 ignored when exec=2 logs 0.25) and real 0.0.
+		row(3, 1, 1, "worker", "0", "acc", 0.95, 5, 100),
+		row(3, 1, 1, "worker", "0", "acc", 0.20, 10, 105),
+		row(3, 1, 1, "worker", "1", "acc", 0.50, 10, 106),
+		row(3, 2, 1, "worker", "0", "acc", 0.90, 20, 110),
+		row(3, 2, 2, "worker", "0", "acc", 0.25, 20, 111),
+		row(3, 3, 1, "worker", "0", "acc", 0.0, 7, 115),
+		// xid=3 WU 4: latest step has only NaN (exec=2 masks exec=1) -> falls back to previous finite step 4.
+		row(3, 4, 1, "worker", "0", "acc", 0.65, 4, 120),
+		row(3, 4, 1, "worker", "0", "acc", 0.99, 8, 121),
+		row(3, 4, 2, "worker", "0", "acc", math.NaN(), 8, 122),
 	})
 
 	q, err := NewClickHouse(chNode.Conn)
@@ -170,6 +182,38 @@ func TestQueryBestByWorkUnitClickHouseIntegration(t *testing.T) {
 			}
 			if diff := cmp.Diff(tt.want, got, floatOpt); diff != "" {
 				t.Errorf("QueryBestByWorkUnit() mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+
+	latestTests := []struct {
+		name, metric string
+		xid          int64
+		want         []WorkUnitMetricValue
+	}{
+		{"latest xid 1 dedup avg zero and NaN masking", "acc", 1, []WorkUnitMetricValue{
+			{WorkUnitID: 1, Value: 0.40, Step: 10, Timestamp: ts(10)},
+			{WorkUnitID: 2, Value: 0.80, Step: 10, Timestamp: ts(30)},
+			{WorkUnitID: 3, Value: 0.0, Step: 1, Timestamp: ts(40)},
+			{WorkUnitID: 4, Value: 0.50, Step: 20, Timestamp: ts(50)},
+			{WorkUnitID: 5, Value: 0.60, Step: 3, Timestamp: ts(64)},
+		}},
+		{"latest xid 3 highest step differs from best", "acc", 3, []WorkUnitMetricValue{
+			{WorkUnitID: 1, Value: 0.35, Step: 10, Timestamp: ts(106)},
+			{WorkUnitID: 2, Value: 0.25, Step: 20, Timestamp: ts(111)},
+			{WorkUnitID: 3, Value: 0.0, Step: 7, Timestamp: ts(115)},
+			{WorkUnitID: 4, Value: 0.65, Step: 4, Timestamp: ts(120)},
+		}},
+		{"latest xid 2 isolated", "acc", 2, []WorkUnitMetricValue{{WorkUnitID: 1, Value: 0.99, Step: 1, Timestamp: ts(90)}}},
+	}
+	for _, tt := range latestTests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := q.QueryLatestByWorkUnit(ctx, tt.xid, tt.metric)
+			if err != nil {
+				t.Fatalf("QueryLatestByWorkUnit() error = %v", err)
+			}
+			if diff := cmp.Diff(tt.want, got, floatOpt); diff != "" {
+				t.Errorf("QueryLatestByWorkUnit() mismatch (-want +got):\n%s", diff)
 			}
 		})
 	}
