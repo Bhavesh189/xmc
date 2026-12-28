@@ -33,6 +33,10 @@ spec:
 {{- else }}
   nodeLabels: {}
 {{- end }}
+{{- if .tolerations }}
+  tolerations:
+    {{- toYaml .tolerations | nindent 4 }}
+{{- end }}
 ---
 {{- end }}
 apiVersion: kueue.x-k8s.io/v1beta2

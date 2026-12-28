@@ -213,6 +213,13 @@ Type `a` and press Enter to approve the rollout of each group when prompted by t
 > - `install_kueue` passes [`kueue-values.yaml`](kueue-values.yaml) to the upstream Kueue `0.18.2` Helm chart so `integrations.frameworks` is restricted to `["batch/job", "jobset.x-k8s.io/jobset"]`. This prevents `MultiKueueCluster` `ClientConnectionFailed` errors when worker clusters do not install optional ML CRDs (such as Kubeflow or Ray).
 > - Existing deployments upgraded only via `gke-upgrade` (`--only xmc_app`) keep their prior `kueue-manager-config` ConfigMap until `kubernetes_prereqs` is re-applied via `gcluster deploy` (or `helm upgrade kueue oci://registry.k8s.io/kueue/charts/kueue --version 0.18.2 -n kueue-system -f deploy/ctk_v2/kueue-values.yaml`).
 
+### MultiKueue Host Flavor Mirroring & Worker Dispatch
+
+When dispatching workloads from a CTK v2 host cluster to remote MultiKueue worker clusters, mirror each worker's physical hardware `ResourceFlavor`s (with canonical GKE labels such as `cloud.google.com/gke-accelerator`, `cloud.google.com/gke-tpu-accelerator`, and `cloud.google.com/gke-tpu-topology`, plus aggregate fleet quotas) and worker dispatch targets in the `xmc_app_helm` Helm values under `queues.{cpu,gpu,tpu}`:
+
+- See [Kueue Queues, Mirrored Hardware ResourceFlavors & MultiKueue Dispatch](../helm/README.md#kueue-queues-mirrored-hardware-resourceflavors--multikueue-dispatch-queues) for the full `queues.{cpu,gpu,tpu}` Helm schema and YAML examples.
+- See [MultiKueue Worker Cluster Bootstrap](../addons/multikueue/README.md) for provisioning the corresponding mirrored namespaces, queues, and `WorkloadPriorityClass`es on worker clusters.
+
 ---
 
 ## 🧹 Phase 3: How to Destroy
