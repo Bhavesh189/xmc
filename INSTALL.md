@@ -444,7 +444,7 @@ For direct control over your infrastructure:
    - GKE cluster with Workload Identity enabled.
    - Cloud Storage FUSE CSI driver add-on enabled on the GKE cluster (required for GCS volumes).
    - Database backend: Cloud Spanner database instance (default) or a network-reachable Strictly-BYO PostgreSQL 16+ server with pre-created `ess` and `xid` databases (see [Strictly-BYO PostgreSQL Setup & Operations (GKE)](#strictly-byo-postgresql-setup--operations-gke)).
-   - Memorystore Redis cache.
+   - Memorystore Redis cache (or enable the in-cluster Redis fallback via `redis.inCluster.enabled: true` with a strong `redisPassword` for VPC-isolated clusters).
 2. **Deploy Helm Release**: Point your local kubeconfig context to the cluster and deploy the application chart:
    ```bash
    helm upgrade --install xmc ./deploy/helm -n xmc --create-namespace -f my-values.yaml

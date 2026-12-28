@@ -14,6 +14,7 @@
 
 """Hermetic unit tests for blueprint module extraction and set_values parsing."""
 
+import importlib.util
 import re
 import unittest
 
@@ -119,6 +120,11 @@ class BlueprintParsingTest(unittest.TestCase):
             blueprint = blueprint_file.read()
         with open(find_repo_file(DEPLOYMENT_TEMPLATE_PATH), encoding="utf-8") as template_file:
             template = template_file.read()
+
+        if importlib.util.find_spec("yaml") is not None:
+            import yaml
+
+            self.assertIsInstance(yaml.safe_load(blueprint), dict)
 
         set_values = parse_set_values(extract_module_block(blueprint, "xmc_app_helm"))
         self.assertRegex(blueprint, re.compile(r"^  redis_in_cluster:\s*true\b", re.MULTILINE))
