@@ -34,6 +34,7 @@ type mockXidClient struct {
 	createXidEntryResps                                                                                []*xidmsgpb.XidEntry
 	createXidEntryErrs, createXidEntryCtxErrs                                                          []error
 	gotCreateXidEntryReq                                                                               *xidmsgpb.CreateXidEntryRequest
+	createXidEntryReqs                                                                                 []*xidmsgpb.CreateXidEntryRequest
 	createXidEntryMD                                                                                   []metadata.MD
 	createXidEntryDeadlines                                                                            []time.Time
 	checkUserAuthorizationResp                                                                         *xidmsgpb.CheckUserAuthorizationResponse
@@ -51,6 +52,7 @@ func (m *mockXidClient) CreateXidEntry(ctx context.Context, in *xidmsgpb.CreateX
 	defer m.mu.Unlock()
 	idx := m.createXidEntryCalls
 	m.createXidEntryCalls, m.gotCreateXidEntryReq = idx+1, in
+	m.createXidEntryReqs = append(m.createXidEntryReqs, in)
 	md, _ := metadata.FromOutgoingContext(ctx)
 	dl, _ := ctx.Deadline()
 	m.createXidEntryMD, m.createXidEntryCtxErrs, m.createXidEntryDeadlines = append(m.createXidEntryMD, md), append(m.createXidEntryCtxErrs, ctx.Err()), append(m.createXidEntryDeadlines, dl)

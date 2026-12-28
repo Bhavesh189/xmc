@@ -25,7 +25,10 @@ import (
 	"xmanager_cloud/internal/storage/spanner/schema/dashboardschema"
 )
 
-var _ storage.DashboardStore = (*Repository)(nil)
+var (
+	_ storage.DashboardStore    = (*Repository)(nil)
+	_ storage.ChartTxRepository = (*TxRepository)(nil)
+)
 
 // Repository manages persistence for dashboard and chart entities in Cloud Spanner.
 type Repository struct {
@@ -34,6 +37,16 @@ type Repository struct {
 	chartsQueryGen          querytools.QueryGenerator
 	dashboardChartsQueryGen querytools.QueryGenerator
 	chartPlotsQueryGen      querytools.QueryGenerator
+}
+
+// TxRepository manages transactional persistence for chart entities in Cloud Spanner.
+type TxRepository struct {
+	tx *spanner.ReadWriteTransaction
+}
+
+// WithTx returns a wrapper bound to the given read-write transaction.
+func (r *Repository) WithTx(tx *spanner.ReadWriteTransaction) *TxRepository {
+	return &TxRepository{tx: tx}
 }
 
 // NewRepository creates a new Dashboard repository instance with initialized query generators.

@@ -216,6 +216,8 @@ type MockStorage struct {
 	XidTxRepository             XidTxRepository
 
 	CreateArtifactErr  error
+	InsertArtifactErr  error
+	InsertedArtifacts  []*essmsgpb.Artifact
 	Artifact           *essmsgpb.Artifact
 	FetchArtifactErr   error
 	ListArtifactsResp  []*essmsgpb.Artifact
@@ -288,6 +290,8 @@ type MockStorage struct {
 	UpdateDashboardErr               error
 	DeleteDashboardErr               error
 	CreateChartErr                   error
+	InsertChartErr                   error
+	InsertedCharts                   []*dpb.Chart
 	Chart                            *dpb.Chart
 	GetChartErr                      error
 	ListChartsResp                   []*dpb.Chart
@@ -374,6 +378,32 @@ func (s *MockStorage) FetchWorkUnit(ctx context.Context, xid int64, wid int64) (
 // FetchCurrentWorkUnitExecution mocks current work unit execution fetching.
 func (s *MockStorage) FetchCurrentWorkUnitExecution(ctx context.Context, xid int64, wid int64) (*essmsgpb.WorkUnitExecution, error) {
 	return s.WorkUnitExecution, s.FetchCurrentWorkUnitExecutionErr
+}
+
+// InsertArtifact mocks transactional artifact insertion and records every inserted copy.
+func (s *MockStorage) InsertArtifact(_ context.Context, artifact *essmsgpb.Artifact) error {
+	if s.InsertArtifactErr != nil {
+		return s.InsertArtifactErr
+	}
+	if artifact != nil {
+		cloned := proto.Clone(artifact).(*essmsgpb.Artifact)
+		s.InsertedArtifacts = append(s.InsertedArtifacts, cloned)
+		s.Artifact = cloned
+	}
+	return nil
+}
+
+// InsertChart mocks transactional chart insertion and records every inserted copy.
+func (s *MockStorage) InsertChart(_ context.Context, chart *dpb.Chart) error {
+	if s.InsertChartErr != nil {
+		return s.InsertChartErr
+	}
+	if chart != nil {
+		cloned := proto.Clone(chart).(*dpb.Chart)
+		s.InsertedCharts = append(s.InsertedCharts, cloned)
+		s.Chart = cloned
+	}
+	return nil
 }
 
 // CreateArtifact mocks artifact creation.
@@ -533,6 +563,8 @@ func (s *MockStorage) RunInTransaction(ctx context.Context, fn func(ctx context.
 	tx := &Transaction{
 		WorkUnits:      s,
 		Experiments:    s,
+		Artifacts:      s,
+		Charts:         s,
 		XIDs:           xidsTx,
 		StatusMessages: statusMsgTx,
 		StatusHistory:  statusHistTx,
@@ -564,6 +596,12 @@ func (s *MockStorage) RunInSerializableTransaction(ctx context.Context, fn func(
 func applyTransactionOverrides(tx, overrides *Transaction) {
 	if overrides == nil {
 		return
+	}
+	if overrides.Artifacts != nil {
+		tx.Artifacts = overrides.Artifacts
+	}
+	if overrides.Charts != nil {
+		tx.Charts = overrides.Charts
 	}
 	if overrides.XIDs != nil {
 		tx.XIDs = overrides.XIDs
