@@ -18,10 +18,11 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
 import types
 import unittest
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from test.e2e.lib import hpo_s1_3 as s13
 
@@ -78,6 +79,10 @@ class TestHpoS13Validators(unittest.TestCase):
         self.assertEqual(s13.format_trial_param_value(-0.0), "0")
         self.assertEqual(s13.format_trial_param_value(32), "32")
         self.assertEqual(s13.format_trial_param_value(0.01), "0.01")
+        self.assertEqual(s13.format_trial_param_value(0.012345678901234567), "0.012345678901234567")
+        self.assertEqual(s13.format_trial_param_value(1000000.5), "1.0000005e+06")
+        self.assertEqual(s13.format_trial_param_value(-1000000.5), "-1.0000005e+06")
+        self.assertEqual(s13.format_trial_param_value(1e-5), "1e-05")
         self.assertEqual(s13.format_trial_param_value("adam"), "adam")
         for bad in (True, None, float("nan"), float("inf")):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
@@ -175,14 +180,26 @@ class TestHpoS13Validators(unittest.TestCase):
             ]
         )
         trials = s13.parse_vizier_trials_json(raw)
-        s13.assert_vizier_trials_reported(trials, expected_count=3, metric_id="loss")
+        with self.assertRaises(AssertionError):
+            s13.assert_vizier_trials_reported(trials, expected_count=3, metric_id="loss")
+        s13.assert_vizier_trials_reported(
+            trials, expected_count=3, metric_id="loss", allow_infeasible=True
+        )
+        s13.assert_vizier_trials_reported(trials[:2], expected_count=2, metric_id="loss")
+        s13.assert_all_work_units_completed([_fake_wu(1, "1", state=10)])
+        with self.assertRaises(AssertionError):
+            s13.assert_all_work_units_completed([_fake_wu(1, "1", state=11)])
 
         with self.assertRaises(ValueError):
             s13.parse_vizier_trials_json('{"not": "list"}')
         with self.assertRaises(AssertionError):
-            s13.assert_vizier_trials_reported(trials, expected_count=5, metric_id="loss")
+            s13.assert_vizier_trials_reported(
+                trials, expected_count=5, metric_id="loss", allow_infeasible=True
+            )
         with self.assertRaises(AssertionError):
-            s13.assert_vizier_trials_reported(trials, expected_count=3, metric_id="accuracy")
+            s13.assert_vizier_trials_reported(
+                trials, expected_count=3, metric_id="accuracy", allow_infeasible=True
+            )
         active_trial = [{"id": "1", "state": "ACTIVE", "infeasible_reason": "", "metrics": {}}]
         with self.assertRaises(AssertionError):
             s13.assert_vizier_trials_reported(active_trial, expected_count=1, metric_id="loss")
@@ -209,6 +226,8 @@ class TestHpoS13Validators(unittest.TestCase):
             ],
         )
         s13.assert_jobset_placeholder_injection(good_js, params, "${KEEP_ME}")
+        with self.assertRaises(ValueError):
+            s13.assert_jobset_placeholder_injection(good_js, {}, "${KEEP_ME}")
 
         for label, bad_pod in (
             ("unresolved", [{"containers": [{"name": "w", "args": ["${trial.lr} ${KEEP_ME}"]}]}]),
@@ -256,6 +275,8 @@ class TestHpoS13Validators(unittest.TestCase):
             ],
         )
         s13.assert_jobset_append_injection(good_js, params)
+        with self.assertRaises(ValueError):
+            s13.assert_jobset_append_injection(good_js, {})
 
         unsorted = _fake_jobset(
             "js-unsorted",
@@ -319,6 +340,208 @@ class TestHpoS13Validators(unittest.TestCase):
             s13, "_kubectl", return_value=subprocess.CompletedProcess(["kubectl"], 0, viz_raw, "")
         ):
             self.assertEqual(len(s13.read_vizier_trials("kind-xmc-e2e", 12)), 1)
+
+
+def _fake_sdk_modules(ess: Any) -> dict[str, Any]:
+    ns = types.SimpleNamespace
+    api_pb2 = ns(
+        GetExperimentRequest=lambda **kw: ns(**kw),
+        ListWorkUnitsRequest=lambda **kw: ns(**kw),
+        UpdateExperimentLaunchStateRequest=lambda **kw: ns(**kw),
+    )
+    status_pb2 = ns(ExperimentStatus=ns(FAILED=3))
+    study_pb2 = ns(
+        ParameterSpec=type("ParameterSpec", (), {"LOG": 1, "__init__": lambda self, **kw: None}),
+        DoubleValueSpec=lambda **kw: ns(**kw),
+        DiscreteValueSpec=lambda **kw: ns(**kw),
+        CategoricalValueSpec=lambda **kw: ns(**kw),
+        MetricSpec=type("MetricSpec", (), {"MINIMIZE": 1, "__init__": lambda self, **kw: None}),
+        StudyConfig=lambda **kw: ns(**kw),
+    )
+    ess_ctx = MagicMock()
+    ess_ctx.__enter__.return_value = ess
+    ess_api = ns(ExperimentStateGRpcApi=lambda endpoint: ess_ctx)
+    proto_pkg = ns(api_pb2=api_pb2, status_pb2=status_pb2, study_pb2=study_pb2)
+    xm_cloud = ns(param=lambda p: f"${{trial.{p}}}")
+    xm = ns(Job=lambda **kw: ns(**kw), JobGroup=lambda **kw: ns(**kw))
+    return {
+        "xm_cloud": xm_cloud,
+        "xmanager": ns(xm=xm),
+        "xmanager_cloud": ns(),
+        "xmanager_cloud.experiment_state_server": ns(experiment_state_api=ess_api),
+        "xmanager_cloud.experiment_state_server.experiment_state_api": ess_api,
+        "xmanager_cloud.experiment_state_server.proto": proto_pkg,
+        "xmanager_cloud.experiment_state_server.proto.api_pb2": api_pb2,
+        "xmanager_cloud.experiment_state_server.proto.status_pb2": status_pb2,
+        "xmanager_cloud.experiment_state_server.proto.study_pb2": study_pb2,
+    }
+
+
+class TestHpoS13Orchestration(unittest.TestCase):
+    """Hermetic unit tests for S1.3 pagination, polling, quiet window, and race recovery."""
+
+    def test_stop_study_launch_and_list_jobsets(self) -> None:
+        ess = MagicMock()
+        with patch.dict(sys.modules, _fake_sdk_modules(ess)):
+            s13.stop_study_launch("127.0.0.1:50051", 42)
+        ess.update_experiment_launch_state.assert_called_once()
+        req = ess.update_experiment_launch_state.call_args.args[0]
+        self.assertEqual((req.name, req.launch_state), ("experiments/42", 3))
+
+        raw = json.dumps({"items": [{"metadata": {"name": "js-1"}}]})
+        proc = subprocess.CompletedProcess(["kubectl"], 0, raw, "")
+        with patch.object(s13, "_kubectl", return_value=proc):
+            self.assertEqual(
+                s13.list_study_jobsets("kind-xmc-e2e", 42), [{"metadata": {"name": "js-1"}}]
+            )
+
+    def test_list_all_work_units_paginates_and_wait_finalized_checks_concurrency(self) -> None:
+        ns = types.SimpleNamespace
+        ess = MagicMock()
+        ess.list_work_units.side_effect = [
+            ns(work_units=[_fake_wu(1, "1")], next_page_token="p2"),
+            ns(work_units=[_fake_wu(2, "2")], next_page_token=""),
+        ]
+        with patch.dict(sys.modules, _fake_sdk_modules(ess)):
+            wus = s13._list_all_work_units(ess, 7)
+        self.assertEqual([w.trial_id for w in wus], ["1", "2"])
+        self.assertEqual(ess.list_work_units.call_args_list[1].args[0].page_token, "p2")
+
+        ess_poll = MagicMock()
+        ess_poll.get_experiment.side_effect = [
+            _fake_exp(launch=s13.LAUNCH_STATE_LAUNCHING, active=s13.ACTIVE_STATE_ACTIVE),
+            _fake_exp(),
+        ]
+        ess_poll.list_work_units.side_effect = [
+            ns(work_units=[_fake_wu(1, "1", state=4)], next_page_token=""),
+            ns(work_units=[_fake_wu(1, "1", state=10)], next_page_token=""),
+        ]
+        with (
+            patch.dict(sys.modules, _fake_sdk_modules(ess_poll)),
+            patch("test.e2e.lib.polling.time.sleep"),
+        ):
+            exp, final_wus = s13._wait_finalized(ess_poll, 7, max_parallel=1, timeout=10.0)
+        self.assertTrue(s13.is_study_finalized(exp))
+        self.assertEqual(len(final_wus), 1)
+
+        ess_over = MagicMock()
+        ess_over.get_experiment.return_value = _fake_exp(
+            launch=s13.LAUNCH_STATE_LAUNCHING, active=s13.ACTIVE_STATE_ACTIVE
+        )
+        ess_over.list_work_units.return_value = ns(
+            work_units=[_fake_wu(1, "1", state=4), _fake_wu(2, "2", state=4)], next_page_token=""
+        )
+        with patch.dict(sys.modules, _fake_sdk_modules(ess_over)):
+            with self.assertRaises(AssertionError):
+                s13._wait_finalized(ess_over, 7, max_parallel=1, timeout=10.0)
+
+    def test_verify_budget_parallel_quiet_window_failures_and_append_mode(self) -> None:
+        wus5 = [_fake_wu(i, str(i), state=10, params={"lr": 0.01, "bs": 16.0}) for i in range(1, 6)]
+        jss5 = [
+            _fake_jobset(
+                f"js-{i}",
+                [{"containers": [{"name": "w", "args": ["0.01", "16", "${KEEP_ME}"], "env": []}]}],
+                wid=str(i),
+            )
+            for i in range(1, 6)
+        ]
+        trials5 = [
+            {"id": str(i), "state": "SUCCEEDED", "metrics": {"loss": 0.0}} for i in range(1, 6)
+        ]
+        ess = MagicMock()
+        ess.list_work_units.return_value = types.SimpleNamespace(
+            work_units=wus5, next_page_token=""
+        )
+
+        # Tick leak (after > before) raises AssertionError.
+        log1 = subprocess.CompletedProcess(
+            ["kubectl"], 0, "Registered active study in Vizier study-7\n", ""
+        )
+        log2 = subprocess.CompletedProcess(
+            ["kubectl"], 0, "Registered active study in Vizier study-7\n" * 2, ""
+        )
+        with (
+            patch.dict(sys.modules, _fake_sdk_modules(ess)),
+            patch.object(s13, "_submit_study", return_value=7),
+            patch.object(s13, "_wait_finalized", return_value=(_fake_exp(), wus5)),
+            patch.object(s13, "list_study_jobsets", return_value=jss5),
+            patch.object(s13, "read_vizier_trials", return_value=trials5),
+            patch.object(s13, "_kubectl", side_effect=[log1, log2]),
+            patch.object(s13.time, "sleep"),
+        ):
+            with self.assertRaisesRegex(AssertionError, "kept ticking"):
+                s13.verify_s1_3_budget_parallel_and_placeholders("kind-xmc-e2e", "127.0.0.1:50051")
+
+        # Post-window Vizier trial count mismatch raises AssertionError.
+        with (
+            patch.dict(sys.modules, _fake_sdk_modules(ess)),
+            patch.object(s13, "_submit_study", return_value=7),
+            patch.object(s13, "_wait_finalized", return_value=(_fake_exp(), wus5)),
+            patch.object(s13, "list_study_jobsets", return_value=jss5),
+            patch.object(s13, "read_vizier_trials", side_effect=[trials5, trials5[:4]]),
+            patch.object(s13, "_kubectl", return_value=log1),
+            patch.object(s13.time, "sleep"),
+        ):
+            with self.assertRaisesRegex(AssertionError, "Expected 5 Vizier trials"):
+                s13.verify_s1_3_budget_parallel_and_placeholders("kind-xmc-e2e", "127.0.0.1:50051")
+
+        # Append mode happy path.
+        wu1 = [_fake_wu(1, "1", state=10, params={"zebra": "adam", "alpha": 16.0})]
+        js1 = [
+            _fake_jobset(
+                "js-1",
+                [{"containers": [{"name": "w", "args": ["--", "--alpha=16", "--zebra=adam"]}]}],
+            )
+        ]
+        with (
+            patch.dict(sys.modules, _fake_sdk_modules(ess)),
+            patch.object(s13, "_submit_study", return_value=8),
+            patch.object(s13, "_wait_finalized", return_value=(_fake_exp(), wu1)),
+            patch.object(s13, "list_study_jobsets", return_value=js1),
+            patch.object(s13, "read_vizier_trials", return_value=trials5[:1]),
+        ):
+            s13.verify_s1_3_append_mode("kind-xmc-e2e", "127.0.0.1:50051")
+
+    def test_verify_last_child_race_premature_finalization_and_finally_restore(self) -> None:
+        ess = MagicMock()
+        ess.get_experiment.return_value = _fake_exp()  # Already finalized before scale-down.
+        with (
+            patch.dict(sys.modules, _fake_sdk_modules(ess)),
+            patch.object(s13, "_submit_study", return_value=9),
+        ):
+            with self.assertRaisesRegex(AssertionError, "finalized before controller scale-down"):
+                s13.verify_s1_3_last_child_race("kind-xmc-e2e", "127.0.0.1:50051")
+
+        # Polling failure inside try still restores controller to --replicas=1 in finally.
+        ess_race = MagicMock()
+        ess_race.get_experiment.side_effect = [
+            _fake_exp(
+                launch=s13.LAUNCH_STATE_COMPLETED, active=s13.ACTIVE_STATE_ACTIVE, pending=True
+            ),
+            RuntimeError("boom"),
+        ]
+        ok = subprocess.CompletedProcess(["kubectl"], 0, "", "")
+        with (
+            patch.dict(sys.modules, _fake_sdk_modules(ess_race)),
+            patch.object(s13, "_submit_study", return_value=9),
+            patch.object(s13, "_kubectl", return_value=ok) as mock_k,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "boom"):
+                s13.verify_s1_3_last_child_race("kind-xmc-e2e", "127.0.0.1:50051")
+        scale_cmds = [c.args for c in mock_k.call_args_list if "scale" in c.args]
+        self.assertIn(
+            ("kind-xmc-e2e", "scale", "deployment/xmc-study-controller", "--replicas=1"), scale_cmds
+        )
+
+        with (
+            patch.object(s13, "verify_s1_3_budget_parallel_and_placeholders") as m1,
+            patch.object(s13, "verify_s1_3_append_mode") as m2,
+            patch.object(s13, "verify_s1_3_last_child_race") as m3,
+        ):
+            s13.run_s1_3_scenarios("kind-xmc-e2e", "127.0.0.1:50051")
+        m1.assert_called_once()
+        m2.assert_called_once()
+        m3.assert_called_once()
 
 
 if __name__ == "__main__":

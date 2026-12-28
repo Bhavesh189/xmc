@@ -23,6 +23,7 @@ import re
 import subprocess
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from decimal import Decimal
 from typing import Any
 
 from test.e2e.lib.hpo_deployer import XMC_NAMESPACE
@@ -34,7 +35,9 @@ logger = logging.getLogger("xmc_hpo_e2e")
 ACTIVE_STATE_ACTIVE, ACTIVE_STATE_INACTIVE = 1, 2
 LAUNCH_STATE_LAUNCHING, LAUNCH_STATE_COMPLETED, LAUNCH_STATE_FAILED = 1, 2, 3
 # Mirrors TERMINAL_STATES in work_unit_state.py (STOPPED=8, COMPLETED=10, FAILED=11).
-TERMINAL_WU_STATES = frozenset({8, 10, 11})
+WU_STATE_COMPLETED = 10
+TERMINAL_WU_STATES = frozenset({8, WU_STATE_COMPLETED, 11})
+FEASIBLE_VIZIER_TRIAL_STATES = frozenset({"SUCCEEDED", "COMPLETED"})
 TERMINAL_VIZIER_TRIAL_STATES = frozenset({"SUCCEEDED", "COMPLETED", "INFEASIBLE"})
 VIZIER_OWNER_PARENT = "owners/xmc"
 STUDY_RECONCILE_DELAYED_ZSET = "delayed:xmc-study-reconcile-stream:zset"
@@ -76,7 +79,12 @@ def format_trial_param_value(value: Any) -> str:
             return "0"
         if math.trunc(value) == value and abs(value) < float(1 << 53):
             return str(int(value))
-        return format(value, "g")
+        s = str(value)
+        if abs(value) < 1e6 or "e" in s:
+            return s
+        d = Decimal(s).normalize()
+        exp = d.adjusted()
+        return f"{d.scaleb(-exp).normalize()}e{exp:+03d}"
     return str(value)
 
 
@@ -195,17 +203,35 @@ def parse_vizier_trials_json(raw_stdout: str) -> list[dict[str, Any]]:
     ]
 
 
+def assert_all_work_units_completed(work_units: Sequence[Any]) -> None:
+    """Asserts every WorkUnit in ``work_units`` reached ``WorkUnitStatus.COMPLETED`` (10)."""
+    non_completed = [
+        (getattr(wu, "name", "<unknown>"), wu.current_work_unit_execution.status.state)
+        for wu in work_units
+        if wu.current_work_unit_execution.status.state != WU_STATE_COMPLETED
+    ]
+    if non_completed:
+        raise AssertionError(f"Expected all WorkUnits COMPLETED (10), got {non_completed!r}")
+
+
 def assert_vizier_trials_reported(
-    trials: Sequence[Mapping[str, Any]], expected_count: int, metric_id: str
+    trials: Sequence[Mapping[str, Any]],
+    expected_count: int,
+    metric_id: str,
+    *,
+    allow_infeasible: bool = False,
 ) -> None:
     """Asserts all ``expected_count`` Vizier trials are terminal with expected M1 measurement."""
     ids = {str(t.get("id", "")) for t in trials if t.get("id")}
     if len(trials) != expected_count or len(ids) != expected_count:
         raise AssertionError(f"Expected {expected_count} distinct Vizier trials, got {trials!r}")
+    allowed_states = (
+        TERMINAL_VIZIER_TRIAL_STATES if allow_infeasible else FEASIBLE_VIZIER_TRIAL_STATES
+    )
     for trial in trials:
         state = str(trial.get("state", ""))
-        if state not in TERMINAL_VIZIER_TRIAL_STATES:
-            raise AssertionError(f"Trial {trial.get('id')!r} not terminal: state={state!r}")
+        if state not in allowed_states:
+            raise AssertionError(f"Trial {trial.get('id')!r} unexpected state={state!r}")
         if state != "INFEASIBLE":
             metrics = trial.get("metrics")
             if not isinstance(metrics, Mapping) or metric_id not in metrics:
@@ -235,6 +261,8 @@ def assert_jobset_placeholder_injection(
     jobset: Mapping[str, Any], params: Mapping[str, str], preserved_token: str
 ) -> None:
     """Asserts ``${trial.<id>}`` substitution, preserved non-trial tokens, and no env injection."""
+    if not params:
+        raise ValueError("Expected non-empty trial parameters for JobSet injection assertion")
     specs = _pod_specs(jobset)
     if not specs:
         raise AssertionError(f"JobSet has no replicatedJobs pod specs: {jobset!r}")
@@ -256,6 +284,8 @@ def assert_jobset_placeholder_injection(
 
 def assert_jobset_append_injection(jobset: Mapping[str, Any], params: Mapping[str, str]) -> None:
     """Asserts sorted ``--<id>=<val>`` appended to primary container args only, no env injection."""
+    if not params:
+        raise ValueError("Expected non-empty trial parameters for JobSet injection assertion")
     specs = _pod_specs(jobset)
     if len(specs) != 1:
         raise AssertionError(f"Expected 1 replicatedJob in append mode, got {len(specs)}")
@@ -442,6 +472,7 @@ def verify_s1_3_budget_parallel_and_placeholders(ctx: str, grpc_endpoint: str) -
     with experiment_state_api.ExperimentStateGRpcApi(endpoint=grpc_endpoint) as ess:
         exp, wus = _wait_finalized(ess, xid, max_parallel=2)
         assert_study_finalized(exp)
+        assert_all_work_units_completed(wus)
         jobsets = list_study_jobsets(ctx, xid)
         assert_distinct_trials_and_jobsets(wus, jobsets, 5)
         p_map = {work_unit_id_from_name(wu.name): extract_work_unit_params(wu) for wu in wus}
@@ -452,7 +483,7 @@ def verify_s1_3_budget_parallel_and_placeholders(ctx: str, grpc_endpoint: str) -
             assert_jobset_placeholder_injection(js, p_map[wid], PRESERVED_NON_TRIAL_TOKEN)
         assert_vizier_trials_reported(read_vizier_trials(ctx, xid), 5, "loss")
 
-        log_args = ("logs", "deploy/xmc-study-controller", "--tail=500")
+        log_args = ("logs", "deploy/xmc-study-controller")
         before = count_study_reconcile_activity(_kubectl(ctx, *log_args).stdout, xid)
         time.sleep(POST_FINALIZATION_OBSERVE_SECONDS)
         assert_distinct_trials_and_jobsets(
@@ -492,6 +523,7 @@ def verify_s1_3_append_mode(ctx: str, grpc_endpoint: str) -> None:
     with experiment_state_api.ExperimentStateGRpcApi(endpoint=grpc_endpoint) as ess:
         exp, wus = _wait_finalized(ess, xid, max_parallel=1, timeout=180.0)
         assert_study_finalized(exp)
+        assert_all_work_units_completed(wus)
         jobsets = list_study_jobsets(ctx, xid)
         assert_distinct_trials_and_jobsets(wus, jobsets, 1)
         assert_jobset_append_injection(jobsets[0], extract_work_unit_params(wus[0]))
@@ -561,6 +593,7 @@ def verify_s1_3_last_child_race(ctx: str, grpc_endpoint: str) -> None:
 
         exp, wus = _wait_finalized(ess, xid, max_parallel=1, timeout=120.0)
         assert_study_finalized(exp)
+        assert_all_work_units_completed(wus)
         assert_distinct_trials_and_jobsets(wus, list_study_jobsets(ctx, xid), 1)
         assert_vizier_trials_reported(read_vizier_trials(ctx, xid), 1, "loss")
         assert_no_pending_redis_tick(ctx, xid)
