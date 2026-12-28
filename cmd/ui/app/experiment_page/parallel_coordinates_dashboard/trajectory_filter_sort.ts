@@ -183,9 +183,8 @@ export class StudyTrajectoryState {
     const prev = this.activeBrushes();
     const targets = dim === undefined ? [...prev.values()] : prev.has(dim) ? [prev.get(dim)!] : [];
     if (!targets.length) return;
-    const next = new Map(prev);
-    if (dim === undefined) next.clear();
-    else next.delete(dim);
+    const next = dim === undefined ? new Map<number, AxisBrush>() : new Map(prev);
+    if (dim !== undefined) next.delete(dim);
     this.activeBrushes.set(next);
     for (const b of targets) this.dispatch(chart, b.axisId, []);
   }
@@ -202,8 +201,7 @@ export class StudyTrajectoryState {
     const dim = !this.syncing && d ? parseParallelAxisDim(ev.parallelAxisId, ev.axisIndex) : null;
     if (!d || dim === null) return;
     if (!ev.intervals?.length) return this.clear(undefined, dim);
-    const iv = ev.intervals[ev.intervals.length - 1];
-    const b = resolveAxisBrush(dim, [iv[0], iv[1]], d);
+    const b = resolveAxisBrush(dim, ev.intervals.at(-1) as [number, number], d);
     if (!b) return;
     this.activeBrushes.update((p) => new Map(p).set(dim, b));
     if (ev.intervals.length > 1) this.dispatch(chart, b.axisId, [[...b.rawInterval]]);

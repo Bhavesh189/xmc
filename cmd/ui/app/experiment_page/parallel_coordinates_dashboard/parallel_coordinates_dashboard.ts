@@ -173,7 +173,6 @@ export class ParallelCoordinatesDashboard implements OnDestroy {
   protected readonly isDashboardEnabled = this.featureFlagService.isPerformanceDashboardEnabled;
   protected readonly isLoading = signal<boolean>(false);
   protected readonly fallbackNotice = signal<string | null>(null);
-  protected readonly pageSizeOptions = [5, 10, 25, 50];
   protected readonly formatBrushLabel = formatBrushSummary;
   protected readonly sortDisplay = {
     asc: { icon: 'arrow_upward', aria: 'ascending' },

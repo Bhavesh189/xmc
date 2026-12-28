@@ -152,7 +152,7 @@ limitations under the License.
       <div class="bar-row paginator" data-testid="trajectories-paginator">
         <xmc-page-size-selector
           [pageSize]="view.pageSize()"
-          [pageSizeOptions]="pageSizeOptions"
+          [pageSizeOptions]="[5, 10, 25, 50]"
           (pageSizeChange)="view.setPage(view.pageIndex(), $event)"
         />
         <span data-testid="page-range-label">{{ st.page.rangeLabel }}</span>
