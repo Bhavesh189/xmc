@@ -367,8 +367,11 @@ func (r *studyReconciler) reportTerminalTrials(ctx context.Context, xid int64, s
 	seenTrials := make(map[string]bool, len(workUnits))
 	var errs []error
 	for _, wu := range workUnits {
+		if wu == nil {
+			continue
+		}
 		trialID := wu.GetTrialId()
-		if wu == nil || trialID == "" || terminalInVizier[trialID] || seenTrials[trialID] {
+		if trialID == "" || terminalInVizier[trialID] || seenTrials[trialID] {
 			continue
 		}
 		seenTrials[trialID] = true
