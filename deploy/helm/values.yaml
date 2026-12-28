@@ -158,6 +158,27 @@ reconciler:
     interval: 60s
 redisAddr: "YOUR_REDIS_IP:6379"
 redisPassword: "YOUR_REDIS_PASSWORD"
+redis:
+  inCluster:
+    # Deploy an in-cluster Redis fallback (Deployment/redis + Service/redis-service + NetworkPolicy)
+    # and automatically route XMC services to redis-service.<namespace>.svc.cluster.local:6379.
+    # Useful when the host GKE cluster runs on a VPC without Private Service Access
+    # peering to Cloud Memorystore (e.g., default VPC with deploy_redis: false).
+    # Outside development environments (isDevEnvironment: false), redisPassword must be set to
+    # a non-default secret (>= 16 chars, no control characters).
+    # For private/VPC-isolated clusters without Cloud NAT, mirror this image to Artifact Registry
+    # (e.g. us-docker.pkg.dev/<project>/...) and override redis.inCluster.image.
+    # Note: Redis 6.2 reaches EOL on April 1, 2027; plan migration to Valkey 8 or Redis 7.2+.
+    enabled: false
+    image: "redis:6.2.24-alpine@sha256:3f9c6e23ed6bea3b41d0ef709fc164c1a0b7c00d5a21a60e0e9c33ada5496881"
+    maxmemory: "384mb"
+    resources:
+      requests:
+        cpu: "100m"
+        memory: "128Mi"
+      limits:
+        cpu: "500m"
+        memory: "512Mi"
 gcpServiceAccount: "YOUR_GCP_SERVICE_ACCOUNT_EMAIL"
 managedXprofGcsBucket: ""
 

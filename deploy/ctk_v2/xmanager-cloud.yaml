@@ -58,6 +58,9 @@ vars:
   use_redis_queue: true
   deploy_redis: true
   redis_region:
+  redis_in_cluster: true
+  redis_addr: ""
+  redis_password: ""
   database_backend: "spanner"
   postgres_host: ""
   postgres_port: 5432
@@ -531,10 +534,15 @@ deployment_groups:
       - name: featureFlags.rod_resource_availability_screen
         value: $(vars.rod_resource_availability_screen)
         type: auto
+      - name: redis.inCluster.enabled
+        value: '$(!vars.deploy_redis && vars.redis_in_cluster)'
+        type: auto
       - name: redisAddr
-        value: "$(redis.redis_host):$(redis.redis_port)"
+        value: '$(vars.deploy_redis ? format("%s:%s", redis.redis_host, redis.redis_port) : vars.redis_addr)'
+        type: string
       - name: redisPassword
-        value: $(redis.auth_string)
+        value: '$(vars.deploy_redis ? redis.auth_string : replace(replace(vars.redis_password, "\\", "\\\\"), ",", "\\,"))'
+        type: string
       - name: certs.type
         value: "gts"
       - name: certs.email
