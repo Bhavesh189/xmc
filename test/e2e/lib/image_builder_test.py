@@ -46,8 +46,11 @@ class TestImageBuilder(unittest.TestCase):
         )
         builder = ImageBuilder(cfg)
         images = builder.build_all()
-        self.assertEqual(len(images), 7)
+        self.assertEqual(len(images), 10)
         self.assertIn("experiment_state_server_image:latest", images)
+        self.assertIn("health_service_image:latest", images)
+        self.assertIn("dashboard_service_image:latest", images)
+        self.assertIn("rod_data_provider_image:latest", images)
         self.assertIn("xmc_bridge_image:latest", images)
         self.assertIn("postgres_migrator_image:latest", images)
         self.assertNotIn("study_controller_image:latest", images)
@@ -65,7 +68,10 @@ class TestImageBuilder(unittest.TestCase):
         )
         builder = ImageBuilder(cfg, include_hpo=True)
         images = builder.build_all()
-        self.assertEqual(len(images), 9)
+        self.assertEqual(len(images), 12)
+        self.assertIn("health_service_image:latest", images)
+        self.assertIn("dashboard_service_image:latest", images)
+        self.assertIn("rod_data_provider_image:latest", images)
         self.assertIn("study_controller_image:latest", images)
         self.assertIn("xmc-vizier:0.1.24", images)
 
@@ -98,12 +104,12 @@ class TestImageBuilder(unittest.TestCase):
         mock_run.assert_any_call(
             ["docker", "build", "-t", "xmc-vizier:0.1.24", "/workspace/test/e2e/testdata/vizier"]
         )
-        self.assertEqual(len(images), 9)
+        self.assertEqual(len(images), 12)
         self.assertIn("study_controller_image:latest", images)
         self.assertIn("xmc-vizier:0.1.24", images)
         self.assertEqual(
-            mock_run.call_count, 11
-        )  # 1 bazel build + 1 bazel info + 8 docker load + 1 docker build
+            mock_run.call_count, 14
+        )  # 1 bazel build + 1 bazel info + 11 docker load + 1 docker build
 
     @patch.object(ImageBuilder, "_maybe_precompile_ui")
     @patch("test.e2e.lib.image_builder.run_cmd")
@@ -131,10 +137,17 @@ class TestImageBuilder(unittest.TestCase):
             ["bazel", "build", *expected_targets],
             cwd="/workspace",
         )
+        self.assertIn("//cmd/health_service:health_service_image_tarball", expected_targets)
+        self.assertIn("//cmd/dashboard_service:dashboard_service_image_tarball", expected_targets)
+        self.assertIn("//cmd/rod_data_provider:rod_data_provider_image_tarball", expected_targets)
         self.assertIn("//test/e2e/manifests:jobset_manifests", expected_targets)
         self.assertIn("//test/e2e/manifests:kueue_manifests", expected_targets)
-        self.assertEqual(len(images), 7)
-        self.assertEqual(mock_run.call_count, 9)  # 1 bazel build + 1 bazel info + 7 docker load
+        for svc in ("health_service", "dashboard_service", "rod_data_provider"):
+            mock_run.assert_any_call(
+                ["docker", "load", "-i", f"/workspace/bazel-bin/cmd/{svc}/{svc}_image_tarball.tar"]
+            )
+        self.assertEqual(len(images), 10)
+        self.assertEqual(mock_run.call_count, 12)  # 1 bazel build + 1 bazel info + 10 docker load
 
     @patch("shutil.which", return_value="/usr/bin/node")
     @patch("os.path.isfile", return_value=False)

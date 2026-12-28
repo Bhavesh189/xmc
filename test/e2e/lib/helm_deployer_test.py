@@ -86,10 +86,20 @@ class TestHelmDeployer(unittest.TestCase):
         self.assertIn('username: "admin@xmc.local"', values)
         self.assertIn('password: "password123"', values)
         self.assertIn('xmc_bridge_custom_image: "xmc_bridge_image:latest"', values)
+        self.assertIn('health_service_custom_image: "health_service_image:latest"', values)
+        self.assertIn('dashboard_service_custom_image: "dashboard_service_image:latest"', values)
+        self.assertIn('rod_custom_image: "rod_data_provider_image:latest"', values)
         self.assertIn('hpo_custom_image: "study_controller_image:latest"', values)
         self.assertIn('postgres_migrator_custom_image: "postgres_migrator_image:latest"', values)
         self.assertIn('componentsDeployment:\n  probeInterval: "2s"', values)
         self.assertIn('defaultImagePullPolicy: "IfNotPresent"', values)
+        self.assertIn("healthServiceDeployment:\n  enabled: true", values)
+        self.assertIn("dashboardServiceDeployment:\n  enabled: true", values)
+        self.assertIn("rodDeployment:\n  enabled: true", values)
+        self.assertIn("logMonitorDeployment:\n  enabled: false", values)
+        self.assertIn("gateway:\n  enabled: false\n  gke:\n    enabled: false", values)
+        self.assertIn("vpa:\n  enabled: false", values)
+        self.assertIn('certs:\n  validator:\n    existingSecret: "validation-secret"', values)
 
     def test_generate_values_file_for_postgres(self) -> None:
         pg_cfg = E2EConfig(
@@ -170,6 +180,9 @@ class TestHelmDeployer(unittest.TestCase):
         for deploy_name in (
             "xid-service-deployment",
             "experiment-state-server-deployment",
+            "health-service-deployment",
+            "dashboard-service-deployment",
+            "rod-data-provider-deployment",
             "actuator-deployment",
             "reconciler-deployment",
             "xmc-bridge-deployment",
@@ -231,39 +244,46 @@ class TestHelmDeployer(unittest.TestCase):
                     "WARNING:xmc_e2e_runner:Failed to capture cluster diagnostics", logs.output[-1]
                 )
 
-    def test_prepare_helm_chart_prunes_unsupported_resources_and_keeps_kueue_dev_and_wpc(self):
+    def test_prepare_helm_chart_keeps_value_gated_templates_and_prunes_secretproviderclass(
+        self,
+    ) -> None:
         src_helm = os.path.join(self.cfg.temp_dir, "workspace_helm")
-        os.makedirs(os.path.join(src_helm, "templates", "certs"), exist_ok=True)
-        os.makedirs(os.path.join(src_helm, "templates", "log-monitor"), exist_ok=True)
-        os.makedirs(os.path.join(src_helm, "templates", "kueue-dev"), exist_ok=True)
-        os.makedirs(os.path.join(src_helm, "templates", "wpc"), exist_ok=True)
-        os.makedirs(os.path.join(src_helm, "templates", "ess"), exist_ok=True)
+        for subdir in (
+            "certs",
+            "log-monitor",
+            "health-service",
+            "dashboard-service",
+            "rod",
+            "kueue-dev",
+            "wpc",
+            "ess",
+            "actuator",
+            "reconciler",
+        ):
+            os.makedirs(os.path.join(src_helm, "templates", subdir), exist_ok=True)
+        preserved_rel_paths = (
+            os.path.join("certs", "validator-cert.yaml"),
+            os.path.join("log-monitor", "deployment.yaml"),
+            os.path.join("health-service", "deployment.yaml"),
+            os.path.join("dashboard-service", "deployment.yaml"),
+            os.path.join("rod", "deployment.yaml"),
+            os.path.join("kueue-dev", "cpu-queue.yaml"),
+            os.path.join("wpc", "exp_medium_wu_medium.yaml"),
+            os.path.join("ess", "gateway.yaml"),
+            os.path.join("ess", "deployment.yaml"),
+            os.path.join("ess", "hpa.yaml"),
+            os.path.join("actuator", "vpa.yaml"),
+            os.path.join("reconciler", "vpa.yaml"),
+        )
+        for rel_path in preserved_rel_paths:
+            with open(os.path.join(src_helm, "templates", rel_path), "w", encoding="utf-8") as f:
+                f.write("kind: Stub\n")
         with open(
-            os.path.join(src_helm, "templates", "log-monitor", "deployment.yaml"),
+            os.path.join(src_helm, "templates", "ess", "secretproviderclass.yaml"),
             "w",
             encoding="utf-8",
         ) as f:
-            f.write("kind: Deployment\n")
-        with open(
-            os.path.join(src_helm, "templates", "kueue-dev", "cpu-queue.yaml"),
-            "w",
-            encoding="utf-8",
-        ) as f:
-            f.write("kind: ClusterQueue\n")
-        with open(
-            os.path.join(src_helm, "templates", "wpc", "exp_medium_wu_medium.yaml"),
-            "w",
-            encoding="utf-8",
-        ) as f:
-            f.write("kind: WorkloadPriorityClass\n")
-        with open(
-            os.path.join(src_helm, "templates", "ess", "gateway.yaml"), "w", encoding="utf-8"
-        ) as f:
-            f.write("kind: Gateway\n")
-        with open(
-            os.path.join(src_helm, "templates", "ess", "deployment.yaml"), "w", encoding="utf-8"
-        ) as f:
-            f.write("kind: Deployment\n")
+            f.write("kind: SecretProviderClass\n")
 
         self.deployer.cfg = E2EConfig(
             project_id="test-proj",
@@ -274,35 +294,20 @@ class TestHelmDeployer(unittest.TestCase):
             screenshots_dir=self.cfg.screenshots_dir,
             temp_dir=self.cfg.temp_dir,
         )
-        # Point deploy/helm inside workspace_root
         os.makedirs(os.path.join(self.cfg.temp_dir, "deploy"), exist_ok=True)
         os.rename(src_helm, os.path.join(self.cfg.temp_dir, "deploy", "helm"))
 
         self.deployer._prepare_helm_chart()
 
-        self.assertTrue(
-            os.path.isfile(
-                os.path.join(self.deployer.helm_dir, "templates", "ess", "deployment.yaml")
+        for rel_path in preserved_rel_paths:
+            self.assertTrue(
+                os.path.isfile(os.path.join(self.deployer.helm_dir, "templates", rel_path)),
+                f"Expected template {rel_path} to remain in chart for value gating",
             )
-        )
-        self.assertTrue(
-            os.path.isfile(
-                os.path.join(self.deployer.helm_dir, "templates", "kueue-dev", "cpu-queue.yaml")
-            )
-        )
-        self.assertTrue(
-            os.path.isfile(
-                os.path.join(
-                    self.deployer.helm_dir, "templates", "wpc", "exp_medium_wu_medium.yaml"
-                )
-            )
-        )
-        self.assertFalse(os.path.exists(os.path.join(self.deployer.helm_dir, "templates", "certs")))
         self.assertFalse(
-            os.path.exists(os.path.join(self.deployer.helm_dir, "templates", "log-monitor"))
-        )
-        self.assertFalse(
-            os.path.exists(os.path.join(self.deployer.helm_dir, "templates", "ess", "gateway.yaml"))
+            os.path.exists(
+                os.path.join(self.deployer.helm_dir, "templates", "ess", "secretproviderclass.yaml")
+            )
         )
 
     @patch("test.e2e.lib.helm_deployer.ControllerInstaller")
