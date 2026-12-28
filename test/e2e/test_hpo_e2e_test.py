@@ -31,26 +31,21 @@ def _fake_study(
     budget: int = 1000,
     has_tpl: bool = True,
     args: list[str] | None = None,
-    sev: int = 2,
+    sev: int = hpo.WARNING_SEVERITY,
     msg_text: str | None = None,
 ) -> types.SimpleNamespace:
+    ns = types.SimpleNamespace
     job_args = ["sh", "-c", "echo lr=${trial.lr}"] if args is None else args
-    job = types.SimpleNamespace(spec=types.SimpleNamespace(image=E2E_IMAGE, args_list=job_args))
-    exe = types.SimpleNamespace(jobset=types.SimpleNamespace(jobs=[job]))
-    cfg = types.SimpleNamespace(
+    spec = ns(docker_image=E2E_IMAGE, args_list=job_args)
+    exe = ns(jobset=ns(jobs=[ns(spec=spec)]))
+    cfg = ns(
         max_trial_budget=budget,
-        trial_template=types.SimpleNamespace(executable=exe),
+        trial_template=ns(executable=exe),
         HasField=lambda f: f == "trial_template" and has_tpl,
     )
     default_msg = f"{hpo.CLAMP_WARNING_SUBSTRING}; uses experimental components: hpo, vizier"
-    msg = types.SimpleNamespace(
-        severity=sev, user_facing_text=default_msg if msg_text is None else msg_text
-    )
-    return types.SimpleNamespace(
-        experiment_type=exp_type,
-        study_config=cfg,
-        status=types.SimpleNamespace(structured_status_message=msg),
-    )
+    msg = ns(severity=sev, user_facing_text=default_msg if msg_text is None else msg_text)
+    return ns(experiment_type=exp_type, study_config=cfg, status=ns(structured_status_message=msg))
 
 
 class TestHpoE2EHelpers(unittest.TestCase):
@@ -97,7 +92,7 @@ class TestHpoE2EHelpers(unittest.TestCase):
             ("budget", _fake_study(budget=5000)),
             ("template", _fake_study(has_tpl=False)),
             ("placeholder", _fake_study(args=["--lr=0.01"])),
-            ("severity", _fake_study(sev=1)),
+            ("severity", _fake_study(sev=20)),
             ("clamp", _fake_study(msg_text="uses experimental components: hpo, vizier")),
             ("exp", _fake_study(msg_text=hpo.CLAMP_WARNING_SUBSTRING)),
         ):

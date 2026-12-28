@@ -40,6 +40,7 @@ logger = logging.getLogger("xmc_hpo_e2e")
 
 REQUESTED_TRIAL_BUDGET = 5000
 CLAMPED_TRIAL_BUDGET = 1000
+WARNING_SEVERITY = 30  # StructuredMessage.Severity.WARNING
 CLAMP_WARNING_SUBSTRING = (
     f"max_trial_budget {REQUESTED_TRIAL_BUDGET} exceeds the hpo component limit; "
     f"clamped to {CLAMPED_TRIAL_BUDGET}"
@@ -126,12 +127,12 @@ def assert_study_persisted(
     checks = (
         (experiment.experiment_type == 2, f"Expected STUDY (2), got {experiment.experiment_type}"),
         (cfg.max_trial_budget == CLAMPED_TRIAL_BUDGET, f"Got budget {cfg.max_trial_budget}"),
-        (bool(jobs) and jobs[0].spec.image == expected_image, f"Bad trial_template jobs: {jobs!r}"),
+        (bool(jobs) and jobs[0].spec.docker_image == expected_image, f"Bad trial jobs: {jobs!r}"),
         (
             bool(jobs) and any(expected_placeholder in a for a in jobs[0].spec.args_list),
             f"Missing {expected_placeholder!r} in trial args_list",
         ),
-        (msg.severity == 2, f"Expected WARNING (2), got {msg.severity}"),
+        (msg.severity == WARNING_SEVERITY, f"Got severity {msg.severity}"),
         (CLAMP_WARNING_SUBSTRING in text, f"Missing budget clamp warning: {text!r}"),
         (
             EXPERIMENTAL_WARNING_PREFIX in text and "hpo" in text and "vizier" in text,
