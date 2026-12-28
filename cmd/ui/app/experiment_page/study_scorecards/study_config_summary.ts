@@ -38,7 +38,7 @@ export interface StudyConfigRow {
   readonly isUnspecified: boolean;
 }
 
-function formatMetricId(metric: StudyMetricSpec | undefined): string | null {
+function formatMetricId(metric: StudyMetricSpec | null | undefined): string | null {
   if (typeof metric?.metricId !== 'string') {
     return null;
   }
@@ -46,7 +46,7 @@ function formatMetricId(metric: StudyMetricSpec | undefined): string | null {
   return trimmed.length > 0 ? trimmed : null;
 }
 
-function formatGoal(metric: StudyMetricSpec | undefined): string | null {
+function formatGoal(metric: StudyMetricSpec | null | undefined): string | null {
   if (typeof metric?.goal !== 'string') {
     return null;
   }

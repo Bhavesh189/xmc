@@ -169,7 +169,7 @@ export class ExperimentPage {
     this.parallelCoordinatesDashboard()?.refresh();
   }
 
-  stopExperiment(experiment?: Experiment) {
+  stopExperiment(experiment?: Experiment | null) {
     const copy = this.isStudyExperiment(experiment) ? STUDY_STOP_COPY : STANDARD_STOP_COPY;
     this.executeBatchOperation(
       /* operationName= */ copy.operationName,
@@ -221,7 +221,7 @@ export class ExperimentPage {
     return experiment?.experimentType === 'STUDY';
   }
 
-  isExperimentStoppable(experiment: Experiment): boolean {
+  isExperimentStoppable(experiment: Experiment | null | undefined): boolean {
     return experiment?.status?.activeState === 'ACTIVE';
   }
 
