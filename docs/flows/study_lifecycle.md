@@ -204,7 +204,16 @@ search-space exhaustion, and durably finalizes the study once all work units fin
    requests with `work_unit_id` unset, deep-cloned `trial_template.executable`, `priority`,
    `parameters`, and `trial_id`, and submits `BatchCreateWorkUnits` (which enqueues the created
    `WorkUnit`s onto `xmc-tasks-stream`).
-5. **Strict exhaustion gate & closing study launch (`UpdateExperimentLaunchState(COMPLETED)`)**:
+5. **ESS commit-time safety & restart guard**: Inside the `BatchCreateWorkUnits` commit transaction
+   on the locked/serializable `Experiments` row, ESS revalidates that `launch_state == LAUNCHING`
+   (`FAILED_PRECONDITION`) and that `total_trials + len(requests) <= max_trial_budget` and
+   `active_trials + len(requests) <= max_parallel_trials` (`RESOURCE_EXHAUSTED`), while the
+   `WorkUnitsByExperimentAndTrialId` unique index (Spanner `NULL_FILTERED` interleaved index;
+   PostgreSQL partial unique index `WHERE TrialId IS NOT NULL`) rejects duplicate
+   `(experiment, trial_id)` commits from stale concurrent holders or ambiguous retries with
+   `ALREADY_EXISTS`. Manual work unit restarts (`RestartWorkUnit` and `BatchRestartWorkUnits`) on
+   `STUDY` experiments are rejected with `FAILED_PRECONDITION` so trial accounting cannot drift.
+6. **Strict exhaustion gate & closing study launch (`UpdateExperimentLaunchState(COMPLETED)`)**:
    The controller transitions `launch_state` to `COMPLETED` (which atomically sets
    `status.study_finalization_pending = true` in ESS) **only** when:
    - `total_trials >= effective_budget` (before calling `SuggestTrials`),
@@ -213,7 +222,7 @@ search-space exhaustion, and durably finalizes the study once all work units fin
    - `BatchCreateWorkUnits` succeeds and `total_trials + len(reqs) >= effective_budget`.
    Transient RPC errors, zero parallel capacity (`M <= 0`), and non-empty suggestion responses
    filtered entirely as duplicates (`len(reqs) == 0`) never close launching.
-6. **Drain phase & durable one-shot finalization (`study_finalization_pending` +
+7. **Drain phase & durable one-shot finalization (`study_finalization_pending` +
    `CompleteStudyFinalization`)**:
    - **Drain phase (`launch_state == COMPLETED, active_state == ACTIVE`)**: Skips trial dispatch
      and re-arms the `10s` tick so newly terminal trials are reported as running work units finish.
@@ -232,7 +241,7 @@ search-space exhaustion, and durably finalizes the study once all work units fin
      (re-listing work units to catch any trial that completed after the first `ListWorkUnits`,
      reporting remaining terminal trials, calling `CompleteStudyFinalization`, and cancelling the
      pending tick).
-7. **Actuator parameter injection (`args_list`)**: When `xmc-actuator` launches a study `WorkUnit`,
+8. **Actuator parameter injection (`args_list`)**: When `xmc-actuator` launches a study `WorkUnit`,
    it injects `work_unit.parameters` into container `args_list`: if `${trial.<id>}` placeholders are
    present, they are substituted in place; otherwise, single-job executables append
    `--<id>=<value>` flags. Integral `NumberValue`s are formatted without a trailing `.0`.
