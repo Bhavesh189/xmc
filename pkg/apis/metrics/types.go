@@ -22,6 +22,13 @@ import (
 	pb "xmanager_cloud/api/protos/metrics"
 )
 
+const (
+	// MaxMetricNameLen is the maximum allowed length of a metric name, in bytes.
+	MaxMetricNameLen = 255
+	// MetricNamePattern is the regex accepted for metric names by metrics ingestion.
+	MetricNamePattern = `^[a-zA-Z0-9_.\-/]{1,255}$`
+)
+
 // Metric wraps the generated proto Metric to add validation methods.
 type Metric struct {
 	*pb.Metric
@@ -32,8 +39,8 @@ func (m *Metric) IsValid() error {
 	if m == nil || m.Metric == nil {
 		return errors.New("metric is nil")
 	}
-	if !isValidMetricName(m.MetricName) {
-		return fmt.Errorf("invalid metric name %q: must match regex ^[a-zA-Z0-9_\\.\\-\\/]{1,255}$", m.MetricName)
+	if !IsValidMetricName(m.MetricName) {
+		return fmt.Errorf("invalid metric name %q: must match regex %s", m.MetricName, MetricNamePattern)
 	}
 	if math.IsNaN(m.MetricValue) || math.IsInf(m.MetricValue, 0) {
 		return fmt.Errorf("invalid metric value %f: must be a finite number", m.MetricValue)
@@ -44,8 +51,10 @@ func (m *Metric) IsValid() error {
 	return nil
 }
 
-func isValidMetricName(name string) bool {
-	if len(name) < 1 || len(name) > 255 {
+// IsValidMetricName reports whether name matches MetricNamePattern (1 to MaxMetricNameLen ASCII
+// bytes consisting of letters, digits, '_', '.', '-', or '/').
+func IsValidMetricName(name string) bool {
+	if len(name) < 1 || len(name) > MaxMetricNameLen {
 		return false
 	}
 	for i := 0; i < len(name); i++ {
