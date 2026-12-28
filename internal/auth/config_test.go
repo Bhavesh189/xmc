@@ -34,6 +34,8 @@ func TestResolveIAPIssuer(t *testing.T) {
 		{name: "falls back to OIDC issuer", oidcIssuer: "https://dex.example.com/dex", want: "https://dex.example.com/dex"},
 		{name: "uses configured issuer", configured: "https://iap.example.com", want: "https://iap.example.com"},
 		{name: "configured overrides OIDC issuer", configured: "https://iap.example.com", oidcIssuer: "https://dex.example.com/dex", want: "https://iap.example.com"},
+		{name: "whitespace-only values default to IAP", configured: "   ", oidcIssuer: " \t\n ", want: DefaultIAPIssuer},
+		{name: "trims surrounding whitespace on resolved issuer", configured: "  https://iap.example.com \n", want: "https://iap.example.com"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -58,14 +60,20 @@ func TestLoadIAPIssuer(t *testing.T) {
 			wantWarn: true,
 		},
 		{
+			name:     "whitespace warns and returns default issuer",
+			iapEnv:   "  \t\n ",
+			want:     DefaultIAPIssuer,
+			wantWarn: true,
+		},
+		{
 			name:     "ignores OIDC_ISSUER_URL when IAP_EXPECTED_ISSUER is unset",
 			oidcEnv:  "https://oidc.example.com/dex",
 			want:     DefaultIAPIssuer,
 			wantWarn: true,
 		},
 		{
-			name:     "uses IAP_EXPECTED_ISSUER without warning",
-			iapEnv:   "https://iap.example.com",
+			name:     "uses trimmed IAP_EXPECTED_ISSUER without warning",
+			iapEnv:   "  https://iap.example.com  ",
 			oidcEnv:  "https://oidc.example.com/dex",
 			want:     "https://iap.example.com",
 			wantWarn: false,
@@ -105,8 +113,16 @@ func TestLoadIAPIssuerWithOIDCFallback(t *testing.T) {
 			wantWarn: true,
 		},
 		{
-			name:     "falls back to OIDC_ISSUER_URL without warning",
-			oidcEnv:  "https://oidc.example.com/dex",
+			name:     "both whitespace warns and returns default issuer",
+			iapEnv:   "   ",
+			oidcEnv:  " \t\n ",
+			want:     DefaultIAPIssuer,
+			wantWarn: true,
+		},
+		{
+			name:     "falls back to trimmed OIDC_ISSUER_URL without warning",
+			iapEnv:   "   ",
+			oidcEnv:  "  https://oidc.example.com/dex\n",
 			want:     "https://oidc.example.com/dex",
 			wantWarn: false,
 		},
@@ -151,8 +167,15 @@ func TestResolveConfiguredIssuer(t *testing.T) {
 			want: "",
 		},
 		{
-			name:    "falls back to OIDC_ISSUER_URL",
-			oidcEnv: "https://oidc.example.com/dex",
+			name:     "all whitespace returns empty string",
+			explicit: "   ",
+			iapEnv:   " \t ",
+			oidcEnv:  " \n ",
+			want:     "",
+		},
+		{
+			name:    "falls back to trimmed OIDC_ISSUER_URL",
+			oidcEnv: "  https://oidc.example.com/dex  ",
 			want:    "https://oidc.example.com/dex",
 		},
 		{
