@@ -14,7 +14,7 @@
 import { getHarness } from '@angular/cdk/testing/catalyst/async';
 import { NoopAnimationsModule } from '@angular/platform-browser/animations';
 import { ActivatedRoute, convertToParamMap, ParamMap, provideRouter } from '@angular/router';
-import { BehaviorSubject, NEVER, of, throwError } from 'rxjs';
+import { BehaviorSubject, NEVER, of, Subject, throwError } from 'rxjs';
 
 import { AutoReloadService } from 'app/common/components/autoreloader/autoreloader_service';
 import { ConfirmDialogService } from 'app/common/components/confirmation_dialog/confirmation_dialog_service';
@@ -320,5 +320,242 @@ describe('ExperimentPage Component', () => {
 
     comp.refresh();
     expect(state.dashboardService.getChartData).toHaveBeenCalledTimes(2);
+  });
+
+  describe('Study identity, configuration, and actions', () => {
+    const STUDY_EXPERIMENT: Experiment = {
+      ...MOCK_EXPERIMENT,
+      experimentType: 'STUDY',
+      notes: 'Baseline learning rate sweep',
+      studyConfig: {
+        metrics: [{ metricId: 'val_loss', goal: 'MINIMIZE' }],
+        algorithm: 'RANDOM_SEARCH',
+        maxTrialBudget: 25,
+        maxParallelTrials: 5,
+      },
+    };
+
+    it('shows STUDY badge, Experiment type row, Study Configuration & Notes, and preserves notes and tabs', async () => {
+      state.experimentService.getExperiment.mockReturnValue(of(STUDY_EXPERIMENT));
+      bootstrap(ExperimentPage);
+      const harness = await getHarness(ExperimentPageHarness);
+
+      expect(await harness.hasStudyBadge()).toBe(true);
+      expect(await harness.getStudyBadgeText()).toBe('STUDY (HPO)');
+      expect(await harness.hasExperimentTypeRow()).toBe(true);
+      expect(await harness.getExperimentTypeText()).toBe('STUDY (HPO)');
+      expect(await harness.getNotesSectionTitle()).toBe('Study Configuration & Notes');
+      expect(await harness.getNotesText()).toBe('Baseline learning rate sweep');
+      expect(await harness.hasStudyConfigSummary()).toBe(true);
+      expect(await harness.hasEditButton()).toBe(true);
+      expect(await harness.getTabLabels()).toEqual(['Work Units', 'Artifacts', 'Status History']);
+
+      const summary = await harness.getStudyConfigSummary();
+      expect(await summary.getRowValue('metric')).toBe('val_loss');
+      expect(await summary.getRowValue('goal')).toBe('Minimize');
+      expect(await summary.getRowValue('algorithm')).toBe('Random Search');
+      expect(await summary.getRowValue('budget')).toBe('25');
+      expect(await summary.getRowValue('parallelTrials')).toBe('5');
+    });
+
+    it('keeps STANDARD experiment with study-like title, tags, and studyConfig unchanged', async () => {
+      state.experimentService.getExperiment.mockReturnValue(
+        of({
+          ...MOCK_EXPERIMENT,
+          experimentType: 'STANDARD',
+          title: 'HPO STUDY sweep',
+          tags: ['STUDY', 'hpo'],
+          notes: 'Standard notes',
+          studyConfig: STUDY_EXPERIMENT.studyConfig,
+        }),
+      );
+      bootstrap(ExperimentPage);
+      const harness = await getHarness(ExperimentPageHarness);
+
+      expect(await harness.hasStudyBadge()).toBe(false);
+      expect(await harness.hasExperimentTypeRow()).toBe(false);
+      expect(await harness.getNotesSectionTitle()).toBe('Notes');
+      expect(await harness.getNotesText()).toBe('Standard notes');
+      expect(await harness.hasStudyConfigSummary()).toBe(false);
+      expect(await harness.getStopButtonText()).toContain('Stop Experiment');
+      expect(await harness.hasRestartButton()).toBe(true);
+      expect(await harness.getTabLabels()).toEqual(['Work Units', 'Artifacts', 'Status History']);
+    });
+
+    it('keeps EXPERIMENT_TYPE_UNSPECIFIED experiments unchanged', async () => {
+      state.experimentService.getExperiment.mockReturnValue(
+        of({ ...MOCK_EXPERIMENT, experimentType: 'EXPERIMENT_TYPE_UNSPECIFIED' }),
+      );
+      bootstrap(ExperimentPage);
+      const harness = await getHarness(ExperimentPageHarness);
+
+      expect(await harness.hasStudyBadge()).toBe(false);
+      expect(await harness.hasExperimentTypeRow()).toBe(false);
+      expect(await harness.getNotesSectionTitle()).toBe('Notes');
+      expect(await harness.hasStudyConfigSummary()).toBe(false);
+      expect(await harness.hasRestartButton()).toBe(true);
+    });
+
+    it('relabels Stop to Stop current trials with honest dialog and snackbar and hides Restart on STUDY', async () => {
+      state.experimentService.getExperiment.mockReturnValue(of(STUDY_EXPERIMENT));
+      state.confirmDialogService.open.mockReturnValue(of(true));
+      state.workUnitsService.batchStopWorkUnits.mockReturnValue(of({}));
+      bootstrap(ExperimentPage);
+      const harness = await getHarness(ExperimentPageHarness);
+
+      expect(await harness.hasRestartButton()).toBe(false);
+      const stopLabel = await harness.getStopButtonText();
+      expect(stopLabel).toContain('Stop current trials');
+      expect(stopLabel).not.toContain('Stop Experiment');
+
+      await harness.clickStopExperiment();
+
+      expect(state.confirmDialogService.open).toHaveBeenCalledWith({
+        title: 'Stop Current Trials',
+        message: expect.stringMatching(/current trials.*not cancel the study.*budget/i),
+      });
+      expect(state.workUnitsService.batchStopWorkUnits).toHaveBeenCalledWith('123');
+      expect(state.snackbarService.open).toHaveBeenCalledWith('Stopping current trials.');
+    });
+
+    it('shows matching snackbar error when Stop current trials fails on STUDY', async () => {
+      state.experimentService.getExperiment.mockReturnValue(of(STUDY_EXPERIMENT));
+      state.confirmDialogService.open.mockReturnValue(of(true));
+      state.workUnitsService.batchStopWorkUnits.mockReturnValue(throwError(() => 'rpc error'));
+      bootstrap(ExperimentPage);
+      const harness = await getHarness(ExperimentPageHarness);
+
+      await harness.clickStopExperiment();
+
+      expect(state.snackbarService.open).toHaveBeenCalledWith(
+        'Failed to stop current trials, error: rpc error',
+      );
+    });
+
+    it('hides Stop button for inactive STUDY experiments', async () => {
+      state.experimentService.getExperiment.mockReturnValue(
+        of({
+          ...STUDY_EXPERIMENT,
+          status: { ...STUDY_EXPERIMENT.status, activeState: 'INACTIVE' },
+        }),
+      );
+      bootstrap(ExperimentPage);
+      const harness = await getHarness(ExperimentPageHarness);
+
+      expect(await harness.hasStopButton()).toBe(false);
+      expect(await harness.hasRestartButton()).toBe(false);
+    });
+  });
+
+  describe('Route change isolation and shared experiment stream', () => {
+    const EXP_123: Experiment = {
+      ...MOCK_EXPERIMENT,
+      name: 'experiments/123',
+      title: 'Experiment 123',
+      urls: [{ displayName: 'Logs 123', url: 'https://example.com/123' }],
+    };
+    const EXP_456: Experiment = {
+      ...MOCK_EXPERIMENT,
+      name: 'experiments/456',
+      title: 'Experiment 456',
+      urls: [{ displayName: 'Logs 456', url: 'https://example.com/456' }],
+    };
+
+    it('clears old metadata and URLs immediately on route change while new response is pending', async () => {
+      const delayed456$ = new Subject<Experiment>();
+      state.experimentService.getExperiment
+        .mockReturnValueOnce(of(EXP_123))
+        .mockReturnValueOnce(delayed456$);
+
+      bootstrap(ExperimentPage);
+      const harness = await getHarness(ExperimentPageHarness);
+
+      expect(await harness.getTitleText()).toBe('Experiment 123');
+      expect(await harness.getUrlLinkHrefs()).toEqual(['https://example.com/123']);
+
+      state.paramMap.next(convertToParamMap({ xid: '456' }));
+
+      expect(await harness.hasTitle()).toBe(false);
+      expect(await harness.hasUrlsWidget()).toBe(false);
+      expect(await harness.isLoading()).toBe(true);
+      expect(await harness.isRefreshing()).toBe(false);
+
+      delayed456$.next(EXP_456);
+      delayed456$.complete();
+
+      expect(await harness.getTitleText()).toBe('Experiment 456');
+      expect(await harness.getUrlLinkHrefs()).toEqual(['https://example.com/456']);
+      expect(await harness.hasLoadingBar()).toBe(false);
+    });
+
+    it('keeps old metadata hidden when new XID fetch fails and recovers on refresh', async () => {
+      state.experimentService.getExperiment
+        .mockReturnValueOnce(of(EXP_123))
+        .mockReturnValueOnce(throwError(() => new Error('not found')))
+        .mockReturnValueOnce(of(EXP_456));
+
+      const comp = bootstrap(ExperimentPage);
+      const harness = await getHarness(ExperimentPageHarness);
+      expect(await harness.getTitleText()).toBe('Experiment 123');
+
+      state.paramMap.next(convertToParamMap({ xid: '456' }));
+
+      expect(state.snackbarService.open).toHaveBeenCalledWith(
+        'Failed to fetch experiment: not found',
+      );
+      expect(await harness.hasTitle()).toBe(false);
+      expect(await harness.hasUrlsWidget()).toBe(false);
+      expect(await harness.hasLoadingBar()).toBe(false);
+
+      comp.refresh();
+
+      expect(await harness.getTitleText()).toBe('Experiment 456');
+      expect(await harness.getUrlLinkHrefs()).toEqual(['https://example.com/456']);
+    });
+
+    it('keeps loading bar visible when an in-flight fetch is superseded by route change or refresh', async () => {
+      const firstRequest$ = new Subject<Experiment>();
+      const secondRequest$ = new Subject<Experiment>();
+      const thirdRequest$ = new Subject<Experiment>();
+      state.experimentService.getExperiment
+        .mockReturnValueOnce(firstRequest$)
+        .mockReturnValueOnce(secondRequest$)
+        .mockReturnValueOnce(thirdRequest$);
+
+      const comp = bootstrap(ExperimentPage);
+      const harness = await getHarness(ExperimentPageHarness);
+      expect(await harness.isLoading()).toBe(true);
+
+      state.paramMap.next(convertToParamMap({ xid: '456' }));
+      expect(await harness.isLoading()).toBe(true);
+
+      comp.refresh();
+      expect(await harness.isLoading()).toBe(true);
+
+      thirdRequest$.next(EXP_456);
+      thirdRequest$.complete();
+
+      expect(await harness.hasLoadingBar()).toBe(false);
+      expect(await harness.getTitleText()).toBe('Experiment 456');
+    });
+
+    it('makes exactly one getExperiment request per initial load, refresh, and route change', async () => {
+      state.experimentService.getExperiment.mockReturnValue(of(EXP_123));
+      const comp = bootstrap(ExperimentPage);
+      await getHarness(ExperimentPageHarness);
+
+      expect(state.experimentService.getExperiment).toHaveBeenCalledTimes(1);
+      expect(state.experimentService.getExperiment).toHaveBeenLastCalledWith('123');
+
+      comp.refresh();
+      await getHarness(ExperimentPageHarness);
+      expect(state.experimentService.getExperiment).toHaveBeenCalledTimes(2);
+
+      state.experimentService.getExperiment.mockReturnValue(of(EXP_456));
+      state.paramMap.next(convertToParamMap({ xid: '456' }));
+      await getHarness(ExperimentPageHarness);
+      expect(state.experimentService.getExperiment).toHaveBeenCalledTimes(3);
+      expect(state.experimentService.getExperiment).toHaveBeenLastCalledWith('456');
+    });
   });
 });

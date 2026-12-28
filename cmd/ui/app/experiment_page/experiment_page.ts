@@ -22,13 +22,15 @@ import { MatIconModule } from '@angular/material/icon';
 import { MatTabsModule } from '@angular/material/tabs';
 import { MatTooltipModule } from '@angular/material/tooltip';
 import { ActivatedRoute } from '@angular/router';
-import { BehaviorSubject, combineLatest, EMPTY, Observable } from 'rxjs';
+import { BehaviorSubject, defer, EMPTY, Observable } from 'rxjs';
 import {
   catchError,
+  distinctUntilChanged,
   filter,
   finalize,
   map,
   shareReplay,
+  startWith,
   switchMap,
   tap,
   withLatestFrom,
@@ -59,7 +61,30 @@ import { SidePanelService } from 'app/side_panel/side_panel_service';
 
 import { ParallelCoordinatesDashboard } from './parallel_coordinates_dashboard/parallel_coordinates_dashboard';
 import { StudyBudgetScorecard } from './study_scorecards/study_budget_scorecard';
+import { StudyConfigSummary } from './study_scorecards/study_config_summary';
 import { WorkUnitsTable } from './work_units_table/work_units_table';
+
+interface StopOperationCopy {
+  readonly operationName: string;
+  readonly confirmTitle: string;
+  readonly confirmMessage: string;
+  readonly successMessage: string;
+}
+
+const STANDARD_STOP_COPY: StopOperationCopy = {
+  operationName: 'stop experiment',
+  confirmTitle: 'Stop Experiment',
+  confirmMessage: 'Are you sure you want to stop all of the work units in this experiment?',
+  successMessage: 'Stopping experiment.',
+};
+
+const STUDY_STOP_COPY: StopOperationCopy = {
+  operationName: 'stop current trials',
+  confirmTitle: 'Stop Current Trials',
+  confirmMessage:
+    'This stops the current trials, does not cancel the study, and the study may launch more trials until its budget is used. Continue?',
+  successMessage: 'Stopping current trials.',
+};
 
 /**
  * Display details for a single experiment.
@@ -78,6 +103,7 @@ import { WorkUnitsTable } from './work_units_table/work_units_table';
     LoadingBar,
     ParallelCoordinatesDashboard,
     StudyBudgetScorecard,
+    StudyConfigSummary,
     WorkUnitsTable,
     PriorityChip,
     ArtifactsList,
@@ -98,7 +124,7 @@ export class ExperimentPage {
   readonly workUnitsTable = viewChild(WorkUnitsTable);
   readonly parallelCoordinatesDashboard = viewChild(ParallelCoordinatesDashboard);
   protected xid$: Observable<string>;
-  protected experiment$: Observable<Experiment>;
+  protected experiment$: Observable<Experiment | null>;
   protected isExperimentLoading$ = new BehaviorSubject<boolean>(false);
   protected urls$: Observable<ProcessedUrl[]>;
   protected readonly StatusOption = StatusOption;
@@ -121,7 +147,10 @@ export class ExperimentPage {
   constructor() {
     const route = inject(ActivatedRoute);
 
-    this.xid$ = route.paramMap.pipe(map((params) => params.get('xid')!));
+    this.xid$ = route.paramMap.pipe(
+      map((params) => params.get('xid')!),
+      distinctUntilChanged(),
+    );
     this.experiment$ = this.initExperimentStream();
     this.urls$ = this.initUrlsStream();
 
@@ -140,14 +169,15 @@ export class ExperimentPage {
     this.parallelCoordinatesDashboard()?.refresh();
   }
 
-  stopExperiment() {
+  stopExperiment(experiment?: Experiment | null) {
+    const copy = this.isStudyExperiment(experiment) ? STUDY_STOP_COPY : STANDARD_STOP_COPY;
     this.executeBatchOperation(
-      /* operationName= */ 'stop experiment',
-      /* confirmTitle= */ 'Stop Experiment',
-      /* confirmMessage= */ 'Are you sure you want to stop all of the work units in this experiment?',
+      /* operationName= */ copy.operationName,
+      /* confirmTitle= */ copy.confirmTitle,
+      /* confirmMessage= */ copy.confirmMessage,
       /* loadingSubject$= */ this.isStopping$,
       /* batchAction= */ (xid) => this.workUnitsService.batchStopWorkUnits(xid),
-      /* successMessage= */ 'Stopping experiment.',
+      /* successMessage= */ copy.successMessage,
     );
   }
 
@@ -187,33 +217,47 @@ export class ExperimentPage {
     }
   }
 
-  isExperimentStoppable(experiment: Experiment): boolean {
+  isStudyExperiment(experiment: Experiment | null | undefined): boolean {
+    return experiment?.experimentType === 'STUDY';
+  }
+
+  isExperimentStoppable(experiment: Experiment | null | undefined): boolean {
     return experiment?.status?.activeState === 'ACTIVE';
   }
 
-  private initExperimentStream(): Observable<Experiment> {
-    return combineLatest([this.xid$, this.refreshTrigger]).pipe(
-      tap(() => {
-        this.isExperimentLoading$.next(true);
+  private initExperimentStream(): Observable<Experiment | null> {
+    let latestRequestId = 0;
+    return this.xid$.pipe(
+      switchMap((xid) => {
+        ++latestRequestId;
+        return this.refreshTrigger.pipe(
+          switchMap(() => {
+            const requestId = ++latestRequestId;
+            return defer(() => {
+              this.isExperimentLoading$.next(true);
+              return this.experimentService.getExperiment(xid);
+            }).pipe(
+              catchError((error) => {
+                this.snackbarService.open(`Failed to fetch experiment: ${error.message || error}`);
+                return EMPTY;
+              }),
+              finalize(() => {
+                if (requestId === latestRequestId) {
+                  this.isExperimentLoading$.next(false);
+                }
+              }),
+            );
+          }),
+          startWith(null),
+        );
       }),
-      switchMap(([xid]) =>
-        this.experimentService.getExperiment(xid).pipe(
-          finalize(() => {
-            this.isExperimentLoading$.next(false);
-          }),
-          catchError((error) => {
-            this.snackbarService.open(`Failed to fetch experiment: ${error.message || error}`);
-            return EMPTY;
-          }),
-        ),
-      ),
-      shareReplay(1),
+      shareReplay({ bufferSize: 1, refCount: true }),
     );
   }
 
   private initUrlsStream(): Observable<ProcessedUrl[]> {
     return this.experiment$.pipe(
-      map((experiment) => processUrls(experiment?.urls ?? [], experiment)),
+      map((experiment) => (experiment ? processUrls(experiment.urls ?? [], experiment) : [])),
     );
   }
 
