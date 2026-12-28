@@ -70,6 +70,17 @@ service ExperimentStateService {
     option (google.api.method_signature) = "name";
   }
 
+  // Records the latest healthy reconcile heartbeat timestamp for a STUDY
+  // experiment. Only the study controller may call this method.
+  rpc RecordStudyReconcileHeartbeat(RecordStudyReconcileHeartbeatRequest)
+      returns (google.protobuf.Empty) {
+    option (google.api.http) = {
+      post: "/v1/{name=experiments/*}:recordStudyReconcileHeartbeat"
+      body: "*"
+    };
+    option (google.api.method_signature) = "name";
+  }
+
   // Gets the current state and metadata of an experiment.
   // AIP-131 compliant.
   rpc GetExperiment(GetExperimentRequest) returns (Experiment) {
@@ -468,6 +479,18 @@ message UpdateExperimentLaunchStateRequest {
 
 message CompleteStudyFinalizationRequest {
   // The resource name of the study experiment to mark as finalized.
+  // Format: experiments/{xid}
+  string name = 1 [
+    (google.api.field_behavior) = REQUIRED,
+    (google.api.resource_reference) = {
+      type: "cloud.xmanager.googleapis.com/Experiment"
+    }
+  ];
+}
+
+message RecordStudyReconcileHeartbeatRequest {
+  // The resource name of the study experiment whose reconcile heartbeat is
+  // being recorded.
   // Format: experiments/{xid}
   string name = 1 [
     (google.api.field_behavior) = REQUIRED,

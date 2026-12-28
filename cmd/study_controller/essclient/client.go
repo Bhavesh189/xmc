@@ -171,6 +171,15 @@ func (c *Client) CompleteStudyFinalization(ctx context.Context, name string) (*s
 	return c.ess.CompleteStudyFinalization(ctx, &spb.CompleteStudyFinalizationRequest{Name: name})
 }
 
+// RecordStudyReconcileHeartbeat records the latest healthy reconcile heartbeat for a STUDY experiment in ESS.
+func (c *Client) RecordStudyReconcileHeartbeat(ctx context.Context, name string) error {
+	if c == nil || c.ess == nil {
+		return errors.New("ess client is not initialized")
+	}
+	_, err := c.ess.RecordStudyReconcileHeartbeat(ctx, &spb.RecordStudyReconcileHeartbeatRequest{Name: name})
+	return err
+}
+
 // Close closes the underlying gRPC connection.
 func (c *Client) Close() error {
 	if c == nil || c.conn == nil {
