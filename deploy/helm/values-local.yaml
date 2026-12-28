@@ -78,3 +78,12 @@ ui:
   enabled: true
   image: "ui-image:latest"
   apiUrl: "http://localhost:8080/v1"
+
+# Lower default container requests injected by cpu-queue LimitRange so local KinD
+# clusters and 2-vCPU CI runners are not starved by work unit pods.
+queues:
+  cpu:
+    limits:
+      defaultRequest:
+        cpu: "50m"
+        memory: "64Mi"

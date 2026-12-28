@@ -212,6 +212,13 @@ ui:
   enabled: true
   image: "ui-image:latest"
   apiUrl: "http://localhost:8080/v1"
+
+queues:
+  cpu:
+    limits:
+      defaultRequest:
+        cpu: "50m"
+        memory: "64Mi"
 """
         os.makedirs(self.cfg.temp_dir, exist_ok=True)
         with open(self.values_file, "w", encoding="utf-8") as vf:

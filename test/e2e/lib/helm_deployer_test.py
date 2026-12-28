@@ -100,6 +100,15 @@ class TestHelmDeployer(unittest.TestCase):
         self.assertIn("gateway:\n  enabled: false\n  gke:\n    enabled: false", values)
         self.assertIn("vpa:\n  enabled: false", values)
         self.assertIn('certs:\n  validator:\n    existingSecret: "validation-secret"', values)
+        self.assertIn(
+            "queues:\n"
+            "  cpu:\n"
+            "    limits:\n"
+            "      defaultRequest:\n"
+            '        cpu: "50m"\n'
+            '        memory: "64Mi"',
+            values,
+        )
 
     def test_generate_values_file_for_postgres(self) -> None:
         pg_cfg = E2EConfig(
