@@ -92,7 +92,7 @@ class RedisInClusterTest(unittest.TestCase):
 
     def test_non_dev_rejects_missing_or_default_password(self) -> None:
         """Non-dev deployments fail closed when redisPassword is empty, whitespace, or default."""
-        invalid_overrides = (
+        invalid_overrides: tuple[tuple[str, dict[str, str]], ...] = (
             ("chart default placeholder", {}),
             ("empty string", {"redisPassword": ""}),
             ("whitespace only", {"redisPassword": "   "}),
