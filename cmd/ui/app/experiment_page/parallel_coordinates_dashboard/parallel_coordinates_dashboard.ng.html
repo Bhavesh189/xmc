@@ -39,7 +39,37 @@ limitations under the License.
         class="parallel-chart-canvas"
         data-testid="parallel-coordinates-canvas"
       ></div>
-      <table class="trajectories-table" mat-table [dataSource]="data.trajectories">
+      @let st = view.view();
+      <div class="bar-row">
+        <span class="pill" data-testid="trial-count-badge" role="status">
+          Showing {{ st.filteredCount }} of {{ data.trajectories.length }} trials
+        </span>
+        @for (b of st.brushes; track b.dim) {
+          <span class="pill" data-testid="active-brush-chip">
+            {{ formatBrushLabel(b) }}
+            <button
+              type="button"
+              class="inline-btn"
+              data-testid="clear-axis-brush-btn"
+              [attr.aria-label]="'Clear filter on ' + b.label"
+              (click)="clearBrush(b.dim)"
+            >
+              <mat-icon aria-hidden="true">close</mat-icon>
+            </button>
+          </span>
+        }
+        @if (st.brushes.length) {
+          <button
+            type="button"
+            mat-button
+            data-testid="clear-all-brushes-btn"
+            (click)="clearBrush()"
+          >
+            Clear all filters
+          </button>
+        }
+      </div>
+      <table class="trajectories-table" mat-table [dataSource]="st.page.rows">
         <ng-container matColumnDef="wid">
           <th *matHeaderCellDef mat-header-cell>WID</th>
           <td *matCellDef="let row" mat-cell>
@@ -71,7 +101,17 @@ limitations under the License.
         }
         @if (data.objective; as objective) {
           <ng-container matColumnDef="objective">
-            <th *matHeaderCellDef mat-header-cell>{{ objective.metricId }}</th>
+            <th *matHeaderCellDef mat-header-cell [attr.aria-sort]="sortDisplay[st.sortDir].aria">
+              <button
+                type="button"
+                class="inline-btn"
+                data-testid="objective-sort-btn"
+                (click)="view.toggleSort()"
+              >
+                <span>{{ objective.metricId }}</span>
+                <mat-icon aria-hidden="true">{{ sortDisplay[st.sortDir].icon }}</mat-icon>
+              </button>
+            </th>
             <td *matCellDef="let row" mat-cell>
               @if (row.objectiveValue !== undefined) {
                 <span class="objective-value">{{ row.objectiveValue }}</span>
@@ -101,10 +141,34 @@ limitations under the License.
         ></tr>
         <tr *matNoDataRow class="mat-row">
           <td class="mat-cell no-trajectories-cell" [attr.colspan]="displayedColumns().length">
-            No trials recorded for this study yet.
+            @if (data.trajectories.length) {
+              No trials match the active axis filters.
+            } @else {
+              No trials recorded for this study yet.
+            }
           </td>
         </tr>
       </table>
+      <div class="bar-row paginator" data-testid="trajectories-paginator">
+        <xmc-page-size-selector
+          [pageSize]="view.pageSize()"
+          [pageSizeOptions]="pageSizeOptions"
+          (pageSizeChange)="view.setPage(view.pageIndex(), $event)"
+        />
+        <span data-testid="page-range-label">{{ st.page.rangeLabel }}</span>
+        @for (btn of st.page.nav; track btn.id) {
+          <button
+            type="button"
+            mat-icon-button
+            [attr.aria-label]="btn.label"
+            [attr.data-testid]="btn.id"
+            [disabled]="btn.off"
+            (click)="view.setPage(btn.p)"
+          >
+            <mat-icon aria-hidden="true">{{ btn.icon }}</mat-icon>
+          </button>
+        }
+      </div>
     </div>
   }
 }
