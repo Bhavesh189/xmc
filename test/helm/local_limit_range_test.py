@@ -36,7 +36,12 @@ def _render_cpu_queue_with_values_file(values_file: str) -> str:
         "--show-only",
         _CPU_QUEUE_TEMPLATE,
     ]
-    result = subprocess.run(command, capture_output=True, text=True, check=True)
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, check=True)
+    except subprocess.CalledProcessError as error:
+        raise RuntimeError(
+            f"`{' '.join(command)}` failed:\nstdout: {error.stdout}\nstderr: {error.stderr}"
+        ) from error
     return result.stdout
 
 

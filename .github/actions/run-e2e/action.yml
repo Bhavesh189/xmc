@@ -101,18 +101,18 @@ runs:
         export PATH="${HOME}/.local/bin:${PATH}"
 
         if ! command -v kubectl &>/dev/null; then
-          curl -fsSL "https://dl.k8s.io/release/v1.32.2/bin/linux/amd64/kubectl" -o "${HOME}/.local/bin/kubectl"
+          curl -fsSL --retry 5 --retry-connrefused --retry-delay 5 "https://dl.k8s.io/release/v1.32.2/bin/linux/amd64/kubectl" -o "${HOME}/.local/bin/kubectl"
           chmod +x "${HOME}/.local/bin/kubectl"
         fi
 
         if ! command -v kind &>/dev/null; then
-          curl -fsSL "https://kind.sigs.k8s.io/dl/v0.29.0/kind-linux-amd64" -o "${HOME}/.local/bin/kind"
+          curl -fsSL --retry 5 --retry-connrefused --retry-delay 5 "https://kind.sigs.k8s.io/dl/v0.29.0/kind-linux-amd64" -o "${HOME}/.local/bin/kind"
           chmod +x "${HOME}/.local/bin/kind"
         fi
 
         if ! command -v helm &>/dev/null; then
           HELM_VERSION="v3.20.1"
-          curl -fsSL "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz" -o /tmp/helm.tar.gz
+          curl -fsSL --retry 5 --retry-connrefused --retry-delay 5 "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz" -o /tmp/helm.tar.gz
           tar -zxvf /tmp/helm.tar.gz -C /tmp linux-amd64/helm
           mv /tmp/linux-amd64/helm "${HOME}/.local/bin/helm"
           rm -rf /tmp/helm.tar.gz /tmp/linux-amd64
