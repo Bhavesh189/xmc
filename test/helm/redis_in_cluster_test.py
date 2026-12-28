@@ -166,8 +166,10 @@ class RedisInClusterTest(unittest.TestCase):
                 self.assertNotIn("--requirepass", dep)
                 self.assertIn("maxmemory 384mb", dep)
                 self.assertIn("maxmemory-policy noeviction", dep)
+                self.assertIn("cat <<'EOF' >> /run/redis/redis.conf", dep)
                 self.assertIn('rename-command FLUSHALL ""', dep)
                 self.assertIn('rename-command CONFIG ""', dep)
+                self.assertIn('rename-command ACL ""', dep)
                 self.assertNotIn("rename-command EVAL", dep)
                 self.assertIn("sizeLimit: 64Mi", dep)
                 self.assertIn("sizeLimit: 1Mi", dep)
@@ -236,18 +238,46 @@ class RedisInClusterTest(unittest.TestCase):
                 self.assertNotEqual(before, after)
 
     def test_custom_image_and_resources_overrides(self) -> None:
-        """Custom redis.inCluster.image and resources override defaults."""
+        """Custom redis.inCluster.image, maxmemory, and resources override defaults."""
         values = {
             "redis.inCluster.enabled": "true",
             "redisPassword": "strong-test-redis-secret",
             "redis.inCluster.image": "redis:7.2-alpine",
+            "redis.inCluster.maxmemory": "768mb",
             "redis.inCluster.resources.requests.cpu": "250m",
             "redis.inCluster.resources.limits.memory": "1Gi",
         }
         dep = render_template(REDIS_DEPLOYMENT, values)
         self.assertIn('image: "redis:7.2-alpine"', dep)
+        self.assertIn("maxmemory 768mb", dep)
         self.assertIn('cpu: "250m"', dep)
         self.assertIn('memory: "1Gi"', dep)
+
+    def test_rejects_invalid_maxmemory_values(self) -> None:
+        """Rejects unsafe or non-positive redis.inCluster.maxmemory in both dev and non-dev."""
+        invalid_maxmemory: tuple[tuple[str, str], ...] = (
+            ("shell command substitution", "384mb $(id)"),
+            ("newline directive injection", "384mb\nrename-command CONFIG CONFIG"),
+            ("zero disables cap", "0"),
+            ("non-numeric", "unlimited"),
+            ("whitespace", "   "),
+        )
+        for is_dev in ("false", "true"):
+            for label, maxmemory in invalid_maxmemory:
+                with self.subTest(is_dev=is_dev, case=label):
+                    with self.assertRaisesRegex(
+                        RuntimeError,
+                        "redis.inCluster.maxmemory must be a positive Redis memory size",
+                    ):
+                        render_template(
+                            REDIS_DEPLOYMENT,
+                            {
+                                "redis.inCluster.enabled": "true",
+                                "isDevEnvironment": is_dev,
+                                "redisPassword": "strong-test-redis-secret",
+                            },
+                            string_values={"redis.inCluster.maxmemory": maxmemory},
+                        )
 
 
 if __name__ == "__main__":

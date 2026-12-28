@@ -541,7 +541,7 @@ deployment_groups:
         value: '$(vars.deploy_redis ? format("%s:%s", redis.redis_host, redis.redis_port) : vars.redis_addr)'
         type: string
       - name: redisPassword
-        value: '$(vars.deploy_redis ? redis.auth_string : replace(vars.redis_password, ",", "\\,"))'
+        value: '$(vars.deploy_redis ? redis.auth_string : replace(replace(vars.redis_password, "\\", "\\\\"), ",", "\\,"))'
         type: string
       - name: certs.type
         value: "gts"

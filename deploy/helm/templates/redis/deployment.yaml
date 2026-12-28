@@ -68,10 +68,15 @@ spec:
             echo "REDIS_PASSWORD must not be empty" >&2
             exit 1
           fi
-          escaped_pw=$(printf '%s' "$REDIS_PASSWORD" | sed 's/\\/\\\\/g; s/"/\\"/g')
+          stripped_pw=$(printf '%s' "$REDIS_PASSWORD" | LC_ALL=C tr -d '\000-\037\177')
+          if [ "$stripped_pw" != "$REDIS_PASSWORD" ]; then
+            echo "REDIS_PASSWORD must not contain control characters" >&2
+            exit 1
+          fi
+          escaped_pw=$(printf '%s\n' "$REDIS_PASSWORD" | sed 's/\\/\\\\/g; s/"/\\"/g')
           umask 077
-          cat <<EOF > /run/redis/redis.conf
-          requirepass "$escaped_pw"
+          printf 'requirepass "%s"\n' "$escaped_pw" > /run/redis/redis.conf
+          cat <<'EOF' >> /run/redis/redis.conf
           maxmemory {{ $maxmemory }}
           maxmemory-policy noeviction
           save ""
@@ -87,6 +92,7 @@ spec:
           rename-command BGSAVE ""
           rename-command BGREWRITEAOF ""
           rename-command MODULE ""
+          rename-command ACL ""
           EOF
           chmod 0400 /run/redis/redis.conf
         env:

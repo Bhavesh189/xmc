@@ -758,13 +758,25 @@ are not mistaken for enabled flags.
 {{- end -}}
 
 {{/*
-Validates in-cluster Redis secret configuration outside development environments.
-When redis.inCluster.enabled is true and isDevEnvironment is not enabled, refuses to render
-with an empty, whitespace-only, or known placeholder/default redisPassword so production
-deployments cannot silently launch in-cluster Redis with a publicly committed credential.
+Validates in-cluster Redis configuration when redis.inCluster.enabled is true:
+- Always enforces a safe positive Redis memory size for redis.inCluster.maxmemory so
+  arbitrary strings cannot inject shell or redis.conf directives into init-redis-config.
+- Outside development environments (isDevEnvironment=false), refuses to render with an
+  empty, whitespace-only, short, control-character, or known placeholder/default
+  redisPassword so production deployments cannot silently launch in-cluster Redis with
+  a weak or publicly committed credential.
 */}}
 {{- define "xmanager-cloud.validateRedisInCluster" -}}
-{{- if and (eq (include "xmanager-cloud.redisInClusterEnabled" .) "true") (ne (include "xmanager-cloud.authFlagEnabled" .Values.isDevEnvironment) "true") -}}
+{{- if eq (include "xmanager-cloud.redisInClusterEnabled" .) "true" -}}
+{{- $redis := ternary .Values.redis (dict) (kindIs "map" .Values.redis) -}}
+{{- $inCluster := ternary $redis.inCluster (dict) (and (hasKey $redis "inCluster") (kindIs "map" $redis.inCluster)) -}}
+{{- if and (hasKey $inCluster "maxmemory") (not (kindIs "invalid" $inCluster.maxmemory)) (ne (toString $inCluster.maxmemory) "") -}}
+{{- $maxmemory := toString $inCluster.maxmemory -}}
+{{- if not (regexMatch "^[1-9][0-9]*([bB]|[kKmMgG][bB]?)?$" $maxmemory) -}}
+{{- fail "redis.inCluster.maxmemory must be a positive Redis memory size (for example 384mb or 1gb)" -}}
+{{- end -}}
+{{- end -}}
+{{- if ne (include "xmanager-cloud.authFlagEnabled" .Values.isDevEnvironment) "true" -}}
 {{- $pw := "" -}}
 {{- if and (hasKey .Values "redisPassword") (not (kindIs "invalid" .Values.redisPassword)) -}}
 {{- $pw = toString .Values.redisPassword -}}
@@ -776,6 +788,7 @@ deployments cannot silently launch in-cluster Redis with a publicly committed cr
 {{- end -}}
 {{- if or (eq $trimmed "") (eq $lower "null") (eq $lower "your_redis_password") (eq $lower "default-redis-password-12345") (lt (len $trimmed) 16) -}}
 {{- fail "redisPassword must be a non-default secret of at least 16 characters when redis.inCluster.enabled is true outside development environments (isDevEnvironment=false)" -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}

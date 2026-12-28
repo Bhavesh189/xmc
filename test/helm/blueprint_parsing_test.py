@@ -138,7 +138,7 @@ class BlueprintParsingTest(unittest.TestCase):
             set_values.get("redisAddr"),
         )
         self.assertEqual(
-            r'$(vars.deploy_redis ? redis.auth_string : replace(vars.redis_password, ",", "\\,"))',
+            r'$(vars.deploy_redis ? redis.auth_string : replace(replace(vars.redis_password, "\\", "\\\\"), ",", "\\,"))',
             set_values.get("redisPassword"),
         )
 
