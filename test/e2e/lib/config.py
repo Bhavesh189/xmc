@@ -35,6 +35,13 @@ DEFAULT_VIEWER_USER = "viewer@xmc.local"
 DEFAULT_VIEWER_PASSWORD = "password123"
 DEFAULT_UNAUTHORIZED_USER = "unauthorized@xmc.local"
 DEFAULT_UNAUTHORIZED_PASSWORD = "password123"
+DEFAULT_STUDY_CONTROLLER_USER = "study-controller@xmc.local"
+DEFAULT_STUDY_CONTROLLER_PASSWORD = "password123"
+
+# HPO opt-in preview profile and default test script path
+HPO_PREVIEW_PROFILE = "stable-2026b"
+DEFAULT_HPO_TEST_SCRIPT_REL = os.path.join("test", "e2e", "test_hpo_e2e.py")
+_PROFILE_STATUS_PREVIEW = "preview"
 
 # Developer / Admin alias
 DEFAULT_DEV_EMAIL = DEFAULT_ADMIN_USER
@@ -152,12 +159,18 @@ class E2EConfig:
     ess_db: str = ""
     xid_db: str = ""
     temp_dir: str = ""
+    hpo: bool = False
+    allow_preview_profile: bool = False
 
     def __post_init__(self) -> None:
         if isinstance(self.tier, str):
             self.tier = E2ETier(self.tier)
         if isinstance(self.db_backend, str):
             self.db_backend = DatabaseBackend(self.db_backend)
+        if self.hpo:
+            self.tier = E2ETier.WORKLOAD
+            if not self.test_script:
+                self.test_script = os.path.join(self.workspace_root, DEFAULT_HPO_TEST_SCRIPT_REL)
         ts = int(time.time())  # noqa: TID251
         suffix = uuid.uuid4().hex[:6]
         if not self.ess_db:
@@ -184,6 +197,53 @@ class E2EConfig:
         if self.tier == E2ETier.WORKLOAD:
             return list(E2E_WORKLOAD_VENV_DEPENDENCIES)
         return list(E2E_UI_VENV_DEPENDENCIES)
+
+
+def profile_release_status(workspace_root: str, profile: str = HPO_PREVIEW_PROFILE) -> str:
+    """Reads the release ``status`` from ``deploy/profiles/<profile>/profile.yaml``."""
+    profile_yaml = os.path.join(workspace_root, "deploy", "profiles", profile, "profile.yaml")
+    if not os.path.isfile(profile_yaml):
+        return _PROFILE_STATUS_PREVIEW if profile == HPO_PREVIEW_PROFILE else "stable"
+    with open(profile_yaml, encoding="utf-8") as handle:
+        for raw_line in handle:
+            line = raw_line.split("#", 1)[0].strip()
+            if line.startswith("status:"):
+                return line.split(":", 1)[1].strip().strip("\"'") or "stable"
+    return "stable"
+
+
+def check_preview_profile_opt_in(
+    *, hpo: bool, allow_preview_profile: bool, workspace_root: str
+) -> None:
+    """Refuses preview profile ``stable-2026b`` without ``--allow-preview-profile``."""
+    status = profile_release_status(workspace_root, HPO_PREVIEW_PROFILE)
+    if not hpo or status != _PROFILE_STATUS_PREVIEW:
+        return
+    caveat = "it is not released and may change incompatibly before release"
+    if not allow_preview_profile:
+        raise ValueError(
+            f"Refusing to deploy preview profile {HPO_PREVIEW_PROFILE}: {caveat}. "
+            "Pass --allow-preview-profile with --hpo to proceed."
+        )
+    logger.warning("Deploying preview profile (%s); %s.", HPO_PREVIEW_PROFILE, caveat)
+
+
+def validate_preview_profile_access(config: E2EConfig) -> None:
+    """Validates preview profile opt-in for an ``E2EConfig`` instance."""
+    check_preview_profile_opt_in(
+        hpo=config.hpo,
+        allow_preview_profile=config.allow_preview_profile,
+        workspace_root=config.workspace_root,
+    )
+
+
+def add_allow_preview_profile_flag(parser: argparse.ArgumentParser) -> None:
+    """Adds ``--allow-preview-profile`` matching ``tools/common/tool_utils.py``."""
+    parser.add_argument(
+        "--allow-preview-profile",
+        action="store_true",
+        help="Allow deploying a preview component profile (profile.yaml status: preview).",
+    )
 
 
 def parse_args(args: list[str] | None = None) -> E2EConfig:
@@ -265,8 +325,25 @@ def parse_args(args: list[str] | None = None) -> E2EConfig:
         default=os.environ.get("XMC_E2E_DB_BACKEND", DatabaseBackend.SPANNER.value),
         help="Database backend for the XMC stack ('spanner' or 'postgres', default: spanner)",
     )
+    parser.add_argument(
+        "--hpo",
+        action="store_true",
+        help=(
+            "Enable opt-in HPO KinD scenario mode (deploys stable-2026b, Vizier fixture, "
+            "ClickHouse, and study-controller; selects workload tier and test_hpo_e2e.py)"
+        ),
+    )
+    add_allow_preview_profile_flag(parser)
 
     parsed = parser.parse_args(args)
+    try:
+        check_preview_profile_opt_in(
+            hpo=parsed.hpo,
+            allow_preview_profile=parsed.allow_preview_profile,
+            workspace_root=parsed.workspace_root,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
     return E2EConfig(
         project_id=parsed.project_id,
         spanner_instance=parsed.spanner_instance,
@@ -280,4 +357,6 @@ def parse_args(args: list[str] | None = None) -> E2EConfig:
         test_script=parsed.test_script,
         tier=E2ETier(parsed.tier),
         db_backend=DatabaseBackend(parsed.db_backend),
+        hpo=parsed.hpo,
+        allow_preview_profile=parsed.allow_preview_profile,
     )

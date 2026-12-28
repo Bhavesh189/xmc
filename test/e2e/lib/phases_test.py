@@ -31,6 +31,7 @@ class TestPhase(unittest.TestCase):
             Phase.SPANNER_SETUP: True,
             Phase.POSTGRES_SETUP: True,
             Phase.HELM_DEPLOY: False,
+            Phase.HPO_DEPLOY: False,
             Phase.TESTS: False,
         }
 

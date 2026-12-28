@@ -227,6 +227,8 @@ ui:
         if ns == "xmc":
             df.write(f"=== JOBS (ns: {ns}) ===\n")
             df.write(self._kubectl_report("get", "jobs", "-n", ns, "-o", "wide"))
+            df.write(f"=== COMPONENTS (ns: {ns}) ===\n")
+            df.write(self._kubectl_report("get", "components.xmc.dev", "-n", ns, "-o", "wide"))
         df.write(f"=== EVENTS (ns: {ns}) ===\n")
         df.write(
             self._kubectl_report("get", "events", "-n", ns, "--sort-by=.metadata.creationTimestamp")
