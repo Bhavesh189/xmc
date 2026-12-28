@@ -26,7 +26,13 @@ import os
 import re
 import unittest
 
-from chart_test_lib import BLUEPRINT_PATH, find_repo_file, render_chart, require_helm
+from chart_test_lib import (
+    BLUEPRINT_PATH,
+    extract_module_block,
+    find_repo_file,
+    render_chart,
+    require_helm,
+)
 
 # Every deployment the chart gates behind a toggle, turned on together: a service account that only
 # renders for one release still needs its binding, so the suite has to see all of them at once. The
@@ -90,6 +96,7 @@ def bound_service_accounts(blueprint: str) -> set[str]:
 class WorkloadIdentityBindingTest(unittest.TestCase):
     """Covers the chart-to-blueprint agreement that gives annotated pods a usable identity."""
 
+    blueprint_text: str
     bound: set[str]
     annotated: set[str]
 
@@ -97,7 +104,8 @@ class WorkloadIdentityBindingTest(unittest.TestCase):
     def setUpClass(cls) -> None:
         require_helm()
         with open(find_repo_file(BLUEPRINT_PATH), encoding="utf-8") as blueprint:
-            cls.bound = bound_service_accounts(blueprint.read())
+            cls.blueprint_text = blueprint.read()
+        cls.bound = bound_service_accounts(cls.blueprint_text)
         cls.annotated = annotated_service_accounts(
             render_chart(ALL_SERVICES_ENABLED)
         ) | annotated_service_accounts(
@@ -111,9 +119,36 @@ class WorkloadIdentityBindingTest(unittest.TestCase):
     def test_the_chart_annotates_service_accounts(self) -> None:
         """Guards the two set comparisons below from passing on an empty rendering."""
         self.assertIn("experiment-server", self.annotated)
+        self.assertIn("rod-data-provider-service-account", self.annotated)
         self.assertIn("dashboard-service-account", self.annotated)
         self.assertIn("xmc-bridge-sa", self.annotated)
         self.assertIn("xmc-study-controller", self.annotated)
+
+    def test_rod_binding_targets_spanner_workload_service_account(self) -> None:
+        """Verifies ROD binds to workload_service_account, which holds Spanner databaseUser."""
+        rod_block = extract_module_block(self.blueprint_text, "xmc_wi_binding_rod")
+        self.assertRegex(
+            rod_block,
+            re.compile(
+                r"^\s+k8s_service_account_name:\s*rod-data-provider-service-account\s*$",
+                re.MULTILINE,
+            ),
+        )
+        self.assertRegex(
+            rod_block,
+            re.compile(
+                r"^\s+service_account_email:\s*\$\(workload_service_account\.service_account_email\)\s*$",
+                re.MULTILINE,
+            ),
+        )
+        spanner_block = extract_module_block(self.blueprint_text, "db_spanner")
+        self.assertRegex(
+            spanner_block,
+            re.compile(
+                r'role:\s*roles/spanner\.databaseUser\s*\n\s+member:\s*"serviceAccount:\$\(workload_service_account\.service_account_email\)"',
+                re.MULTILINE,
+            ),
+        )
 
     def test_every_annotated_service_account_is_bound(self) -> None:
         """An annotation without a binding is what made the dashboard service unauthenticated."""

@@ -21,7 +21,7 @@ This runbook guides platform operators through the one-time, zero-downtime migra
 
 ### Step 1: Generate and Validate `profile-values.yaml`
 
-Extract your live umbrella Helm values into a `stable-2026a` profile values file and validate it against [`deploy/profiles/stable-2026a/values.schema.json`](../../deploy/profiles/stable-2026a/values.schema.json) (replace `-r xmc` throughout with `xmc-<deployment_name>-<environment>` when your deployment was created via Cluster Toolkit):
+Extract your live umbrella Helm values into a `stable-2026a` profile values file and validate it against [`deploy/profiles/stable-2026a/values.schema.json`](../../deploy/profiles/stable-2026a/values.schema.json) (replace `-r xmc` throughout with `xmc-<environment>` for default Cluster Toolkit v2 deployments, or `xmc-<deployment_name>-<environment>` for legacy Cluster Toolkit deployments):
 
 ```bash
 ./tools/migrations/components/migrate.py prepare \

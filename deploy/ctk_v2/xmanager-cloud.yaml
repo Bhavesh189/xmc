@@ -33,6 +33,10 @@ vars:
 
   namespace: xmc
   environment:
+  # Umbrella Helm release name. Existing deployments created under the legacy
+  # xmc-<deployment_name>-<environment> name must pin it in their deployment YAML
+  # to avoid a ForceNew replacement, or reassign kept CRD/VAP release annotations first.
+  helm_release_name: "xmc-$(vars.environment)"
   gcp_public_cidrs_access_enabled: false
   authorized_cidr: 0.0.0.0/0
   deletion_protection: false
@@ -456,7 +460,7 @@ deployment_groups:
     source: community/modules/management/direct-helm-install
     use: [compute_cluster, redis]
     settings:
-      release_name: xmc-$(vars.deployment_name)-$(vars.environment)
+      release_name: $(vars.helm_release_name)
       chart_name: $(ghpc_stage("../helm"))
       values_yaml:
       - $(ghpc_stage("../helm/values.yaml"))

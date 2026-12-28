@@ -31,6 +31,11 @@ on:
         type: string
         required: false
         default: 'xmc-v2'
+      helm_release_name:
+        description: 'Optional umbrella Helm release name override (defaults to xmc-<deployment_name>-<environment> to preserve existing clusters)'
+        type: string
+        required: false
+        default: ''
       image_tag:
         description: 'Docker image tag to deploy'
         type: string
@@ -410,9 +415,16 @@ jobs:
           POSTGRES_XID_DATABASE: '${{ inputs.postgres_xid_database || secrets.GCP_POSTGRES_XID_DATABASE }}'
           POSTGRES_SSL_MODE: "${{ secrets.GCP_POSTGRES_SSL_MODE || inputs.postgres_ssl_mode || 'require' }}"
           ENABLE_IN_CLUSTER_POSTGRES: '${{ inputs.enable_in_cluster_postgres }}'
+          HELM_RELEASE_NAME: '${{ inputs.helm_release_name }}'
         run: |
           if [ "${DATABASE_BACKEND}" != "spanner" ] && [ "${DATABASE_BACKEND}" != "postgres" ]; then
             echo "::error::Invalid database_backend '${DATABASE_BACKEND}'. Expected 'spanner' or 'postgres'."
+            exit 1
+          fi
+
+          RESOLVED_HELM_RELEASE_NAME="${HELM_RELEASE_NAME:-xmc-${DEPLOYMENT_NAME}-${ENVIRONMENT}}"
+          if [[ "${RESOLVED_HELM_RELEASE_NAME}" == *$'\n'* ]] || ! [[ "${RESOLVED_HELM_RELEASE_NAME}" =~ ^[a-z0-9]([-a-z0-9]{0,51}[a-z0-9])?$ ]]; then
+            echo "::error::Invalid helm_release_name '${RESOLVED_HELM_RELEASE_NAME}'; expected a DNS-1123 label <= 53 characters."
             exit 1
           fi
 
@@ -429,6 +441,7 @@ jobs:
             redis_region: "${REGION}"
             domain_name: "${DOMAIN_NAME}"
             environment: "${ENVIRONMENT}"
+            helm_release_name: "${RESOLVED_HELM_RELEASE_NAME}"
             xmc_acr_target: "${XMC_ACR_TARGET}"
             image_registry: "${XMC_ACR_TARGET}"
             image_tag: "${IMAGE_TAG}"
