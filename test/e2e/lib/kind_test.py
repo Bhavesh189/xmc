@@ -337,7 +337,7 @@ class TestKindClusterManager(unittest.TestCase):
         self.assertFalse(self.mgr.exists())
 
     @patch("test.e2e.lib.kind.run_cmd")
-    def test_create_kind_cluster_ensure_namespace_creates_when_missing(self, mock_run):
+    def test_create_kind_cluster_ensures_namespace_creates_when_missing(self, mock_run):
         from test.e2e.lib.kind import create_kind_cluster
 
         mock_run.side_effect = [
@@ -346,7 +346,7 @@ class TestKindClusterManager(unittest.TestCase):
             subprocess.CompletedProcess(args=[], returncode=1, stdout=""),
             subprocess.CompletedProcess(args=[], returncode=0, stdout=""),
         ]
-        create_kind_cluster("dev-cluster", "/cfg/kind.yaml", ensure_namespace=True)
+        create_kind_cluster("dev-cluster", "/cfg/kind.yaml")
         mock_run.assert_any_call(
             ["kubectl", "--context", "kind-dev-cluster", "get", "namespace", "xmc"],
             check=False,
@@ -354,6 +354,18 @@ class TestKindClusterManager(unittest.TestCase):
         )
         mock_run.assert_any_call(
             ["kubectl", "--context", "kind-dev-cluster", "create", "namespace", "xmc"]
+        )
+
+    @patch("test.e2e.lib.kind.run_cmd")
+    def test_create_kind_cluster_skips_namespace_creation_when_present(self, mock_run):
+        from test.e2e.lib.kind import create_kind_cluster
+
+        mock_run.return_value = subprocess.CompletedProcess(args=[], returncode=0, stdout="")
+        create_kind_cluster("dev-cluster", "/cfg/kind.yaml")
+        cmds = [c.args[0] for c in mock_run.call_args_list]
+        self.assertIn(["kubectl", "--context", "kind-dev-cluster", "get", "namespace", "xmc"], cmds)
+        self.assertNotIn(
+            ["kubectl", "--context", "kind-dev-cluster", "create", "namespace", "xmc"], cmds
         )
 
     @patch("test.e2e.lib.kind.run_cmd")

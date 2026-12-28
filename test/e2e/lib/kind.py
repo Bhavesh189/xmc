@@ -56,9 +56,8 @@ def create_kind_cluster(
     *,
     kind_bin: str = "kind",
     node_image: str | None = None,
-    ensure_namespace: bool = False,
 ) -> None:
-    """Provisions a KinD cluster, selects its kube-context, and creates the 'xmc' namespace."""
+    """Provisions a KinD cluster, selects its kube-context, and ensures the 'xmc' namespace."""
     base_cmd = [
         kind_bin,
         "create",
@@ -85,11 +84,7 @@ def create_kind_cluster(
 
     context = f"kind-{cluster_name}"
     run_cmd(["kubectl", "config", "use-context", context])
-    logger.info("Creating namespace 'xmc'...")
-    if not ensure_namespace:
-        run_cmd(["kubectl", "create", "namespace", "xmc"])
-        return
-
+    logger.info("Ensuring namespace 'xmc' exists...")
     res = run_cmd(
         ["kubectl", "--context", context, "get", "namespace", "xmc"],
         check=False,

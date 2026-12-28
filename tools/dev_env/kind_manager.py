@@ -170,7 +170,7 @@ class KindManager:
             raise FileNotFoundError(f"KinD cluster config not found at '{kind_config}'")
 
         log_info(f"=== [KinD] Provisioning cluster '{name}' using config '{kind_config}' ===")
-        create_kind_cluster(name, kind_config, ensure_namespace=True)
+        create_kind_cluster(name, kind_config)
         log_success(f"KinD cluster '{name}' is ready.")
 
     def _resolve_adc_file(self) -> Path:
