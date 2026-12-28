@@ -74,7 +74,8 @@ class LocalRunner:
         2. Cloud Spanner instance and database provisioning with schema migrations.
         3. KinD cluster creation with ingress port mappings (8080 UI, 5556 Dex).
         4. GCP ADC credential, JWT OAuth, and self-signed TLS secret injection.
-        5. Support manifest application (dummy CRDs, Redis, Dex OIDC, Gateway Proxy).
+        5. Support manifest application (Redis, Dex OIDC, Gateway Proxy) and pinned upstream
+           JobSet/Kueue controller installation via ControllerInstaller.
         6. Parallel OCI image compilation via Bazel and loading into KinD nodes.
         7. Dynamic values generation and sanitized Helm chart deployment.
         8. Displays formatted completion banner with active endpoints.

@@ -19,7 +19,10 @@ genrule(
     srcs = ["@jobset_v0_12_0_manifests//file"],
     outs = ["jobset_manifests.yaml"],
     cmd = "cp $< $@",
-    visibility = ["//test/e2e:__subpackages__"],
+    visibility = [
+        "//test/e2e:__subpackages__",
+        "//tools/dev_env:__subpackages__",
+    ],
 )
 
 genrule(
@@ -27,5 +30,8 @@ genrule(
     srcs = ["@kueue_v0_18_2_manifests//file"],
     outs = ["kueue_manifests.yaml"],
     cmd = "cp $< $@",
-    visibility = ["//test/e2e:__subpackages__"],
+    visibility = [
+        "//test/e2e:__subpackages__",
+        "//tools/dev_env:__subpackages__",
+    ],
 )

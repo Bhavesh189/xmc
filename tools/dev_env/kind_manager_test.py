@@ -55,7 +55,7 @@ class KindManagerTest(unittest.TestCase):
             check_preflight_tools(["docker", "kind"])
         self.assertIn("kind", str(ctx.exception))
 
-    @mock.patch("tools.dev_env.kind_manager.run_command")
+    @mock.patch("test.e2e.lib.kind.run_cmd")
     def test_exists_true(self, mock_run: mock.MagicMock) -> None:
         mock_run.return_value = subprocess.CompletedProcess(
             args=["kind", "get", "clusters"],
@@ -65,7 +65,7 @@ class KindManagerTest(unittest.TestCase):
         self.assertTrue(self.manager.exists())
         self.assertTrue(self.manager.cluster_exists("test-kind"))
 
-    @mock.patch("tools.dev_env.kind_manager.run_command")
+    @mock.patch("test.e2e.lib.kind.run_cmd")
     def test_exists_false(self, mock_run: mock.MagicMock) -> None:
         mock_run.return_value = subprocess.CompletedProcess(
             args=["kind", "get", "clusters"],
@@ -75,7 +75,7 @@ class KindManagerTest(unittest.TestCase):
         self.assertFalse(self.manager.exists())
         self.assertFalse(self.manager.cluster_exists("test-kind"))
 
-    @mock.patch("tools.dev_env.kind_manager.run_command")
+    @mock.patch("test.e2e.lib.kind.run_cmd")
     def test_exists_command_failure(self, mock_run: mock.MagicMock) -> None:
         mock_run.return_value = subprocess.CompletedProcess(
             args=["kind", "get", "clusters"],
@@ -85,8 +85,9 @@ class KindManagerTest(unittest.TestCase):
         )
         self.assertFalse(self.manager.exists())
 
-    @mock.patch("tools.dev_env.kind_manager.run_command")
+    @mock.patch("test.e2e.lib.kind.run_cmd")
     def test_create_cluster_new(self, mock_run: mock.MagicMock) -> None:
+        mock_run.return_value = subprocess.CompletedProcess(args=[], returncode=0, stdout="")
         with (
             mock.patch.object(self.manager, "cluster_exists", return_value=False),
             mock.patch.object(
@@ -111,8 +112,9 @@ class KindManagerTest(unittest.TestCase):
         )
         mock_run.assert_any_call(["kubectl", "config", "use-context", "kind-test-kind"])
 
-    @mock.patch("tools.dev_env.kind_manager.run_command")
+    @mock.patch("test.e2e.lib.kind.run_cmd")
     def test_create_cluster_recreate(self, mock_run: mock.MagicMock) -> None:
+        mock_run.return_value = subprocess.CompletedProcess(args=[], returncode=0, stdout="")
         with (
             mock.patch.object(self.manager, "cluster_exists", side_effect=[True, False]),
             mock.patch.object(self.manager, "delete_cluster") as mock_delete,
@@ -145,7 +147,7 @@ class KindManagerTest(unittest.TestCase):
             with self.assertRaises(FileNotFoundError):
                 self.manager.create_cluster()
 
-    @mock.patch("tools.dev_env.kind_manager.run_command")
+    @mock.patch("test.e2e.lib.kind.run_cmd")
     def test_create_secrets_success(self, mock_run: mock.MagicMock) -> None:
         adc_file = Path(self.temp_dir.name) / "adc.json"
         adc_file.write_text("{}")
@@ -153,36 +155,34 @@ class KindManagerTest(unittest.TestCase):
             self.manager.ensure_secrets()
 
         self.assertTrue(mock_run.called)
+        cmds = [c[0][0] for c in mock_run.call_args_list]
+        self.assertFalse(any("redis-secret" in cmd for cmd in cmds))
 
-    @mock.patch("tools.dev_env.kind_manager.run_command")
-    def test_create_secrets_alias(self, mock_run: mock.MagicMock) -> None:
+    def test_create_secrets_alias(self) -> None:
         with mock.patch.object(self.manager, "ensure_secrets") as mock_ensure:
             self.manager.create_secrets("custom-cluster")
             mock_ensure.assert_called_once_with("custom-cluster")
 
-    @mock.patch("tools.dev_env.kind_manager.run_command")
+    @mock.patch("test.e2e.lib.kind.run_cmd")
     def test_delete_cluster(self, mock_run: mock.MagicMock) -> None:
         with mock.patch.object(self.manager, "cluster_exists", return_value=True):
             self.manager.delete_cluster()
 
         mock_run.assert_called_once_with(
-            [
-                "kind",
-                "delete",
-                "cluster",
-                "--name",
-                "test-kind",
-            ]
+            ["kind", "delete", "cluster", "--name", "test-kind"],
+            check=True,
+            timeout=None,
+            stoppable=True,
         )
 
-    @mock.patch("tools.dev_env.kind_manager.run_command")
+    @mock.patch("test.e2e.lib.kind.run_cmd")
     def test_delete_cluster_not_exists(self, mock_run: mock.MagicMock) -> None:
         with mock.patch.object(self.manager, "cluster_exists", return_value=False):
             self.manager.delete_cluster()
 
         mock_run.assert_not_called()
 
-    @mock.patch("tools.dev_env.kind_manager.run_command")
+    @mock.patch("test.e2e.lib.kind.run_cmd")
     def test_apply_secret_generic_splits_first_equal_only(self, mock_run: mock.MagicMock) -> None:
         self.manager._apply_secret_generic(
             "test-secret",
@@ -192,7 +192,7 @@ class KindManagerTest(unittest.TestCase):
         create_cmd = next(c[0][0] for c in mock_run.call_args_list if "create" in c[0][0])
         self.assertIn("--from-literal=jwt-secret=complex=base64=value==", create_cmd)
 
-    @mock.patch("tools.dev_env.kind_manager.run_command")
+    @mock.patch("test.e2e.lib.kind.run_cmd")
     def test_apply_secret_generic_with_files_and_literals(self, mock_run: mock.MagicMock) -> None:
         self.manager._apply_secret_generic(
             "test-secret",
@@ -204,23 +204,7 @@ class KindManagerTest(unittest.TestCase):
         self.assertIn("--from-file=key.json=/path/to/key.json", create_cmd)
         self.assertIn("--from-literal=client-secret=my-secret", create_cmd)
 
-    @mock.patch("tools.dev_env.kind_manager.run_command")
-    def test_apply_secret_generic_applies_helm_metadata(self, mock_run: mock.MagicMock) -> None:
-        self.manager._apply_secret_generic(
-            "test-secret",
-            ["xmc"],
-            literals=["a=b"],
-        )
-        annotate_cmd = next(c[0][0] for c in mock_run.call_args_list if "annotate" in c[0][0])
-        self.assertIn("meta.helm.sh/release-name=xmc", annotate_cmd)
-        self.assertIn("meta.helm.sh/release-namespace=xmc", annotate_cmd)
-        self.assertIn("--overwrite", annotate_cmd)
-
-        label_cmd = next(c[0][0] for c in mock_run.call_args_list if "label" in c[0][0])
-        self.assertIn("app.kubernetes.io/managed-by=Helm", label_cmd)
-        self.assertIn("--overwrite", label_cmd)
-
-    @mock.patch("tools.dev_env.kind_manager.run_command")
+    @mock.patch("test.e2e.lib.kind.run_cmd")
     def test_apply_secret_generic_failure_raises_runtime_error(
         self, mock_run: mock.MagicMock
     ) -> None:
@@ -234,7 +218,7 @@ class KindManagerTest(unittest.TestCase):
             "Failed to create secret 'test-secret' in namespace 'xmc'", str(ctx.exception)
         )
 
-    @mock.patch("tools.dev_env.kind_manager.run_command")
+    @mock.patch("test.e2e.lib.kind.run_cmd")
     def test_ensure_secrets_restricts_tls_key_permissions(self, mock_run: mock.MagicMock) -> None:
         adc_file = Path(self.temp_dir.name) / "adc.json"
         adc_file.write_text("{}")
@@ -251,7 +235,7 @@ class KindManagerTest(unittest.TestCase):
 
         self.assertEqual(oct(tls_key.stat().st_mode & 0o777), oct(0o600))
 
-    @mock.patch("tools.dev_env.kind_manager.run_command")
+    @mock.patch("test.e2e.lib.kind.run_cmd")
     def test_ensure_secrets_includes_tls_sans_and_least_privilege_oauth(
         self, mock_run: mock.MagicMock
     ) -> None:
@@ -269,7 +253,7 @@ class KindManagerTest(unittest.TestCase):
         self.assertFalse(any("--from-file=key.json" in arg for arg in oauth_create))
 
     @mock.patch("tools.dev_env.remote_k8s_manager.setup_remote_k8s_secret")
-    @mock.patch("tools.dev_env.kind_manager.run_command")
+    @mock.patch("test.e2e.lib.kind.run_cmd")
     def test_ensure_secrets_with_remote_k8s(
         self, mock_run: mock.MagicMock, mock_setup_remote: mock.MagicMock
     ) -> None:
@@ -327,11 +311,14 @@ class KindManagerTest(unittest.TestCase):
             with self.assertRaises(FileNotFoundError):
                 self.manager._resolve_adc_file()
 
-    @mock.patch("tools.dev_env.kind_manager.run_command")
-    def test_apply_manifests(self, mock_run: mock.MagicMock) -> None:
+    @mock.patch("tools.dev_env.kind_manager.ControllerInstaller.for_cluster")
+    @mock.patch("test.e2e.lib.kind.run_cmd")
+    def test_apply_manifests(
+        self, mock_run: mock.MagicMock, mock_for_cluster: mock.MagicMock
+    ) -> None:
         manifests_dir = Path(self.temp_dir.name) / "manifests"
         manifests_dir.mkdir(parents=True, exist_ok=True)
-        for mf in ["dummy_crds.yaml", "redis.yaml", "dex.yaml", "gateway_proxy.yaml"]:
+        for mf in ["redis.yaml", "dex.yaml", "gateway_proxy.yaml"]:
             (manifests_dir / mf).write_text("apiVersion: v1\n")
 
         with (
@@ -344,6 +331,9 @@ class KindManagerTest(unittest.TestCase):
         cmd = mock_run.call_args[0][0]
         self.assertIn("kubectl", cmd)
         self.assertIn("apply", cmd)
+        self.assertFalse(any("dummy_crds.yaml" in arg for arg in cmd))
+        mock_for_cluster.assert_called_once_with("test-kind", Path(self.temp_dir.name))
+        mock_for_cluster.return_value.install_all.assert_called_once_with()
 
     def test_apply_manifests_missing_file_raises(self) -> None:
         manifests_dir = Path(self.temp_dir.name) / "nonexistent"
@@ -354,14 +344,15 @@ class KindManagerTest(unittest.TestCase):
             with self.assertRaises(FileNotFoundError):
                 self.manager.apply_manifests()
 
-    @mock.patch("tools.dev_env.kind_manager.run_command")
+    @mock.patch("tools.dev_env.kind_manager.ControllerInstaller.for_cluster")
+    @mock.patch("test.e2e.lib.kind.run_cmd")
     def test_apply_manifests_command_error_raises_value_error(
-        self, mock_run: mock.MagicMock
+        self, mock_run: mock.MagicMock, mock_for_cluster: mock.MagicMock
     ) -> None:
         mock_run.side_effect = subprocess.CalledProcessError(1, ["kubectl", "apply"])
         manifests_dir = Path(self.temp_dir.name) / "manifests"
         manifests_dir.mkdir(parents=True, exist_ok=True)
-        for mf in ["dummy_crds.yaml", "redis.yaml", "dex.yaml", "gateway_proxy.yaml"]:
+        for mf in ["redis.yaml", "dex.yaml", "gateway_proxy.yaml"]:
             (manifests_dir / mf).write_text("apiVersion: v1\n")
 
         with (
@@ -371,6 +362,7 @@ class KindManagerTest(unittest.TestCase):
             with self.assertRaises(ValueError) as ctx:
                 self.manager.apply_manifests()
             self.assertIn("Failed to apply supporting manifests", str(ctx.exception))
+        mock_for_cluster.assert_not_called()
 
     @mock.patch("urllib.request.urlopen")
     def test_check_endpoint_health(self, mock_urlopen: mock.MagicMock) -> None:

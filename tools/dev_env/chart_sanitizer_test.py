@@ -54,6 +54,24 @@ class TestChartSanitizer(unittest.TestCase):
             is_unsupported_kubernetes_doc("apiVersion: rbac.authorization.k8s.io/v1\nkind: Role")
         )
 
+        # Kueue CRs are supported locally via ControllerInstaller
+        self.assertFalse(
+            is_unsupported_kubernetes_doc("apiVersion: kueue.x-k8s.io/v1beta2\nkind: LocalQueue")
+        )
+        self.assertFalse(
+            is_unsupported_kubernetes_doc("apiVersion: kueue.x-k8s.io/v1beta2\nkind: ClusterQueue")
+        )
+        self.assertFalse(
+            is_unsupported_kubernetes_doc(
+                "apiVersion: kueue.x-k8s.io/v1beta2\nkind: ResourceFlavor"
+            )
+        )
+        self.assertFalse(
+            is_unsupported_kubernetes_doc(
+                "apiVersion: kueue.x-k8s.io/v1beta1\nkind: WorkloadPriorityClass"
+            )
+        )
+
         # Cloud-specific API groups
         self.assertTrue(
             is_unsupported_kubernetes_doc("apiVersion: cloud.google.com/v1\nkind: BackendConfig")
@@ -76,9 +94,6 @@ class TestChartSanitizer(unittest.TestCase):
                 "apiVersion: gateway.networking.k8s.io/v1\nkind: HTTPRoute"
             )
         )
-        self.assertTrue(
-            is_unsupported_kubernetes_doc("apiVersion: kueue.x-k8s.io/v1beta1\nkind: LocalQueue")
-        )
 
         # Cloud-specific Kinds
         self.assertTrue(
@@ -89,11 +104,6 @@ class TestChartSanitizer(unittest.TestCase):
         self.assertTrue(
             is_unsupported_kubernetes_doc(
                 "apiVersion: autoscaling.k8s.io/v1\nkind: VerticalPodAutoscaler"
-            )
-        )
-        self.assertTrue(
-            is_unsupported_kubernetes_doc(
-                "apiVersion: kueue.x-k8s.io/v1beta1\nkind: WorkloadPriorityClass"
             )
         )
 

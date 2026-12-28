@@ -329,6 +329,81 @@ class TestKindClusterManager(unittest.TestCase):
         self.mgr.teardown()
         mock_run.assert_not_called()
 
+    @patch("test.e2e.lib.kind.run_cmd")
+    def test_exists_returns_false_on_nonzero_exit(self, mock_run):
+        mock_run.return_value = subprocess.CompletedProcess(
+            args=[], returncode=1, stdout="test-cluster\n", stderr="err"
+        )
+        self.assertFalse(self.mgr.exists())
+
+    @patch("test.e2e.lib.kind.run_cmd")
+    def test_create_kind_cluster_ensure_namespace_creates_when_missing(self, mock_run):
+        from test.e2e.lib.kind import create_kind_cluster
+
+        mock_run.side_effect = [
+            subprocess.CompletedProcess(args=[], returncode=0, stdout=""),
+            subprocess.CompletedProcess(args=[], returncode=0, stdout=""),
+            subprocess.CompletedProcess(args=[], returncode=1, stdout=""),
+            subprocess.CompletedProcess(args=[], returncode=0, stdout=""),
+        ]
+        create_kind_cluster("dev-cluster", "/cfg/kind.yaml", ensure_namespace=True)
+        mock_run.assert_any_call(
+            ["kubectl", "--context", "kind-dev-cluster", "get", "namespace", "xmc"],
+            check=False,
+            capture_output=True,
+        )
+        mock_run.assert_any_call(
+            ["kubectl", "--context", "kind-dev-cluster", "create", "namespace", "xmc"]
+        )
+
+    @patch("test.e2e.lib.kind.run_cmd")
+    def test_apply_generic_secret_replace_deletes_before_creating(self, mock_run):
+        from test.e2e.lib.kind import apply_generic_secret
+
+        apply_generic_secret(
+            "my-secret",
+            "xmc",
+            files=["key.json=/tmp/key.json"],
+            literals=["tok=abc"],
+            context="kind-dev",
+            replace=True,
+        )
+        self.assertEqual(
+            mock_run.call_args_list[0],
+            unittest.mock.call(
+                [
+                    "kubectl",
+                    "--context",
+                    "kind-dev",
+                    "delete",
+                    "secret",
+                    "my-secret",
+                    "-n",
+                    "xmc",
+                    "--ignore-not-found",
+                ],
+                check=False,
+            ),
+        )
+        self.assertEqual(
+            mock_run.call_args_list[1],
+            unittest.mock.call(
+                [
+                    "kubectl",
+                    "--context",
+                    "kind-dev",
+                    "create",
+                    "secret",
+                    "generic",
+                    "my-secret",
+                    "-n",
+                    "xmc",
+                    "--from-file=key.json=/tmp/key.json",
+                    "--from-literal=tok=abc",
+                ]
+            ),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
