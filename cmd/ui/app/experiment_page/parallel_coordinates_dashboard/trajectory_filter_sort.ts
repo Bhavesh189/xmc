@@ -28,7 +28,7 @@ import {
   RunTrajectory,
 } from 'app/service/dashboard_models';
 
-export const PIN_STATE_META = {
+const PIN_STATE_META = {
   pinned: { verb: 'Unpin', cssClass: 'inline-btn pin-btn pin-btn-active' },
   unpinned: { verb: 'Pin', cssClass: 'inline-btn pin-btn' },
 } as const;
@@ -37,19 +37,10 @@ const ROW_CLASSES = {
   pinned: 'trajectory-row-pinned',
   best: 'trajectory-row-best',
 } as const;
-export const isInteractiveDescendant = (e: Event): boolean =>
+const isInteractiveDescendant = (e: Event): boolean =>
   e.target instanceof Element &&
   e.target !== e.currentTarget &&
   !!e.target.closest('a, button, input, select, textarea');
-export const buildRowClass = (hovered: boolean, pinned: boolean, best: boolean): string =>
-  [
-    'trajectory-row',
-    hovered && ROW_CLASSES.hovered,
-    pinned && ROW_CLASSES.pinned,
-    best && ROW_CLASSES.best,
-  ]
-    .filter(Boolean)
-    .join(' ');
 export type SortDirection = 'asc' | 'desc';
 export const buildRunKey = (xid: string, wid: string): string => `${xid}:${wid}`;
 export const extractWidForXid = (key: string | null, xid: string): string | null =>
@@ -259,11 +250,14 @@ export class StudyTrajectoryState {
     };
   }
   rowClass = (wid: string, xid: string, bestRunWid?: string): string =>
-    buildRowClass(
-      extractWidForXid(this.hoveredRunKey(), xid) === wid,
-      extractWidForXid(this.pinnedRunKey(), xid) === wid,
-      bestRunWid === wid,
-    );
+    [
+      'trajectory-row',
+      extractWidForXid(this.hoveredRunKey(), xid) === wid && ROW_CLASSES.hovered,
+      extractWidForXid(this.pinnedRunKey(), xid) === wid && ROW_CLASSES.pinned,
+      bestRunWid === wid && ROW_CLASSES.best,
+    ]
+      .filter(Boolean)
+      .join(' ');
   pinMeta = (wid: string, xid: string) =>
     PIN_STATE_META[extractWidForXid(this.pinnedRunKey(), xid) === wid ? 'pinned' : 'unpinned'];
   handleRowClick(event: Event, xid: string, wid: string): void {

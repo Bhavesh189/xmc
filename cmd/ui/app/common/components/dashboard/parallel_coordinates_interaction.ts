@@ -85,6 +85,12 @@ export function buildParallelTooltipOption(
   };
 }
 
+const SILENT_OVERLAY = {
+  type: 'parallel' as const,
+  silent: true,
+  activeOpacity: 1,
+  inactiveOpacity: 1,
+};
 const OVERLAYS = [
   ['bestRunWid', 'Best trial', 3, 2.5, 0.95, '#1e8e3e', 0],
   ['hoveredWid', 'Hovered trial', 4, 3, 0.95, '#1a73e8', 0],
@@ -100,18 +106,7 @@ export function buildHighlightSeries(
     const lineStyle = shadowBlur
       ? { width, opacity, color, shadowBlur, shadowColor: 'rgba(23,78,166,0.45)' }
       : { width, opacity, color };
-    return [
-      {
-        name,
-        type: 'parallel',
-        silent: true,
-        z,
-        activeOpacity: 1,
-        inactiveOpacity: 1,
-        lineStyle,
-        data: [item],
-      },
-    ];
+    return [{ ...SILENT_OVERLAY, name, z, lineStyle, data: [item] }];
   });
 }
 
