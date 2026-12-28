@@ -89,20 +89,10 @@ function matchesAxisBrush(t: RunTrajectory, b: AxisBrush, data: ParallelCoordina
   if (b.dim === data.axes.length) return !!b.range && inRange(t.objectiveValue, b.range);
   const axis = data.axes[b.dim];
   if (!axis) return true;
-  const k = axis.parameterId;
-  if (b.categories) {
-    return (
-      !!t.categoricalValues &&
-      Object.hasOwn(t.categoricalValues, k) &&
-      b.categories.includes(t.categoricalValues[k])
-    );
-  }
-  return (
-    !!b.range &&
-    !!t.numericValues &&
-    Object.hasOwn(t.numericValues, k) &&
-    inRange(t.numericValues[k], b.range)
-  );
+  const map = b.categories ? t.categoricalValues : t.numericValues;
+  if (!map || !Object.hasOwn(map, axis.parameterId)) return false;
+  const val = map[axis.parameterId];
+  return b.categories ? b.categories.includes(val as string) : !!b.range && inRange(val, b.range);
 }
 export const formatBrushSummary = (b: AxisBrush): string =>
   b.categories
