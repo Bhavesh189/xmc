@@ -35,9 +35,7 @@ const (
 const DefaultIAPIssuer = "https://cloud.google.com/iap"
 
 // ResolveIAPIssuer returns configured when non-empty, otherwise oidcIssuer when non-empty, and
-// finally DefaultIAPIssuer. Leading and trailing whitespace is trimmed from both inputs. Services
-// that derive a JWKS URL from OIDC_ISSUER_URL use this so the expected issuer matches that OIDC
-// provider when IAP_EXPECTED_ISSUER is unset.
+// finally DefaultIAPIssuer, trimming surrounding whitespace.
 func ResolveIAPIssuer(configured, oidcIssuer string) string {
 	if configured = strings.TrimSpace(configured); configured != "" {
 		return configured
@@ -48,38 +46,23 @@ func ResolveIAPIssuer(configured, oidcIssuer string) string {
 	return DefaultIAPIssuer
 }
 
-// LoadIAPIssuer loads the expected token issuer from EnvIAPExpectedIssuer. When unset, empty, or
-// whitespace-only, it logs a warning and returns DefaultIAPIssuer.
-func LoadIAPIssuer(ctx context.Context) string {
-	if issuer := strings.TrimSpace(os.Getenv(EnvIAPExpectedIssuer)); issuer != "" {
-		return issuer
-	}
-	logging.Warn(ctx, EnvIAPExpectedIssuer+" environment variable is not set or empty, using default issuer")
-	return DefaultIAPIssuer
-}
-
-// LoadIAPIssuerWithOIDCFallback loads the expected token issuer from EnvIAPExpectedIssuer,
-// falling back to EnvOIDCIssuerURL and finally DefaultIAPIssuer. When both environment variables
-// are unset, empty, or whitespace-only, it logs a warning before returning DefaultIAPIssuer.
-func LoadIAPIssuerWithOIDCFallback(ctx context.Context) string {
-	iapEnv := strings.TrimSpace(os.Getenv(EnvIAPExpectedIssuer))
-	oidcEnv := strings.TrimSpace(os.Getenv(EnvOIDCIssuerURL))
-	if iapEnv == "" && oidcEnv == "" {
-		logging.Warn(ctx, EnvIAPExpectedIssuer+" and "+EnvOIDCIssuerURL+" are not set or empty, using default issuer")
-	}
-	return ResolveIAPIssuer(iapEnv, oidcEnv)
-}
-
-// ResolveConfiguredIssuer returns explicit when non-empty, otherwise EnvIAPExpectedIssuer,
-// otherwise EnvOIDCIssuerURL, or "" when none are configured (trimming surrounding whitespace).
-// Callers that derive a JWKS URL from the returned issuer use this so an unconfigured deployment
-// stays empty instead of fabricating a JWKS URL from DefaultIAPIssuer.
+// ResolveConfiguredIssuer returns the first non-empty trimmed value among explicit,
+// EnvIAPExpectedIssuer, and EnvOIDCIssuerURL, or "" when none are configured.
 func ResolveConfiguredIssuer(explicit string) string {
-	if trimmed := strings.TrimSpace(explicit); trimmed != "" {
-		return trimmed
+	for _, candidate := range []string{explicit, os.Getenv(EnvIAPExpectedIssuer), os.Getenv(EnvOIDCIssuerURL)} {
+		if v := strings.TrimSpace(candidate); v != "" {
+			return v
+		}
 	}
-	if issuer := strings.TrimSpace(os.Getenv(EnvIAPExpectedIssuer)); issuer != "" {
+	return ""
+}
+
+// LoadIAPIssuer loads the deployment's expected token issuer from EnvIAPExpectedIssuer, falling
+// back to EnvOIDCIssuerURL and finally DefaultIAPIssuer (logging a warning when both are unset).
+func LoadIAPIssuer(ctx context.Context) string {
+	if issuer := ResolveConfiguredIssuer(""); issuer != "" {
 		return issuer
 	}
-	return strings.TrimSpace(os.Getenv(EnvOIDCIssuerURL))
+	logging.Warn(ctx, EnvIAPExpectedIssuer+" and "+EnvOIDCIssuerURL+" are not set or empty, using default issuer")
+	return DefaultIAPIssuer
 }

@@ -119,6 +119,6 @@ func LoadConfig() (*Config, error) {
 	}
 	localCfg := cfg
 	localCfg.DB = dbCfg
-	localCfg.IAPIssuer = auth.LoadIAPIssuerWithOIDCFallback(context.Background())
+	localCfg.IAPIssuer = auth.LoadIAPIssuer(context.Background())
 	return &localCfg, nil
 }

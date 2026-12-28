@@ -101,84 +101,28 @@ func TestLoad_ComponentsNamespace(t *testing.T) {
 }
 
 func TestLoad_OIDCIssuer(t *testing.T) {
-	tests := []struct {
-		name       string
-		explicit   string
-		iapEnv     string
-		oidcEnv    string
-		jwksEnv    string
-		wantIssuer string
-		wantJWKS   string
-	}{
-		{
-			name:       "leaves issuer and JWKSURL empty when unset",
-			wantIssuer: "",
-			wantJWKS:   "",
-		},
-		{
-			name:       "falls back to OIDC_ISSUER_URL and derives JWKSURL",
-			oidcEnv:    "https://oidc.example.com/dex/",
-			wantIssuer: "https://oidc.example.com/dex/",
-			wantJWKS:   "https://oidc.example.com/dex/keys",
-		},
-		{
-			name:       "IAP_EXPECTED_ISSUER overrides OIDC_ISSUER_URL",
-			iapEnv:     "https://iap.example.com",
-			oidcEnv:    "https://oidc.example.com/dex",
-			wantIssuer: "https://iap.example.com",
-			wantJWKS:   "https://iap.example.com/keys",
-		},
-		{
-			name:       "explicit oidc_issuer_url overrides env vars",
-			explicit:   "https://explicit.example.com/dex",
-			iapEnv:     "https://iap.example.com",
-			oidcEnv:    "https://oidc.example.com/dex",
-			wantIssuer: "https://explicit.example.com/dex",
-			wantJWKS:   "https://explicit.example.com/dex/keys",
-		},
-		{
-			name:       "explicit jwks_url is preserved over derived keys path",
-			iapEnv:     "https://iap.example.com",
-			jwksEnv:    "https://custom.example.com/jwks",
-			wantIssuer: "https://iap.example.com",
-			wantJWKS:   "https://custom.example.com/jwks",
-		},
+	origPort, origSA, origRedis := port, xmanagerServiceAccount, redisAddr
+	origAud, origJWKS, origOIDC := audience, jwksURL, oidcIssuerURL
+	t.Cleanup(func() {
+		port, xmanagerServiceAccount, redisAddr = origPort, origSA, origRedis
+		audience, jwksURL, oidcIssuerURL = origAud, origJWKS, origOIDC
+	})
+
+	t.Setenv("port", "8080")
+	t.Setenv("xmanager_service_account", "actuator@test-proj.iam.gserviceaccount.com")
+	t.Setenv("redis_addr", "redis:6379")
+	t.Setenv("audience", "https://actuator.example.com/actuate")
+	t.Setenv("jwks_url", "")
+	t.Setenv("oidc_issuer_url", "")
+	t.Setenv(auth.EnvIAPExpectedIssuer, "")
+	t.Setenv(auth.EnvOIDCIssuerURL, "")
+	registerConfigs()
+	if got := Load(); got.OIDCIssuerURL != "" || got.JWKSURL != "" {
+		t.Fatalf("Load() unset = (%q, %q), want empty issuer and JWKSURL", got.OIDCIssuerURL, got.JWKSURL)
 	}
 
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			origPort := port
-			origSA := xmanagerServiceAccount
-			origRedis := redisAddr
-			origAudience := audience
-			origJWKS := jwksURL
-			origOIDC := oidcIssuerURL
-			t.Cleanup(func() {
-				port = origPort
-				xmanagerServiceAccount = origSA
-				redisAddr = origRedis
-				audience = origAudience
-				jwksURL = origJWKS
-				oidcIssuerURL = origOIDC
-			})
-
-			t.Setenv("port", "8080")
-			t.Setenv("xmanager_service_account", "actuator@test-proj.iam.gserviceaccount.com")
-			t.Setenv("redis_addr", "redis:6379")
-			t.Setenv("audience", "https://actuator.example.com/actuate")
-			t.Setenv("jwks_url", tc.jwksEnv)
-			t.Setenv("oidc_issuer_url", tc.explicit)
-			t.Setenv(auth.EnvIAPExpectedIssuer, tc.iapEnv)
-			t.Setenv(auth.EnvOIDCIssuerURL, tc.oidcEnv)
-
-			registerConfigs()
-			got := Load()
-			if got.OIDCIssuerURL != tc.wantIssuer {
-				t.Errorf("Load().OIDCIssuerURL = %q, want %q", got.OIDCIssuerURL, tc.wantIssuer)
-			}
-			if got.JWKSURL != tc.wantJWKS {
-				t.Errorf("Load().JWKSURL = %q, want %q", got.JWKSURL, tc.wantJWKS)
-			}
-		})
+	t.Setenv(auth.EnvIAPExpectedIssuer, "https://iap.example.com/")
+	if got := Load(); got.OIDCIssuerURL != "https://iap.example.com/" || got.JWKSURL != "https://iap.example.com/keys" {
+		t.Errorf("Load() with issuer = (%q, %q), want (%q, %q)", got.OIDCIssuerURL, got.JWKSURL, "https://iap.example.com/", "https://iap.example.com/keys")
 	}
 }

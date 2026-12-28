@@ -70,7 +70,7 @@ func LoadConfig() *server.Config {
 		XidServiceAddr:      cfg.XidServiceAddr,
 		MetricsStore:        cfg.MetricsStore,
 		ComponentsNamespace: cfg.ComponentsNamespace,
-		IAPIssuer:           auth.LoadIAPIssuerWithOIDCFallback(context.Background()),
+		IAPIssuer:           auth.LoadIAPIssuer(context.Background()),
 		JWKSURL:             cfg.JWKSURL,
 	}
 }
