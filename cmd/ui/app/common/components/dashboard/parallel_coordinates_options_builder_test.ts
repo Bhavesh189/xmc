@@ -16,6 +16,7 @@ import { ParallelCoordinatesData } from 'app/service/dashboard_models';
 
 import { VIRIDIS_COLOR_STOPS as THEME_VIRIDIS_COLOR_STOPS } from './echarts_theme';
 import {
+  buildParallelAxisId,
   buildParallelCoordinatesOption,
   reverseLogForward,
   reverseLogInverse,
@@ -266,5 +267,60 @@ describe('parallel_coordinates_options_builder', () => {
     const emptyOpt = buildParallelCoordinatesOption({ axes: [], trajectories: [] });
     expect((emptyOpt.title as { text?: string }).text).toBe('No study parameters available');
     expect(emptyOpt.series).toEqual([]);
+  });
+
+  it('assigns deterministic axis IDs and dims filtered-out curves while preserving Viridis gradient', () => {
+    const data: ParallelCoordinatesData = {
+      axes: [{ parameterId: 'lr', scaleType: 'LINEAR', doubleRange: { minValue: 0, maxValue: 1 } }],
+      objective: { metricId: 'loss', goal: 'MINIMIZE', minValue: 0.1, maxValue: 0.9 },
+      trajectories: [
+        {
+          wid: '1',
+          state: 'COMPLETED',
+          numericValues: { lr: 0.2 },
+          categoricalValues: {},
+          objectiveValue: 0.2,
+        },
+        {
+          wid: '2',
+          state: 'COMPLETED',
+          numericValues: { lr: 0.8 },
+          categoricalValues: {},
+          objectiveValue: 0.8,
+        },
+        { wid: '3', state: 'RUNNING', numericValues: { lr: 0.3 }, categoricalValues: {} },
+      ],
+    };
+
+    const opt = buildParallelCoordinatesOption(data, undefined, {
+      matchedWids: new Set(['1', '3']),
+    });
+    const axes = opt.parallelAxis as Array<{ id?: string }>;
+    expect(axes.map((a) => a.id)).toEqual([buildParallelAxisId(0), buildParallelAxisId(1)]);
+
+    const series = opt.series as Array<{
+      name: string;
+      silent?: boolean;
+      lineStyle?: unknown;
+      data: unknown[][];
+    }>;
+    expect(series.map((s) => s.name)).toEqual([
+      'Measured trials',
+      'Unmeasured trials',
+      'Filtered-out trials',
+    ]);
+    expect(series[0].data).toEqual([[0.2, 0.2]]);
+    expect(series[1].data).toEqual([[0.3, null]]);
+    expect(series[2]).toMatchObject({
+      silent: true,
+      lineStyle: { opacity: 0.12, color: '#dadce0' },
+      data: [[0.8, 0.8]],
+    });
+    expect((opt.visualMap as { seriesIndex?: number[] }).seriesIndex).toEqual([0]);
+
+    const none = buildParallelCoordinatesOption(data, undefined, { matchedWids: new Set() });
+    const noneSeries = none.series as Array<{ name: string; data: unknown[][] }>;
+    expect(noneSeries[0].data).toEqual([]);
+    expect(noneSeries[1].data).toHaveLength(3);
   });
 });
