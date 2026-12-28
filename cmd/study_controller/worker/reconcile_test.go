@@ -37,6 +37,7 @@ import (
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/testing/protocmp"
+	emptypb "google.golang.org/protobuf/types/known/emptypb"
 	"google.golang.org/protobuf/types/known/structpb"
 	spb "xmanager_cloud/api/protos/experiment"
 	taskpb "xmanager_cloud/api/protos/task_queue"
@@ -92,6 +93,9 @@ type fakeExperimentReader struct {
 	completeFinalResp  *spb.Experiment
 	completeFinalErr   error
 	completeFinalFn    func(context.Context, string) (*spb.Experiment, error)
+	heartbeatCalls     []string
+	heartbeatErr       error
+	heartbeatFn        func(context.Context, string) error
 }
 
 func (f *fakeExperimentReader) GetExperiment(_ context.Context, name string) (*spb.Experiment, error) {
@@ -166,6 +170,14 @@ func (f *fakeExperimentReader) CompleteStudyFinalization(ctx context.Context, na
 			StudyFinalizationPending: false,
 		},
 	}, nil
+}
+
+func (f *fakeExperimentReader) RecordStudyReconcileHeartbeat(ctx context.Context, name string) error {
+	f.heartbeatCalls = append(f.heartbeatCalls, name)
+	if f.heartbeatFn != nil {
+		return f.heartbeatFn(ctx, name)
+	}
+	return f.heartbeatErr
 }
 
 type fakeStudyEngine struct {
@@ -1154,6 +1166,7 @@ type paginatedESSServer struct {
 	listPageCalls    int
 	batchCreateReqs  []*spb.BatchCreateWorkUnitsRequest
 	updateLaunchReqs []*spb.UpdateExperimentLaunchStateRequest
+	heartbeatReqs    []*spb.RecordStudyReconcileHeartbeatRequest
 }
 
 func (s *paginatedESSServer) GetExperiment(context.Context, *spb.GetExperimentRequest) (*spb.Experiment, error) {
@@ -1182,6 +1195,11 @@ func (s *paginatedESSServer) UpdateExperimentLaunchState(_ context.Context, req 
 	updated.Status.LaunchState = req.GetLaunchState()
 	updated.Status.StudyFinalizationPending = true
 	return updated, nil
+}
+
+func (s *paginatedESSServer) RecordStudyReconcileHeartbeat(_ context.Context, req *spb.RecordStudyReconcileHeartbeatRequest) (*emptypb.Empty, error) {
+	s.heartbeatReqs = append(s.heartbeatReqs, req)
+	return &emptypb.Empty{}, nil
 }
 
 func TestESSReconciler_LastTrialDelivery(t *testing.T) {
@@ -1520,6 +1538,165 @@ func TestESSReconciler_ExhaustionMatrix(t *testing.T) {
 		}
 		if len(engine.suggestCalls) != 1 || engine.suggestCalls[0].count != 3 || len(reader.updateLaunchCalls) != 1 || reader.updateLaunchCalls[0] != spb.ExperimentStatus_COMPLETED {
 			t.Fatalf("suggest=%+v updateLaunch=%+v, want count=3 and single COMPLETED", engine.suggestCalls, reader.updateLaunchCalls)
+		}
+	})
+}
+
+func TestESSReconciler_RecordStudyReconcileHeartbeat(t *testing.T) {
+	t.Run("invoked after trial dispatch in strict order", func(t *testing.T) {
+		var order []string
+		cfg := experimenttest.StudyConfig()
+		cfg.MaxTrialBudget, cfg.MaxParallelTrials = 5, 2
+		reader := &fakeExperimentReader{
+			exp: studyExperiment(spb.ExperimentStatus_ACTIVE, spb.ExperimentStatus_LAUNCHING, false, cfg),
+			batchFn: func(context.Context, *spb.BatchCreateWorkUnitsRequest) (*spb.BatchCreateWorkUnitsResponse, error) {
+				order = append(order, "batch_create")
+				return &spb.BatchCreateWorkUnitsResponse{}, nil
+			},
+			heartbeatFn: func(ctx context.Context, name string) error {
+				if _, ok := ctx.Deadline(); !ok {
+					t.Errorf("heartbeat ctx missing deadline")
+				}
+				order = append(order, "heartbeat:"+name)
+				return nil
+			},
+		}
+		engine := &fakeStudyEngine{
+			suggestions: []study.TrialSuggestion{{TrialID: "t-1"}},
+		}
+		reconcile, _ := NewESSReconciler(reader, engine, redisclient.NewFakeClient())
+
+		delay, err := reconcile(context.Background(), 42)
+		if err != nil || delay != defaultReconcileTickDelay {
+			t.Fatalf("reconcile() = (%v, %v), want (%v, nil)", delay, err, defaultReconcileTickDelay)
+		}
+		wantOrder := []string{"batch_create", "heartbeat:experiments/42"}
+		if diff := cmp.Diff(wantOrder, order); diff != "" {
+			t.Errorf("call order mismatch (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("invoked on healthy no-op and drain ticks", func(t *testing.T) {
+		cfg := experimenttest.StudyConfig()
+		cfg.MaxTrialBudget, cfg.MaxParallelTrials = 5, 1
+		tests := []struct {
+			name        string
+			exp         *spb.Experiment
+			workUnits   []*spb.WorkUnit
+			suggestions []study.TrialSuggestion
+		}{
+			{
+				name:      "count <= 0 at max parallel trials",
+				exp:       studyExperiment(spb.ExperimentStatus_ACTIVE, spb.ExperimentStatus_LAUNCHING, false, cfg),
+				workUnits: []*spb.WorkUnit{makeTrialWU("t-1", spb.WorkUnitStatus_RUNNING)},
+			},
+			{
+				name:      "drain phase ACTIVE with COMPLETED launch",
+				exp:       studyExperiment(spb.ExperimentStatus_ACTIVE, spb.ExperimentStatus_COMPLETED, true, cfg),
+				workUnits: []*spb.WorkUnit{makeTrialWU("t-1", spb.WorkUnitStatus_RUNNING)},
+			},
+			{
+				name:        "all suggestions already materialized (len(reqs)==0)",
+				exp:         studyExperiment(spb.ExperimentStatus_ACTIVE, spb.ExperimentStatus_LAUNCHING, false, cfg),
+				workUnits:   []*spb.WorkUnit{makeTrialWU("t-1", spb.WorkUnitStatus_COMPLETED)},
+				suggestions: []study.TrialSuggestion{{TrialID: "t-1"}},
+			},
+		}
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				reader := &fakeExperimentReader{exp: tc.exp, workUnits: tc.workUnits}
+				engine := &fakeStudyEngine{
+					terminalTrialIDs: map[string]bool{"t-1": true},
+					suggestions:      tc.suggestions,
+				}
+				reconcile, _ := NewESSReconciler(reader, engine, redisclient.NewFakeClient())
+
+				delay, err := reconcile(context.Background(), 42)
+				if err != nil || delay != defaultReconcileTickDelay {
+					t.Fatalf("reconcile() = (%v, %v), want (%v, nil)", delay, err, defaultReconcileTickDelay)
+				}
+				if diff := cmp.Diff([]string{"experiments/42"}, reader.heartbeatCalls); diff != "" {
+					t.Errorf("heartbeatCalls mismatch (-want +got):\n%s", diff)
+				}
+			})
+		}
+	})
+
+	t.Run("skipped on errors invalid config not found non-study and terminal ticks", func(t *testing.T) {
+		cfg := experimenttest.StudyConfig()
+		cfg.MaxTrialBudget, cfg.MaxParallelTrials = 5, 2
+		activeStudy := studyExperiment(spb.ExperimentStatus_ACTIVE, spb.ExperimentStatus_LAUNCHING, false, cfg)
+		fiveRunning := makeWorkUnitsWithStates(spb.WorkUnitStatus_RUNNING, spb.WorkUnitStatus_RUNNING, spb.WorkUnitStatus_RUNNING, spb.WorkUnitStatus_RUNNING, spb.WorkUnitStatus_RUNNING)
+		fiveCompleted := makeWorkUnitsWithStates(spb.WorkUnitStatus_COMPLETED, spb.WorkUnitStatus_COMPLETED, spb.WorkUnitStatus_COMPLETED, spb.WorkUnitStatus_COMPLETED, spb.WorkUnitStatus_COMPLETED)
+		inactiveFinalizing := &spb.Experiment{
+			Name: "experiments/42", ExperimentType: spb.Experiment_STUDY,
+			Status: &spb.ExperimentStatus{ActiveState: spb.ExperimentStatus_INACTIVE, LaunchState: spb.ExperimentStatus_COMPLETED, StudyFinalizationPending: true},
+		}
+		essDown := status.Error(codes.Unavailable, "ess down")
+		vizDown := status.Error(codes.Unavailable, "vizier down")
+		tests := []struct {
+			name   string
+			reader *fakeExperimentReader
+			engine *fakeStudyEngine
+		}{
+			{"NotFound", &fakeExperimentReader{err: status.Error(codes.NotFound, "missing")}, &fakeStudyEngine{}},
+			{"GetExperiment error", &fakeExperimentReader{err: essDown}, &fakeStudyEngine{}},
+			{"non-STUDY", &fakeExperimentReader{exp: &spb.Experiment{Name: "experiments/42", ExperimentType: spb.Experiment_STANDARD}}, &fakeStudyEngine{}},
+			{"terminal finalized", &fakeExperimentReader{exp: studyExperiment(spb.ExperimentStatus_INACTIVE, spb.ExperimentStatus_COMPLETED, false, cfg)}, &fakeStudyEngine{}},
+			{"inactive completes finalization", &fakeExperimentReader{exp: studyExperiment(spb.ExperimentStatus_INACTIVE, spb.ExperimentStatus_COMPLETED, true, cfg)}, &fakeStudyEngine{}},
+			{"ErrInvalidStudyConfig", &fakeExperimentReader{exp: activeStudy}, &fakeStudyEngine{err: fmt.Errorf("%w: bad param", study.ErrInvalidStudyConfig)}},
+			{"CreateStudy error", &fakeExperimentReader{exp: activeStudy}, &fakeStudyEngine{err: vizDown}},
+			{"ListWorkUnits error", &fakeExperimentReader{exp: activeStudy, listErr: essDown}, &fakeStudyEngine{}},
+			{"SuggestTrials error", &fakeExperimentReader{exp: activeStudy}, &fakeStudyEngine{suggestErr: vizDown}},
+			{"BatchCreateWorkUnits error", &fakeExperimentReader{exp: activeStudy, batchErr: essDown}, &fakeStudyEngine{suggestions: []study.TrialSuggestion{{TrialID: "t-1"}}}},
+			{"UpdateExperimentLaunchState error", &fakeExperimentReader{exp: activeStudy, workUnits: fiveRunning, updateLaunchErr: essDown}, &fakeStudyEngine{}},
+			{"closeLaunch immediately finalizes", &fakeExperimentReader{exp: activeStudy, workUnits: fiveCompleted, updateLaunchResp: inactiveFinalizing}, &fakeStudyEngine{terminalTrialIDs: map[string]bool{"existing-1": true, "existing-2": true, "existing-3": true, "existing-4": true, "existing-5": true}}},
+		}
+
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				reconcile, _ := NewESSReconciler(tc.reader, tc.engine, redisclient.NewFakeClient())
+				_, _ = reconcile(context.Background(), 42)
+				if len(tc.reader.heartbeatCalls) != 0 {
+					t.Errorf("heartbeatCalls = %v, want empty", tc.reader.heartbeatCalls)
+				}
+			})
+		}
+	})
+
+	t.Run("heartbeat failure logs WARN and still returns scheduled nextTick", func(t *testing.T) {
+		var logBuf bytes.Buffer
+		prev := slog.Default()
+		slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+		t.Cleanup(func() { slog.SetDefault(prev) })
+
+		cfg := experimenttest.StudyConfig()
+		cfg.MaxTrialBudget, cfg.MaxParallelTrials = 5, 2
+		reader := &fakeExperimentReader{
+			exp:          studyExperiment(spb.ExperimentStatus_ACTIVE, spb.ExperimentStatus_LAUNCHING, false, cfg),
+			heartbeatErr: status.Error(codes.Unavailable, "ess transient"),
+		}
+		engine := &fakeStudyEngine{
+			suggestions: []study.TrialSuggestion{{TrialID: "t-1"}},
+		}
+		reconcile, _ := NewESSReconciler(reader, engine, redisclient.NewFakeClient())
+
+		delay, err := reconcile(context.Background(), 42)
+		if err != nil {
+			t.Fatalf("reconcile() error = %v, want nil despite heartbeat error", err)
+		}
+		if delay != defaultReconcileTickDelay {
+			t.Errorf("reconcile() delay = %v, want %v", delay, defaultReconcileTickDelay)
+		}
+		if len(reader.batchReqs) != 1 {
+			t.Errorf("batchReqs = %d, want 1", len(reader.batchReqs))
+		}
+		if diff := cmp.Diff([]string{"experiments/42"}, reader.heartbeatCalls); diff != "" {
+			t.Errorf("heartbeatCalls mismatch (-want +got):\n%s", diff)
+		}
+		logs := logBuf.String()
+		if !strings.Contains(logs, "level=WARN") || !strings.Contains(logs, "Failed to record study reconcile heartbeat") {
+			t.Errorf("expected WARN log for heartbeat failure, got:\n%s", logs)
 		}
 	})
 }

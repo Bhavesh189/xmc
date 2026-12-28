@@ -152,6 +152,11 @@ type ExperimentStore interface {
 	// original and updated experiments, so that the caller can choose whether to perform
 	// additional actions based on the original experiment state.
 	UpdateExperiment(ctx context.Context, update *ExperimentUpdate) (UpdatedExperiments, error)
+
+	// RecordStudyReconcileHeartbeat monotonically advances LastReconcileTime for the given
+	// experiment without modifying UpdateTime or Status. It returns NotFound if the experiment
+	// does not exist.
+	RecordStudyReconcileHeartbeat(ctx context.Context, xid int64, reconcileTime time.Time) error
 }
 
 // UpdatedExperiments contains the original and updated experiment protos.

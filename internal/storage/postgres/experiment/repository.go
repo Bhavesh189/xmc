@@ -50,14 +50,15 @@ var (
 	_ storage.ExperimentStore        = (*Repository)(nil)
 	_ storage.ExperimentTxRepository = (*TxRepository)(nil)
 
-	fetchExperimentSQL           = safesql.New("SELECT " + selectExperimentColumns + " FROM Experiments WHERE Xid = $1")
-	fetchExperimentForUpdateSQL  = safesql.New("SELECT " + selectExperimentColumns + " FROM Experiments WHERE Xid = $1 FOR NO KEY UPDATE")
-	fetchExperimentStatusSQL     = safesql.New("SELECT Status FROM Experiments WHERE Xid = $1")
-	insertExperimentSQL          = safesql.New("INSERT INTO Experiments (Xid, Title, Creator, Priority, Urls, Tags, Notes, Resources, Status, ActiveState, LaunchState, CreateTime, UpdateTime, CompleteTime, ExperimentType, StudyConfig, StudyFinalizationPending) VALUES (@xid, @title, @creator, @priority, @urls, @tags, @notes, @resources, @status, @activestate, @launchstate, @createtime, @updatetime, @completetime, @experimenttype, @studyconfig, @studyfinalizationpending)")
-	updateExperimentSQL          = safesql.New("UPDATE Experiments SET Title = @title, Priority = @priority, Urls = @urls, Tags = @tags, Notes = @notes, UpdateTime = @updatetime WHERE Xid = @xid")
-	updateExperimentStatusSQL    = safesql.New("UPDATE Experiments SET Status = @status, ActiveState = @activestate, LaunchState = @launchstate, UpdateTime = @updatetime, CompleteTime = @completetime, StudyFinalizationPending = @studyfinalizationpending WHERE Xid = @xid")
-	updateExperimentResourcesSQL = safesql.New("UPDATE Experiments SET Resources = @resources, UpdateTime = @updatetime WHERE Xid = @xid")
-	fetchDriftedComponentsSQL    = safesql.New(
+	fetchExperimentSQL               = safesql.New("SELECT " + selectExperimentColumns + " FROM Experiments WHERE Xid = $1")
+	fetchExperimentForUpdateSQL      = safesql.New("SELECT " + selectExperimentColumns + " FROM Experiments WHERE Xid = $1 FOR NO KEY UPDATE")
+	fetchExperimentStatusSQL         = safesql.New("SELECT Status FROM Experiments WHERE Xid = $1")
+	insertExperimentSQL              = safesql.New("INSERT INTO Experiments (Xid, Title, Creator, Priority, Urls, Tags, Notes, Resources, Status, ActiveState, LaunchState, CreateTime, UpdateTime, CompleteTime, ExperimentType, StudyConfig, StudyFinalizationPending) VALUES (@xid, @title, @creator, @priority, @urls, @tags, @notes, @resources, @status, @activestate, @launchstate, @createtime, @updatetime, @completetime, @experimenttype, @studyconfig, @studyfinalizationpending)")
+	updateExperimentSQL              = safesql.New("UPDATE Experiments SET Title = @title, Priority = @priority, Urls = @urls, Tags = @tags, Notes = @notes, UpdateTime = @updatetime WHERE Xid = @xid")
+	updateExperimentStatusSQL        = safesql.New("UPDATE Experiments SET Status = @status, ActiveState = @activestate, LaunchState = @launchstate, UpdateTime = @updatetime, CompleteTime = @completetime, StudyFinalizationPending = @studyfinalizationpending WHERE Xid = @xid")
+	updateExperimentResourcesSQL     = safesql.New("UPDATE Experiments SET Resources = @resources, UpdateTime = @updatetime WHERE Xid = @xid")
+	recordStudyReconcileHeartbeatSQL = safesql.New("UPDATE Experiments SET LastReconcileTime = GREATEST(COALESCE(LastReconcileTime, @lastreconciletime), @lastreconciletime) WHERE Xid = @xid")
+	fetchDriftedComponentsSQL        = safesql.New(
 		"SELECT c.Name, s.LockedGeneration, c.ObservedGeneration, c.State, s.ComponentId " +
 			"FROM ExperimentConsistencyInfo v " +
 			"JOIN ExperimentComponentSnapshots s ON s.Xid = v.Xid " +
@@ -218,6 +219,25 @@ func (r *Repository) UpdateExperiment(ctx context.Context, update *storage.Exper
 		logging.Info(ctx, fmt.Sprintf("Updated experiment: %s", protoDiff), "experiment", res.Updated)
 	}
 	return res, nil
+}
+
+// RecordStudyReconcileHeartbeat monotonically advances LastReconcileTime for xid without
+// modifying UpdateTime or Status. It returns ErrNotFound if the experiment does not exist.
+func (r *Repository) RecordStudyReconcileHeartbeat(ctx context.Context, xid int64, reconcileTime time.Time) error {
+	if r == nil {
+		return pgdb.WrapStatusError("postgres database handle must not be nil", grpcerr.ErrFailedPrecondition, nil)
+	}
+	if xid <= 0 {
+		return fmt.Errorf("experiment ID must be positive: %w", grpcerr.ErrInvalidArgument)
+	}
+	if reconcileTime.IsZero() {
+		return fmt.Errorf("reconcile time must not be zero: %w", grpcerr.ErrInvalidArgument)
+	}
+	ctx = logging.WithExperimentName(ctx, validator.ConstructExperimentName(xid))
+	return execExperimentStatement(ctx, r.db, recordStudyReconcileHeartbeatSQL, pgx.StrictNamedArgs{
+		"xid":               xid,
+		"lastreconciletime": reconcileTime.UTC(),
+	}, true)
 }
 
 type driftedComponentRow struct {

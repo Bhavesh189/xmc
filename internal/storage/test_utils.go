@@ -224,51 +224,54 @@ type MockStorage struct {
 	UpdateArtifactResp *essmsgpb.Artifact
 	DeleteArtifactErr  error
 
-	FetchExperimentErr                error
-	Experiment                        *essmsgpb.Experiment
-	FetchExperimentStatusErr          error
-	ExperimentStatus                  *essmsgpb.ExperimentStatus
-	DriftedComponents                 []ComponentDiff
-	FetchDriftedComponentsErr         error
-	ExperimentSnapshotComponents      []ExperimentSnapshotComponent
-	FetchExperimentSnapshotErr        error
-	FetchWorkUnitErr                  error
-	WorkUnit                          *essmsgpb.WorkUnit
-	FetchCurrentWorkUnitExecutionErr  error
-	WorkUnitExecution                 *essmsgpb.WorkUnitExecution
-	InsertExperimentErr               error
-	FetchNextWorkUnitIDErr            error
-	NextWorkUnitID                    int64
-	InsertWorkUnitErr                 error
-	InsertedWorkUnit                  *essmsgpb.WorkUnit
-	InsertWorkUnitsErr                error
-	InsertedWorkUnits                 []*essmsgpb.WorkUnit
-	AddWorkUnitOperationErr           error
-	LROOp                             *lropb.Operation
-	UpdateCurrentWorkUnitExecutionErr error
-	UpdatedWorkUnitExecutions         map[int64]*essmsgpb.WorkUnitExecution
-	ListWorkUnitsResp                 []*essmsgpb.WorkUnit
-	ListWorkUnitsErr                  error
-	ListWorkUnitExecutionsErr         error
-	ListWorkUnitExecutionsResp        []*essmsgpb.WorkUnitExecution
-	ListExperimentsResp               []*essmsgpb.Experiment
-	NextPageToken                     string
-	ListExperimentsErr                error
-	UpdateExperimentErr               error
-	UpdateExperimentStatusErr         error
-	UpdateExperimentResourcesErr      error
-	UpdateWorkUnitErr                 error
-	UpdateWorkUnitRespOriginal        *essmsgpb.WorkUnit
-	UpdateWorkUnitRespReturned        *essmsgpb.WorkUnit
-	UpdateWorkUnitOperationErr        error
-	UpdateWorkUnitOperationCalls      int
-	GotOperationUpdate                *OperationUpdate
-	ListStatusMessagesResp            []*essmsgpb.StatusMessage
-	ListStatusMessagesErr             error
-	SaveStatusMessageHistoryErr       error
-	SaveWorkUnitStatusHistoryErr      error
-	StatusMessageTxRepository         StatusMessageTxRepository
-	StatusHistoryTxRepository         StatusHistoryTxRepository
+	FetchExperimentErr                 error
+	Experiment                         *essmsgpb.Experiment
+	FetchExperimentStatusErr           error
+	ExperimentStatus                   *essmsgpb.ExperimentStatus
+	DriftedComponents                  []ComponentDiff
+	FetchDriftedComponentsErr          error
+	ExperimentSnapshotComponents       []ExperimentSnapshotComponent
+	FetchExperimentSnapshotErr         error
+	FetchWorkUnitErr                   error
+	WorkUnit                           *essmsgpb.WorkUnit
+	FetchCurrentWorkUnitExecutionErr   error
+	WorkUnitExecution                  *essmsgpb.WorkUnitExecution
+	InsertExperimentErr                error
+	FetchNextWorkUnitIDErr             error
+	NextWorkUnitID                     int64
+	InsertWorkUnitErr                  error
+	InsertedWorkUnit                   *essmsgpb.WorkUnit
+	InsertWorkUnitsErr                 error
+	InsertedWorkUnits                  []*essmsgpb.WorkUnit
+	AddWorkUnitOperationErr            error
+	LROOp                              *lropb.Operation
+	UpdateCurrentWorkUnitExecutionErr  error
+	UpdatedWorkUnitExecutions          map[int64]*essmsgpb.WorkUnitExecution
+	ListWorkUnitsResp                  []*essmsgpb.WorkUnit
+	ListWorkUnitsErr                   error
+	ListWorkUnitExecutionsErr          error
+	ListWorkUnitExecutionsResp         []*essmsgpb.WorkUnitExecution
+	ListExperimentsResp                []*essmsgpb.Experiment
+	NextPageToken                      string
+	ListExperimentsErr                 error
+	UpdateExperimentErr                error
+	UpdateExperimentStatusErr          error
+	UpdateExperimentResourcesErr       error
+	RecordStudyReconcileHeartbeatErr   error
+	RecordStudyReconcileHeartbeatCalls int
+	StudyLastReconcileTimes            map[int64]time.Time
+	UpdateWorkUnitErr                  error
+	UpdateWorkUnitRespOriginal         *essmsgpb.WorkUnit
+	UpdateWorkUnitRespReturned         *essmsgpb.WorkUnit
+	UpdateWorkUnitOperationErr         error
+	UpdateWorkUnitOperationCalls       int
+	GotOperationUpdate                 *OperationUpdate
+	ListStatusMessagesResp             []*essmsgpb.StatusMessage
+	ListStatusMessagesErr              error
+	SaveStatusMessageHistoryErr        error
+	SaveWorkUnitStatusHistoryErr       error
+	StatusMessageTxRepository          StatusMessageTxRepository
+	StatusHistoryTxRepository          StatusHistoryTxRepository
 
 	ActiveWorkUnitsResult            *ActiveWorkUnitsResult
 	FetchActiveWorkUnitsByQueuesErr  error
@@ -683,6 +686,28 @@ func (s *MockStorage) UpdateExperiment(ctx context.Context, update *ExperimentUp
 		return UpdatedExperiments{Original: s.Experiment, Updated: s.Experiment}, nil
 	}
 	return UpdatedExperiments{Original: update.Experiment, Updated: update.Experiment}, nil
+}
+
+// RecordStudyReconcileHeartbeat mocks monotonically recording the last reconcile heartbeat time.
+func (s *MockStorage) RecordStudyReconcileHeartbeat(_ context.Context, xid int64, reconcileTime time.Time) error {
+	s.RecordStudyReconcileHeartbeatCalls++
+	if s.RecordStudyReconcileHeartbeatErr != nil {
+		return s.RecordStudyReconcileHeartbeatErr
+	}
+	if xid <= 0 {
+		return fmt.Errorf("experiment ID must be positive: %w", grpcerr.ErrInvalidArgument)
+	}
+	if reconcileTime.IsZero() {
+		return fmt.Errorf("reconcile time must not be zero: %w", grpcerr.ErrInvalidArgument)
+	}
+	ts := reconcileTime.UTC()
+	if s.StudyLastReconcileTimes == nil {
+		s.StudyLastReconcileTimes = make(map[int64]time.Time)
+	}
+	if prev, ok := s.StudyLastReconcileTimes[xid]; !ok || ts.After(prev) {
+		s.StudyLastReconcileTimes[xid] = ts
+	}
+	return nil
 }
 
 // UpdateWorkUnit mocks updating a work unit.

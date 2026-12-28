@@ -157,6 +157,10 @@ CREATE TABLE Experiments (
   -- ExperimentStatus.study_finalization_pending. NULL (rows written before this column existed)
   -- reads and filters as FALSE. No DEFAULT: see migration 024 (same invariant as 018).
   StudyFinalizationPending BOOL,
+
+  -- Storage-only heartbeat timestamp of the latest healthy reconcile tick for a STUDY experiment.
+  -- Nullable with no DEFAULT: see migration 026.
+  LastReconcileTime TIMESTAMP,
 ) PRIMARY KEY (BitReversedXid);
 
 CREATE INDEX ExperimentsByCreator ON Experiments (Creator);

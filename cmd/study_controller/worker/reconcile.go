@@ -39,6 +39,7 @@ const (
 	defaultReconcileTickDelay  = 10 * time.Second
 	fallbackReconcileTickDelay = 30 * time.Second
 	scheduleTimeout            = 2 * time.Second
+	heartbeatTimeout           = 5 * time.Second
 	maxBatchCreateWorkUnits    = 500
 )
 
@@ -50,6 +51,7 @@ type ExperimentReader interface {
 	BatchCreateWorkUnits(ctx context.Context, req *spb.BatchCreateWorkUnitsRequest) (*spb.BatchCreateWorkUnitsResponse, error)
 	UpdateExperimentLaunchState(ctx context.Context, name string, launchState spb.ExperimentStatus_LaunchState) (*spb.Experiment, error)
 	CompleteStudyFinalization(ctx context.Context, name string) (*spb.Experiment, error)
+	RecordStudyReconcileHeartbeat(ctx context.Context, name string) error
 }
 
 // StudyReconcileScheduler schedules, postpones, and cancels delayed study reconcile ticks.
@@ -128,7 +130,22 @@ func (r *studyReconciler) reconcile(ctx context.Context, xid int64) (time.Durati
 		"vizier_study", studyName,
 		"launch_state", st.GetLaunchState().String(),
 		"max_trial_budget", exp.GetStudyConfig().GetMaxTrialBudget())
-	return r.reconcileActive(ctx, name, studyName, xid, st.GetLaunchState(), exp.GetStudyConfig())
+	nextTick, err := r.reconcileActive(ctx, name, studyName, xid, st.GetLaunchState(), exp.GetStudyConfig())
+	if err != nil {
+		return nextTick, err
+	}
+	if nextTick > 0 {
+		r.recordHeartbeat(ctx, name)
+	}
+	return nextTick, nil
+}
+
+func (r *studyReconciler) recordHeartbeat(ctx context.Context, name string) {
+	hbCtx, cancel := context.WithTimeout(ctx, heartbeatTimeout)
+	defer cancel()
+	if err := r.reader.RecordStudyReconcileHeartbeat(hbCtx, name); err != nil {
+		logging.Warn(ctx, "Failed to record study reconcile heartbeat", "error", err)
+	}
 }
 
 func (r *studyReconciler) reconcileActive(
