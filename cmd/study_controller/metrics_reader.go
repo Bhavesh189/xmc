@@ -18,7 +18,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"sync"
 	"time"
 
@@ -32,6 +31,12 @@ import (
 
 const defaultClickHouseQueryTimeout = 10 * time.Second
 
+type pooledQuerier struct {
+	q       *metricsquery.Querier
+	inUse   int
+	retired bool
+}
+
 // lazyClickHouseReader resolves ClickHouse options lazily on first query and re-resolves after any
 // query failure so restarts, endpoint updates, and Secret rotations recover without restarting.
 type lazyClickHouseReader struct {
@@ -43,7 +48,7 @@ type lazyClickHouseReader struct {
 	mu              sync.Mutex
 	getter          crreader.Getter
 	secrets         crreader.SecretReader
-	querier         *metricsquery.Querier
+	querier         *pooledQuerier
 	closed          bool
 }
 
@@ -59,26 +64,30 @@ func newLazyClickHouseReader(ns string, newGetter func() (crreader.Getter, error
 }
 
 func (r *lazyClickHouseReader) QueryLatestByWorkUnit(ctx context.Context, xid int64, metricName string) ([]metricsquery.WorkUnitMetricValue, error) {
+	if metricName == "" {
+		return nil, errors.New("metric name must not be empty")
+	}
 	qCtx, cancel := context.WithTimeout(ctx, r.queryTimeout)
 	defer cancel()
-	q, err := r.getOrConnect(qCtx)
+	entry, err := r.acquire(qCtx)
 	if err != nil {
 		return nil, err
 	}
-	vals, err := q.QueryLatestByWorkUnit(qCtx, xid, metricName)
-	if err != nil && ctx.Err() == nil {
-		r.invalidate(q)
-	}
+	var invalidate bool
+	defer func() { r.release(entry, invalidate) }()
+	vals, err := entry.q.QueryLatestByWorkUnit(qCtx, xid, metricName)
+	invalidate = err != nil && ctx.Err() == nil
 	return vals, err
 }
 
-func (r *lazyClickHouseReader) getOrConnect(ctx context.Context) (*metricsquery.Querier, error) {
+func (r *lazyClickHouseReader) acquire(ctx context.Context) (*pooledQuerier, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.closed {
 		return nil, errors.New("clickhouse metrics reader is closed")
 	}
 	if r.querier != nil {
+		r.querier.inUse++
 		return r.querier, nil
 	}
 	opts, err := r.resolveOptions(ctx)
@@ -91,13 +100,10 @@ func (r *lazyClickHouseReader) getOrConnect(ctx context.Context) (*metricsquery.
 	}
 	q, err := metricsquery.NewClickHouse(conn)
 	if err != nil {
-		if c, ok := conn.(io.Closer); ok {
-			_ = c.Close()
-		}
 		return nil, err
 	}
-	r.querier = q
-	return q, nil
+	r.querier = &pooledQuerier{q: q, inUse: 1}
+	return r.querier, nil
 }
 
 func (r *lazyClickHouseReader) resolveOptions(ctx context.Context) (*clickhouse.Options, error) {
@@ -130,25 +136,30 @@ func (r *lazyClickHouseReader) GetSecretValue(ctx context.Context, ns, name, key
 	return r.secrets.GetSecretValue(ctx, ns, name, key)
 }
 
-func (r *lazyClickHouseReader) invalidate(failed *metricsquery.Querier) {
+func (r *lazyClickHouseReader) release(entry *pooledQuerier, invalidate bool) {
 	r.mu.Lock()
-	same := r.querier == failed
-	if same {
-		r.querier = nil
+	entry.inUse--
+	if invalidate && r.querier == entry {
+		r.querier, entry.retired = nil, true
 	}
+	closeNow := entry.retired && entry.inUse == 0
 	r.mu.Unlock()
-	if same {
-		_ = failed.Close()
+	if closeNow {
+		_ = entry.q.Close()
 	}
 }
 
 func (r *lazyClickHouseReader) Close() error {
 	r.mu.Lock()
-	q := r.querier
+	entry := r.querier
 	r.closed, r.querier = true, nil
+	if entry != nil {
+		entry.retired = true
+	}
+	closeNow := entry != nil && entry.inUse == 0
 	r.mu.Unlock()
-	if q == nil {
+	if !closeNow {
 		return nil
 	}
-	return q.Close()
+	return entry.q.Close()
 }

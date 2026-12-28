@@ -442,7 +442,7 @@ func resolveTrialCompletion(studyName, metricID string, wu *spb.WorkUnit, now ti
 		if val, found := objectives[wid]; found {
 			return study.CompleteTrialParams{StudyName: studyName, TrialID: trialID, MetricID: metricID, Value: val.Value, Step: val.Step}, trialActionReport, nil
 		}
-		if ok && now.Sub(completedAt) >= objectiveMissingDeadline {
+		if !ok || now.Sub(completedAt) >= objectiveMissingDeadline {
 			return study.CompleteTrialParams{StudyName: studyName, TrialID: trialID, Infeasible: true, InfeasibleReason: infeasibleReasonNoMetric}, trialActionReport, nil
 		}
 		return study.CompleteTrialParams{}, trialActionAwaiting, nil

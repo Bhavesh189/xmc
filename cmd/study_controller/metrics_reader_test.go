@@ -64,11 +64,9 @@ func TestLazyClickHouseReader_LifecycleAndNoPasswordLeak(t *testing.T) {
 	var initCalls, dialCalls int
 	var seenOpts []*clickhouse.Options
 	var conns []*fakeCHConn
-	var failNext bool
-	r := newLazyClickHouseReader("xmc",
-		func() (crreader.Getter, error) { initCalls++; return getter, nil },
-		func() (crreader.SecretReader, error) { initCalls++; return secrets, nil },
-	)
+	var failNext atomic.Bool
+	inFlightEntered, releaseInFlight := make(chan struct{}), make(chan struct{})
+	r := newLazyClickHouseReader("xmc", func() (crreader.Getter, error) { initCalls++; return getter, nil }, func() (crreader.SecretReader, error) { initCalls++; return secrets, nil })
 	r.queryTimeout = 2 * time.Second
 	r.connect = func(ctx context.Context, opts *clickhouse.Options) (metricsquery.ClickHouseConn, error) {
 		dialCalls++
@@ -76,12 +74,15 @@ func TestLazyClickHouseReader_LifecycleAndNoPasswordLeak(t *testing.T) {
 			t.Error("connect ctx missing deadline")
 		}
 		seenOpts = append(seenOpts, opts)
-		c := &fakeCHConn{queryFn: func(qCtx context.Context, _ string, _ ...any) (driver.Rows, error) {
+		c := &fakeCHConn{queryFn: func(qCtx context.Context, _ string, args ...any) (driver.Rows, error) {
 			if dl, ok := qCtx.Deadline(); !ok || time.Until(dl) > 3*time.Second {
 				t.Errorf("query deadline not bounded: ok=%v", ok)
 			}
-			if failNext {
-				failNext = false
+			if len(args) > 1 && args[1] == "hold" {
+				close(inFlightEntered)
+				<-releaseInFlight
+			}
+			if failNext.Swap(false) {
 				return nil, errors.New("clickhouse restarted")
 			}
 			return &metricsquerytest.Rows{Data: [][]any{{int64(1), 0.75, int64(10), ts}}}, nil
@@ -89,10 +90,9 @@ func TestLazyClickHouseReader_LifecycleAndNoPasswordLeak(t *testing.T) {
 		conns = append(conns, c)
 		return c, nil
 	}
-	if initCalls+dialCalls != 0 {
-		t.Fatalf("expected lazy init with 0 calls, got %d/%d", initCalls, dialCalls)
+	if _, err := r.QueryLatestByWorkUnit(context.Background(), 42, ""); err == nil || initCalls+dialCalls != 0 {
+		t.Fatalf("empty metricName err=%v init=%d dial=%d", err, initCalls, dialCalls)
 	}
-
 	var logBuf bytes.Buffer
 	ctx := logging.WithLogger(context.Background(), slog.New(slog.NewTextHandler(&logBuf, nil)))
 	want := []metricsquery.WorkUnitMetricValue{{WorkUnitID: 1, Value: 0.75, Step: 10, Timestamp: ts}}
@@ -101,13 +101,19 @@ func TestLazyClickHouseReader_LifecycleAndNoPasswordLeak(t *testing.T) {
 			t.Fatalf("QueryLatestByWorkUnit() = (%v, %v), want (%v, nil)", got, err, want)
 		}
 	}
-	if dialCalls != 1 {
-		t.Fatalf("dialCalls = %d, want 1", dialCalls)
+	if _, err := r.QueryLatestByWorkUnit(ctx, 42, ""); err == nil || dialCalls != 1 || conns[0].closed.Load() {
+		t.Fatalf("empty metricName invalidated pool: err=%v dials=%d closed=%v", err, dialCalls, conns[0].closed.Load())
 	}
-
-	failNext = true
-	if _, err := r.QueryLatestByWorkUnit(ctx, 42, "acc"); err == nil || !conns[0].closed.Load() {
-		t.Fatalf("outage query err=%v closed=%v", err, conns[0].closed.Load())
+	inFlightErr := make(chan error, 1)
+	go func() { _, err := r.QueryLatestByWorkUnit(ctx, 42, "hold"); inFlightErr <- err }()
+	<-inFlightEntered
+	failNext.Store(true)
+	if _, err := r.QueryLatestByWorkUnit(ctx, 42, "acc"); err == nil || conns[0].closed.Load() {
+		t.Fatalf("outage query err=%v closedWhileInFlight=%v", err, conns[0].closed.Load())
+	}
+	close(releaseInFlight)
+	if err := <-inFlightErr; err != nil || !conns[0].closed.Load() {
+		t.Fatalf("in-flight query err=%v closedAfterDrain=%v", err, conns[0].closed.Load())
 	}
 	getter.Components["xmc/clickhouse"] = chComponent("ch-2.xmc.svc")
 	secrets.Secrets["xmc/clickhouse-secret"]["clickhouse-password"] = secretV2
@@ -141,17 +147,14 @@ func TestLazyClickHouseReader_FallbackAndErrors(t *testing.T) {
 		_ = r.Close()
 	})
 	t.Run("errors without static config or secret reader", func(t *testing.T) {
-		t.Setenv("CLICKHOUSE_HOST", "")
-		t.Setenv("CLICKHOUSE_DSN", "")
-		t.Setenv("CLICKHOUSE_PASSWORD_FILE", "")
+		for _, k := range []string{"CLICKHOUSE_HOST", "CLICKHOUSE_DSN", "CLICKHOUSE_PASSWORD_FILE"} {
+			t.Setenv(k, "")
+		}
 		for _, r := range []*lazyClickHouseReader{
 			newLazyClickHouseReader("xmc", func() (crreader.Getter, error) { return nil, errors.New("no k8s") }, nil),
-			newLazyClickHouseReader("xmc",
-				func() (crreader.Getter, error) {
-					return &crreadertest.FakeGetter{Component: chComponent("ch.xmc.svc")}, nil
-				},
-				func() (crreader.SecretReader, error) { return nil, errors.New("rbac denied") },
-			),
+			newLazyClickHouseReader("xmc", func() (crreader.Getter, error) {
+				return &crreadertest.FakeGetter{Component: chComponent("ch.xmc.svc")}, nil
+			}, func() (crreader.SecretReader, error) { return nil, errors.New("rbac denied") }),
 		} {
 			if _, err := r.QueryLatestByWorkUnit(context.Background(), 1, "loss"); err == nil {
 				t.Fatal("expected error")

@@ -1785,27 +1785,28 @@ func TestESSReconciler_ObjectiveReporting(t *testing.T) {
 		tests := []struct {
 			name, metricID string
 			goal           spb.MetricSpec_GoalType
-			useFallback    bool
+			tsMode         int
 			elapsed        time.Duration
 			values         []metricsquery.WorkUnitMetricValue
 			wantQ          int
 			wantC          []study.CompleteTrialParams
 			wantS          int32
 		}{
-			{"before 15s settle skips query and holds slot", "acc", spb.MetricSpec_MAXIMIZE, false, objectiveSettleWindow - time.Nanosecond, []metricsquery.WorkUnitMetricValue{{WorkUnitID: 1, Value: 0.9, Step: 10}}, 0, nil, 0},
-			{"exact 15s settle reports maximize objective", "acc", spb.MetricSpec_MAXIMIZE, false, objectiveSettleWindow, []metricsquery.WorkUnitMetricValue{{WorkUnitID: 1, Value: 0.9, Step: 10}}, 1, []study.CompleteTrialParams{{StudyName: studyName, TrialID: "t-1", MetricID: "acc", Value: 0.9, Step: 10}}, 1},
-			{"minimize goal reports real 0.0 distinct from missing", "loss", spb.MetricSpec_MINIMIZE, false, 30 * time.Second, []metricsquery.WorkUnitMetricValue{{WorkUnitID: 1, Value: 0.0, Step: 5}}, 1, []study.CompleteTrialParams{{StudyName: studyName, TrialID: "t-1", MetricID: "loss", Value: 0.0, Step: 5}}, 1},
-			{"missing metric before 5m stays awaiting", "acc", spb.MetricSpec_MAXIMIZE, false, objectiveMissingDeadline - time.Nanosecond, nil, 1, nil, 0},
-			{"missing metric at exact 5m reports infeasible", "acc", spb.MetricSpec_MAXIMIZE, false, objectiveMissingDeadline, nil, 1, []study.CompleteTrialParams{{StudyName: studyName, TrialID: "t-1", Infeasible: true, InfeasibleReason: infeasibleReasonNoMetric}}, 1},
-			{"missing complete_time falls back to state_update_time", "loss", spb.MetricSpec_MINIMIZE, true, objectiveMissingDeadline, nil, 1, []study.CompleteTrialParams{{StudyName: studyName, TrialID: "t-1", Infeasible: true, InfeasibleReason: infeasibleReasonNoMetric}}, 1},
+			{"before 15s settle skips query and holds slot", "acc", spb.MetricSpec_MAXIMIZE, 0, objectiveSettleWindow - time.Nanosecond, []metricsquery.WorkUnitMetricValue{{WorkUnitID: 1, Value: 0.9, Step: 10}}, 0, nil, 0},
+			{"exact 15s settle reports maximize objective", "acc", spb.MetricSpec_MAXIMIZE, 0, objectiveSettleWindow, []metricsquery.WorkUnitMetricValue{{WorkUnitID: 1, Value: 0.9, Step: 10}}, 1, []study.CompleteTrialParams{{StudyName: studyName, TrialID: "t-1", MetricID: "acc", Value: 0.9, Step: 10}}, 1},
+			{"minimize goal reports real 0.0 distinct from missing", "loss", spb.MetricSpec_MINIMIZE, 0, 30 * time.Second, []metricsquery.WorkUnitMetricValue{{WorkUnitID: 1, Value: 0.0, Step: 5}}, 1, []study.CompleteTrialParams{{StudyName: studyName, TrialID: "t-1", MetricID: "loss", Value: 0.0, Step: 5}}, 1},
+			{"missing metric before 5m stays awaiting", "acc", spb.MetricSpec_MAXIMIZE, 0, objectiveMissingDeadline - time.Nanosecond, nil, 1, nil, 0},
+			{"missing metric at exact 5m reports infeasible", "acc", spb.MetricSpec_MAXIMIZE, 0, objectiveMissingDeadline, nil, 1, []study.CompleteTrialParams{{StudyName: studyName, TrialID: "t-1", Infeasible: true, InfeasibleReason: infeasibleReasonNoMetric}}, 1},
+			{"missing complete_time falls back to state_update_time", "loss", spb.MetricSpec_MINIMIZE, 1, objectiveMissingDeadline, nil, 1, []study.CompleteTrialParams{{StudyName: studyName, TrialID: "t-1", Infeasible: true, InfeasibleReason: infeasibleReasonNoMetric}}, 1},
+			{"missing both timestamps reports infeasible when metric absent", "acc", spb.MetricSpec_MAXIMIZE, 2, 0, nil, 1, []study.CompleteTrialParams{{StudyName: studyName, TrialID: "t-1", Infeasible: true, InfeasibleReason: infeasibleReasonNoMetric}}, 1},
 		}
 		for _, tc := range tests {
 			t.Run(tc.name, func(t *testing.T) {
 				var ct, sut *time.Time
-				if tc.useFallback {
-					sut = &baseTime
-				} else {
+				if tc.tsMode == 0 {
 					ct = &baseTime
+				} else if tc.tsMode == 1 {
+					sut = &baseTime
 				}
 				reader := &fakeExperimentReader{exp: activeStudyCfg(1, 5, tc.goal, tc.metricID), workUnits: []*spb.WorkUnit{completedWU(1, "t-1", ct, sut)}}
 				engine := &fakeStudyEngine{suggestions: []study.TrialSuggestion{{TrialID: "t-2"}}}
@@ -1814,23 +1815,16 @@ func TestESSReconciler_ObjectiveReporting(t *testing.T) {
 				if delay, err := reconcile(context.Background(), 42); err != nil || delay != defaultReconcileTickDelay {
 					t.Fatalf("reconcile() = (%v, %v), want (%v, nil)", delay, err, defaultReconcileTickDelay)
 				}
-				if metrics.calls != tc.wantQ {
-					t.Errorf("metrics.calls = %d, want %d", metrics.calls, tc.wantQ)
-				}
-				if diff := cmp.Diff(tc.wantC, engine.completeCalls); diff != "" {
-					t.Errorf("completeCalls mismatch (-want +got):\n%s", diff)
-				}
 				var gotS int32
 				if len(engine.suggestCalls) > 0 {
 					gotS = engine.suggestCalls[0].count
 				}
-				if gotS != tc.wantS {
-					t.Errorf("suggested count = %d, want %d", gotS, tc.wantS)
+				if metrics.calls != tc.wantQ || gotS != tc.wantS || cmp.Diff(tc.wantC, engine.completeCalls) != "" {
+					t.Errorf("calls=%d/%d suggest=%d/%d completes=%v want=%v", metrics.calls, tc.wantQ, gotS, tc.wantS, engine.completeCalls, tc.wantC)
 				}
 			})
 		}
 	})
-
 	recordTerminal := func(e *fakeStudyEngine) {
 		e.terminalTrialIDs = map[string]bool{}
 		e.completeFn = func(_ context.Context, p study.CompleteTrialParams) error {
@@ -1838,14 +1832,12 @@ func TestESSReconciler_ObjectiveReporting(t *testing.T) {
 			return nil
 		}
 	}
-
 	t.Run("late arrival, single batched query, and parallelism cap while awaiting", func(t *testing.T) {
 		now := baseTime.Add(30 * time.Second)
 		reader := &fakeExperimentReader{exp: activeStudyCfg(2, 5, spb.MetricSpec_MAXIMIZE, "acc"), workUnits: []*spb.WorkUnit{completedWU(1, "t-1", &baseTime, nil), completedWU(2, "t-2", &baseTime, nil)}}
 		engine, metrics := &fakeStudyEngine{suggestions: []study.TrialSuggestion{{TrialID: "t-3"}}}, &fakeObjectiveMetricsReader{}
 		recordTerminal(engine)
 		reconcile, _ := NewESSReconciler(reader, engine, redisclient.NewFakeClient(), metrics, WithClock(func() time.Time { return now }))
-
 		if _, err := reconcile(context.Background(), 42); err != nil || metrics.calls != 1 || len(engine.completeCalls) != 0 || len(engine.suggestCalls) != 0 {
 			t.Fatalf("tick 1: err=%v calls=%d completes=%v suggests=%v", err, metrics.calls, engine.completeCalls, engine.suggestCalls)
 		}
@@ -1857,14 +1849,12 @@ func TestESSReconciler_ObjectiveReporting(t *testing.T) {
 			t.Fatalf("tick 2 completeCalls mismatch (-want +got):\n%s", diff)
 		}
 	})
-
 	t.Run("ClickHouse outage and recovery", func(t *testing.T) {
 		beforeErrs := testutil.ToFloat64(objectiveQueryErrorsTotal)
 		reader := &fakeExperimentReader{exp: activeStudyCfg(4, 10, spb.MetricSpec_MAXIMIZE, "acc"), workUnits: []*spb.WorkUnit{completedWU(1, "t-comp", &baseTime, nil), makeTrialWU("t-fail", spb.WorkUnitStatus_FAILED), makeTrialWU("t-stop", spb.WorkUnitStatus_STOPPED)}}
 		engine, metrics := &fakeStudyEngine{suggestions: []study.TrialSuggestion{{TrialID: "t-next"}}}, &fakeObjectiveMetricsReader{err: errors.New("clickhouse unreachable")}
 		recordTerminal(engine)
 		reconcile, _ := NewESSReconciler(reader, engine, redisclient.NewFakeClient(), metrics, WithClock(func() time.Time { return baseTime.Add(10 * time.Minute) }))
-
 		if delay, err := reconcile(context.Background(), 42); err != nil || delay != defaultReconcileTickDelay || testutil.ToFloat64(objectiveQueryErrorsTotal)-beforeErrs != 1 {
 			t.Fatalf("outage tick = (%v, %v), counter delta = %v", delay, err, testutil.ToFloat64(objectiveQueryErrorsTotal)-beforeErrs)
 		}
@@ -1880,13 +1870,11 @@ func TestESSReconciler_ObjectiveReporting(t *testing.T) {
 			t.Fatalf("recovery mismatch (-want +got):\n%s", diff)
 		}
 	})
-
 	t.Run("finalize waits while last trial awaits objective after INACTIVE", func(t *testing.T) {
 		now, sched := baseTime.Add(5*time.Second), redisclient.NewFakeClient()
 		reader := &fakeExperimentReader{exp: studyExperiment(spb.ExperimentStatus_INACTIVE, spb.ExperimentStatus_COMPLETED, true, nil), workUnits: []*spb.WorkUnit{completedWU(1, "t-last", &baseTime, nil)}}
 		engine, metrics := &fakeStudyEngine{}, &fakeObjectiveMetricsReader{}
 		reconcile, _ := NewESSReconciler(reader, engine, sched, metrics, WithClock(func() time.Time { return now }))
-
 		if delay, err := reconcile(context.Background(), 42); err != nil || delay != defaultReconcileTickDelay || metrics.calls != 0 || len(reader.completeFinalCalls) != 0 {
 			t.Fatalf("tick 1: delay=%v err=%v calls=%d fin=%v", delay, err, metrics.calls, reader.completeFinalCalls)
 		}
@@ -1898,11 +1886,8 @@ func TestESSReconciler_ObjectiveReporting(t *testing.T) {
 		if delay, err := reconcile(context.Background(), 42); err != nil || delay != 0 || sched.DelayedMessages["42"].Data != "" {
 			t.Fatalf("tick 3: delay=%v err=%v delayed=%v", delay, err, sched.DelayedMessages)
 		}
-		if diff := cmp.Diff([]study.CompleteTrialParams{{StudyName: studyName, TrialID: "t-last", MetricID: "accuracy", Value: 0.77, Step: 8}}, engine.completeCalls); diff != "" {
-			t.Fatalf("tick 3 completeCalls mismatch (-want +got):\n%s", diff)
-		}
-		if diff := cmp.Diff([]string{"experiments/42"}, reader.completeFinalCalls); diff != "" {
-			t.Fatalf("tick 3 completeFinalCalls mismatch (-want +got):\n%s", diff)
+		if diff := cmp.Diff([]study.CompleteTrialParams{{StudyName: studyName, TrialID: "t-last", MetricID: "accuracy", Value: 0.77, Step: 8}}, engine.completeCalls); diff != "" || cmp.Diff([]string{"experiments/42"}, reader.completeFinalCalls) != "" {
+			t.Fatalf("tick 3 mismatch completes=%v fin=%v", engine.completeCalls, reader.completeFinalCalls)
 		}
 	})
 }
