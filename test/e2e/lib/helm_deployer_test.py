@@ -445,6 +445,9 @@ class TestHelmDeployerFunctions(unittest.TestCase):
         src = self.root / "src_chart"
         (src / "templates").mkdir(parents=True)
         (src / "Chart.yaml").write_text("name: xmc\n", encoding="utf-8")
+        script = src / "hook.sh"
+        script.write_text("#!/bin/sh\n", encoding="utf-8")
+        script.chmod(0o555)
         dst = self.root / "dst_chart"
         dst.mkdir()
         (dst / "stale.yaml").write_text("stale: true\n", encoding="utf-8")
@@ -454,6 +457,9 @@ class TestHelmDeployerFunctions(unittest.TestCase):
         self.assertEqual(result, dst)
         self.assertTrue((dst / "Chart.yaml").is_file())
         self.assertFalse((dst / "stale.yaml").exists())
+        copied_mode = (dst / "hook.sh").stat().st_mode
+        self.assertTrue(copied_mode & 0o200, "Copied script should be owner-writable")
+        self.assertTrue(copied_mode & 0o100, "Copied script should preserve executable bit")
         make_tree_writable(self.root / "missing_dir")
 
     def test_copy_helm_chart_missing_source_raises(self) -> None:

@@ -117,11 +117,11 @@ def resolve_tarball_path(
     if tar_path.is_file():
         return tar_path
 
-    # Fallback: search under bazel-out to handle platform transitions and cross-compilation.
+    # Fallback: search under bazel-out/<config>/bin to handle platform transitions.
     if workspace_root is not None:
         bazel_out = Path(workspace_root) / "bazel-out"
         if bazel_out.is_dir():
-            candidates = list(bazel_out.glob(f"**/{pkg}/{target}.tar"))
+            candidates = list(bazel_out.glob(f"*/bin/{pkg}/{target}.tar"))
             if candidates:
                 return candidates[0]
 

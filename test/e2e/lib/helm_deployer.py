@@ -62,19 +62,22 @@ _PULL_POLICY_RE = re.compile(r'\bimagePullPolicy:\s*["\']?Always\b["\']?')
 
 
 def make_tree_writable(dir_path: str | os.PathLike[str]) -> None:
-    """Recursively adds write permissions to all directories and files in a tree."""
+    """Recursively adds owner write permissions to all directories and files in a tree."""
     root_path = Path(dir_path)
     if not root_path.exists():
         return
     with contextlib.suppress(OSError):
-        os.chmod(root_path, 0o755)
+        root_path.chmod(root_path.stat().st_mode | 0o300)
     for root, dirs, files in os.walk(root_path):
+        root_p = Path(root)
         for dirname in dirs:
+            dir_entry = root_p / dirname
             with contextlib.suppress(OSError):
-                os.chmod(os.path.join(root, dirname), 0o755)
+                dir_entry.chmod(dir_entry.stat().st_mode | 0o300)
         for filename in files:
+            file_entry = root_p / filename
             with contextlib.suppress(OSError):
-                os.chmod(os.path.join(root, filename), 0o644)
+                file_entry.chmod(file_entry.stat().st_mode | 0o200)
 
 
 def copy_helm_chart(

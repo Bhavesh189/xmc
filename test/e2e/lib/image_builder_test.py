@@ -439,7 +439,7 @@ class TestImageBuilderFunctions(unittest.TestCase):
         with (
             patch.object(Path, "is_file", return_value=False),
             patch.object(Path, "is_dir", return_value=True),
-            patch.object(Path, "glob", return_value=[fallback_path]),
+            patch.object(Path, "glob", return_value=[fallback_path]) as mock_glob,
         ):
             self.assertEqual(
                 resolve_tarball_path(
@@ -450,6 +450,7 @@ class TestImageBuilderFunctions(unittest.TestCase):
                 ),
                 fallback_path,
             )
+            mock_glob.assert_called_once_with("*/bin/cmd/ui/ui_image_tarball.tar")
 
         with (
             patch.object(Path, "is_file", return_value=False),
