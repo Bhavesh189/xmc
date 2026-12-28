@@ -122,6 +122,10 @@ def _hold_lock_within(lock: threading.Lock, timeout: float, cmd: list[str]) -> I
         subprocess.TimeoutExpired: If ``lock`` is not acquired within ``timeout``, which the
             retry loop treats as transient.
     """
+    if timeout <= 0:
+        raise subprocess.TimeoutExpired(
+            cmd, timeout, stderr="Timeout budget exhausted before acquiring lock."
+        )
     deadline = time.monotonic() + timeout
     if not lock.acquire(timeout=timeout):
         raise subprocess.TimeoutExpired(

@@ -24,6 +24,7 @@ from test.e2e.lib.command import TEARDOWN_TIMEOUT_SECONDS
 from test.e2e.lib.config import E2EConfig
 from test.e2e.lib.spanner import (
     SpannerManager,
+    _hold_lock_within,
     apply_database_migration,
     drop_databases,
     get_migration_version,
@@ -622,6 +623,13 @@ class TestSpannerManager(unittest.TestCase):
         drop_databases("p", "i", ["db1"], check=True, timeout=None, stoppable=True)
         self.assertTrue(mock_run.call_args.kwargs["check"])
         drop_databases("p", "i", [])
+
+        lock = MagicMock()
+        for non_positive in (0.0, -1.0):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                with _hold_lock_within(lock, non_positive, ["migrations"]):
+                    pass
+        lock.acquire.assert_not_called()
 
 
 if __name__ == "__main__":
