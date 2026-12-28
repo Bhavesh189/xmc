@@ -270,6 +270,8 @@ describe('trajectory_filter_sort', () => {
     expect(st.pinnedRunKey()).toBe(`42:${bigWid}`);
     expect(st.pageIndex()).toBe(1);
 
+    st.reconcileSelection('42', undefined);
+    expect(st.pinnedRunKey()).toBe(`42:${bigWid}`);
     st.reconcileSelection('42', dataSig());
     expect(st.pinnedRunKey()).toBe(`42:${bigWid}`);
     dataSig.set({ ...dataSig()!, trajectories: trajectories.slice(0, 5) });

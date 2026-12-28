@@ -214,7 +214,8 @@ export class StudyTrajectoryState {
     this.selectRun(xid, wid);
   }
   reconcileSelection(xid: string, data?: ParallelCoordinatesData): void {
-    const wids = new Set(data?.trajectories.map((t) => t.wid));
+    if (!data?.trajectories) return;
+    const wids = new Set(data.trajectories.map((t) => t.wid));
     const missing = (k: string | null) => !!k && !wids.has(extractWidForXid(k, xid) ?? '');
     if (missing(this.pinnedRunKey())) this.pinnedRunKey.set(null);
     if (missing(this.hoveredRunKey())) this.hoveredRunKey.set(null);
@@ -241,14 +242,12 @@ export class StudyTrajectoryState {
     const wid = extractWidForXid(this.pinnedRunKey(), xid);
     return wid ? this.parallelData()?.trajectories.find((t) => t.wid === wid) : undefined;
   }
-  renderState(xid: string, bestRunWid?: string) {
-    return {
-      matchedWids: this.view().matchedWids,
-      hoveredWid: extractWidForXid(this.hoveredRunKey(), xid),
-      pinnedWid: extractWidForXid(this.pinnedRunKey(), xid),
-      bestRunWid: bestRunWid ?? null,
-    };
-  }
+  renderState = (xid: string, bestRunWid?: string) => ({
+    matchedWids: this.view().matchedWids,
+    hoveredWid: extractWidForXid(this.hoveredRunKey(), xid),
+    pinnedWid: extractWidForXid(this.pinnedRunKey(), xid),
+    bestRunWid: bestRunWid ?? null,
+  });
   rowClass = (wid: string, xid: string, bestRunWid?: string): string =>
     [
       'trajectory-row',

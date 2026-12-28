@@ -60,6 +60,17 @@ describe('parallel_coordinates_interaction', () => {
     expect(formatParameterValue(DATA.trajectories[0], DATA.axes[0])).toBe('0');
     expect(formatParameterValue(DATA.trajectories[0], DATA.axes[1])).toBe('""');
     expect(formatParameterValue(DATA.trajectories[1], DATA.axes[0])).toBeNull();
+    expect(
+      formatParameterValue(
+        {
+          wid: '3',
+          state: 'RUNNING',
+          numericValues: { 'lr<0>': null as unknown as number },
+          categoricalValues: {},
+        },
+        DATA.axes[0],
+      ),
+    ).toBeNull();
 
     const tooltip = buildParallelTooltipOption(DATA, DEFAULT_XMC_THEME_CONFIG) as {
       formatter: (p: unknown) => string;

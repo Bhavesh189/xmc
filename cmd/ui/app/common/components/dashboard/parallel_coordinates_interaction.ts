@@ -40,7 +40,7 @@ export const escapeHtml = (v: string): string => v.replace(/[&<>"']/g, (c) => HT
 
 export function formatParameterValue(t: RunTrajectory, axis: ParallelAxis): string | null {
   const map = axis.categoricalValues != null ? t.categoricalValues : t.numericValues;
-  if (!map || !Object.hasOwn(map, axis.parameterId)) return null;
+  if (!map || !Object.hasOwn(map, axis.parameterId) || map[axis.parameterId] == null) return null;
   const val = map[axis.parameterId];
   return axis.categoricalValues != null && val === '' ? '""' : String(val);
 }
