@@ -15,11 +15,14 @@
 package auth
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
+	"google.golang.org/api/idtoken"
 	"google.golang.org/api/option"
 	"google.golang.org/grpc/metadata"
 
@@ -101,6 +104,11 @@ func TestNewCloudIdentityService(t *testing.T) {
 }
 
 func TestAuthorizer_ConfigureJWKSValidator(t *testing.T) {
+	origValidate := validate
+	t.Cleanup(func() { validate = origValidate })
+	validate = func(context.Context, string, string) (*idtoken.Payload, error) {
+		return nil, errors.New("unexpected google idtoken validation")
+	}
 	signer := jwkstest.NewSigner(t, "test-kid")
 	srv, fetched := jwkstest.NewServer(t, signer, "/keys")
 

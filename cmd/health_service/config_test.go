@@ -83,16 +83,7 @@ func TestLoadConfig(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			for _, k := range []string{
-				"DB_BACKEND", "db_backend",
-				"SPANNER_ESS_DATABASE", "spanner_ess_database",
-				"SPANNER_XID_DATABASE", "spanner_xid_database",
-				"SPANNER_QUOTA_PROJECT_ID", "spanner_quota_project_id",
-				"POSTGRES_HOST", "postgres_host",
-				"POSTGRES_PORT", "postgres_port",
-			} {
-				t.Setenv(k, "")
-			}
+			clearDBEnv(t)
 			for k, v := range tc.env {
 				t.Setenv(k, v)
 			}
@@ -136,44 +127,42 @@ func TestGetBuildVersion(t *testing.T) {
 	}
 }
 
+func clearDBEnv(t *testing.T) {
+	t.Helper()
+	for _, k := range []string{
+		"DB_BACKEND", "db_backend", "SPANNER_ESS_DATABASE", "spanner_ess_database",
+		"SPANNER_XID_DATABASE", "spanner_xid_database", "SPANNER_QUOTA_PROJECT_ID",
+		"spanner_quota_project_id", "POSTGRES_HOST", "postgres_host", "POSTGRES_PORT", "postgres_port",
+	} {
+		t.Setenv(k, "")
+	}
+}
+
 func TestLoadConfig_AuthSettings(t *testing.T) {
-	t.Run("defaults IAPIssuer to DefaultIAPIssuer when issuer env vars are unset", func(t *testing.T) {
-		t.Setenv("IAP_EXPECTED_ISSUER", "")
-		t.Setenv("OIDC_ISSUER_URL", "")
-		got, err := LoadConfig()
-		if err != nil {
-			t.Fatalf("LoadConfig() unexpected error: %v", err)
-		}
-		if got.IAPIssuer != auth.DefaultIAPIssuer {
-			t.Errorf("LoadConfig().IAPIssuer = %q, want %q", got.IAPIssuer, auth.DefaultIAPIssuer)
-		}
-	})
-
-	t.Run("falls back to OIDC_ISSUER_URL when IAP_EXPECTED_ISSUER is unset", func(t *testing.T) {
-		t.Setenv("IAP_EXPECTED_ISSUER", "")
-		t.Setenv("OIDC_ISSUER_URL", "https://oidc.example.com/dex")
-		got, err := LoadConfig()
-		if err != nil {
-			t.Fatalf("LoadConfig() unexpected error: %v", err)
-		}
-		if got.IAPIssuer != "https://oidc.example.com/dex" {
-			t.Errorf("LoadConfig().IAPIssuer = %q, want %q", got.IAPIssuer, "https://oidc.example.com/dex")
-		}
-	})
-
-	t.Run("prefers IAP_EXPECTED_ISSUER over OIDC_ISSUER_URL without mutating global cfg", func(t *testing.T) {
-		origIssuer := cfg.IAPIssuer
-		t.Setenv("IAP_EXPECTED_ISSUER", "https://dex.example.com/dex")
-		t.Setenv("OIDC_ISSUER_URL", "https://oidc.example.com/dex")
-		got, err := LoadConfig()
-		if err != nil {
-			t.Fatalf("LoadConfig() unexpected error: %v", err)
-		}
-		if got.IAPIssuer != "https://dex.example.com/dex" {
-			t.Errorf("LoadConfig().IAPIssuer = %q, want %q", got.IAPIssuer, "https://dex.example.com/dex")
-		}
-		if cfg.IAPIssuer != origIssuer {
-			t.Errorf("global cfg.IAPIssuer mutated from %q to %q", origIssuer, cfg.IAPIssuer)
-		}
-	})
+	origIssuer, origJWKS := cfg.IAPIssuer, cfg.JWKSURL
+	t.Cleanup(func() { cfg.JWKSURL = origJWKS })
+	cases := []struct{ name, iap, oidc, jwks, wantIssuer, wantJWKS string }{
+		{"default when unset", "", "", "", auth.DefaultIAPIssuer, ""},
+		{"OIDC fallback", "", "https://oidc.example.com/dex", "https://dex.example.com/keys", "https://oidc.example.com/dex", "https://dex.example.com/keys"},
+		{"IAP overrides OIDC", "https://dex.example.com/dex", "https://oidc.example.com/dex", "", "https://dex.example.com/dex", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			clearDBEnv(t)
+			t.Setenv("IAP_EXPECTED_ISSUER", tc.iap)
+			t.Setenv("OIDC_ISSUER_URL", tc.oidc)
+			t.Setenv("health_jwks_url", tc.jwks)
+			loadJWKSConfig()
+			got, err := LoadConfig()
+			if err != nil {
+				t.Fatalf("LoadConfig() error: %v", err)
+			}
+			if got.IAPIssuer != tc.wantIssuer || got.JWKSURL != tc.wantJWKS {
+				t.Errorf("got (%q, %q), want (%q, %q)", got.IAPIssuer, got.JWKSURL, tc.wantIssuer, tc.wantJWKS)
+			}
+			if cfg.IAPIssuer != origIssuer {
+				t.Errorf("global cfg.IAPIssuer mutated from %q to %q", origIssuer, cfg.IAPIssuer)
+			}
+		})
+	}
 }

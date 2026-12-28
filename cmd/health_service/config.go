@@ -85,7 +85,7 @@ func init() {
 	cfg.FeatureFlags = featureflags.Load()
 	configutil.IntEnv(&cfg.SchedulingResumeBatchSize, "health_scheduling_resume_batch_size", 100)
 	configutil.IntEnv(&cfg.SchedulingResumeMaxBacklog, "health_scheduling_resume_max_backlog", 500)
-	configutil.StringEnv(&cfg.JWKSURL, "health_jwks_url", "")
+	loadJWKSConfig()
 	if cfg.SchedulingResumeBatchSize <= 0 {
 		cfg.SchedulingResumeBatchSize = 100
 	}
@@ -106,6 +106,10 @@ func init() {
 	flag.StringVar(&cfg.TLSKeyFile, "tls_key_file", "", "The TLS private key file path.")
 	flag.StringVar(&cfg.ConfigDir, "config_dir", "/config", "The directory where ConfigMaps are mounted.")
 	flag.StringVar(&cfg.JWKSURL, "health_jwks_url", cfg.JWKSURL, "The JWKS endpoint URL for verifying OIDC tokens.")
+}
+
+func loadJWKSConfig() {
+	configutil.StringEnv(&cfg.JWKSURL, "health_jwks_url", "")
 }
 
 // LoadConfig loads and returns the configuration.
