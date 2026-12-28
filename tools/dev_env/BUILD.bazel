@@ -252,6 +252,7 @@ py_library(
     deps = [
         ":config_lib",
         ":remote_k8s_manager_lib",
+        "//test/e2e/lib:orchestration_lib",
         "//tools/common:tool_utils",
     ],
 )
@@ -263,6 +264,7 @@ py_test(
     deps = [
         ":config_lib",
         ":kind_manager_lib",
+        "//test/e2e/lib:orchestration_lib",
         "//tools/common:tool_utils",
     ],
 )
