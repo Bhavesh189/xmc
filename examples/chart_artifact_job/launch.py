@@ -200,8 +200,8 @@ def build_worker_env(xid: int, seed: str) -> list[work_unit_pb2.EnvVar]:
 
     The pod never sees `worker.env` or `.env`, so every knob the worker reads has to be
     forwarded explicitly. The actuator injects `XMC_XID`, `XMC_WORK_UNIT_ID`, and
-    `XMC_EXECUTION_ID` by default (preserving any user-supplied `XMC_XID` without
-    duplicates); `launch.py` still passes `XMC_XID` alongside `XMC_GATEWAY_URL` for
+    `XMC_EXECUTION_ID` from pod labels with platform precedence (stripping any duplicate
+    user `XMC_XID`); `launch.py` still passes `XMC_XID` alongside `XMC_GATEWAY_URL` for
     backwards compatibility with older clusters.
 
     Args:

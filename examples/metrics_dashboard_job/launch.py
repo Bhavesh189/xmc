@@ -235,9 +235,9 @@ def main(argv: Sequence[str]) -> None:
         print(f"\n[1/3] Created Experiment: {experiment.resource_name} (XID: {xid})")
 
         # XMC_XID, XMC_WORK_UNIT_ID, XMC_EXECUTION_ID and XMC_JOB_NAME are injected into
-        # the pod by the platform from its own labels (preserving any user-supplied XMC_XID
-        # without duplicates). XMC_GATEWAY_URL remains user-supplied; XMC_XID is kept here
-        # for backwards compatibility with older clusters.
+        # the pod by the platform from its own labels with platform precedence (stripping
+        # any duplicate user XMC_XID). XMC_GATEWAY_URL remains user-supplied; XMC_XID is
+        # kept here for backwards compatibility with older clusters.
         worker_env = [
             work_unit_pb2.EnvVar(name="XMC_GATEWAY_URL", value=gateway_url),
             work_unit_pb2.EnvVar(name="XMC_XID", value=str(xid)),

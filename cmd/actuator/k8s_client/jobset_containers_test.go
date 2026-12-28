@@ -756,35 +756,39 @@ func TestConstructJobSet_XMCXIDInjection(t *testing.T) {
 	expIDFieldPath := fmt.Sprintf("metadata.labels['%s']", constants.ExperimentIDLabel)
 	wantDefaultXID := []corev1.EnvVar{envFieldRef(constants.XmcEnvVarXID, expIDFieldPath)}
 	wantDefaultExpID := []corev1.EnvVar{envFieldRef(constants.XmcEnvVarExperimentID, expIDFieldPath)}
+	wantKeptUserEnv := []corev1.EnvVar{{Name: "USER_KEEP", Value: "keep-val"}}
 
 	tests := []struct {
-		name    string
-		mutate  func(spec *esspb.ExecutableSpec)
-		wantXID []corev1.EnvVar
+		name         string
+		mutate       func(spec *esspb.ExecutableSpec)
+		wantKeptUser []corev1.EnvVar
 	}{
 		{
-			name:    "default downward API field ref",
-			mutate:  func(*esspb.ExecutableSpec) {},
-			wantXID: wantDefaultXID,
+			name:   "default downward API field ref",
+			mutate: func(*esspb.ExecutableSpec) {},
 		},
 		{
-			name: "user override via map EnvVars",
+			name: "map EnvVars XMC_XID stripped in favor of platform downward API without duplicates",
 			mutate: func(spec *esspb.ExecutableSpec) {
-				spec.EnvVars = map[string]string{constants.XmcEnvVarXID: "custom-map-xid"}
-			},
-			wantXID: []corev1.EnvVar{{Name: constants.XmcEnvVarXID, Value: "custom-map-xid"}},
-		},
-		{
-			name: "user override via structured Env literal value",
-			mutate: func(spec *esspb.ExecutableSpec) {
-				spec.Env = []*esspb.EnvVar{
-					{Name: constants.XmcEnvVarXID, Source: &esspb.EnvVar_Value{Value: "custom-struct-xid"}},
+				spec.EnvVars = map[string]string{
+					constants.XmcEnvVarXID: "spoofed-map-xid",
+					"USER_KEEP":            "keep-val",
 				}
 			},
-			wantXID: []corev1.EnvVar{{Name: constants.XmcEnvVarXID, Value: "custom-struct-xid"}},
+			wantKeptUser: wantKeptUserEnv,
 		},
 		{
-			name: "user override via structured Env ValueFrom",
+			name: "structured Env literal XMC_XID stripped in favor of platform downward API without duplicates",
+			mutate: func(spec *esspb.ExecutableSpec) {
+				spec.Env = []*esspb.EnvVar{
+					{Name: constants.XmcEnvVarXID, Source: &esspb.EnvVar_Value{Value: ""}},
+					{Name: "USER_KEEP", Source: &esspb.EnvVar_Value{Value: "keep-val"}},
+				}
+			},
+			wantKeptUser: wantKeptUserEnv,
+		},
+		{
+			name: "structured Env ValueFrom XMC_XID stripped in favor of platform downward API without duplicates",
 			mutate: func(spec *esspb.ExecutableSpec) {
 				spec.Env = []*esspb.EnvVar{
 					{
@@ -797,28 +801,29 @@ func TestConstructJobSet_XMCXIDInjection(t *testing.T) {
 							},
 						},
 					},
+					{Name: "USER_KEEP", Source: &esspb.EnvVar_Value{Value: "keep-val"}},
 				}
 			},
-			wantXID: []corev1.EnvVar{
-				{
-					Name: constants.XmcEnvVarXID,
-					ValueFrom: &corev1.EnvVarSource{
-						SecretKeyRef: &corev1.SecretKeySelector{
-							LocalObjectReference: corev1.LocalObjectReference{Name: "xid-secret"},
-							Key:                  "xid",
-						},
-					},
-				},
-			},
+			wantKeptUser: wantKeptUserEnv,
 		},
 		{
-			name: "malformed structured Env entry falls back to default downward API",
+			name: "both map EnvVars and structured Env XMC_XID stripped without duplicates",
+			mutate: func(spec *esspb.ExecutableSpec) {
+				spec.EnvVars = map[string]string{constants.XmcEnvVarXID: "map-xid"}
+				spec.Env = []*esspb.EnvVar{
+					{Name: constants.XmcEnvVarXID, Source: &esspb.EnvVar_Value{Value: "struct-xid"}},
+					{Name: "USER_KEEP", Source: &esspb.EnvVar_Value{Value: "keep-val"}},
+				}
+			},
+			wantKeptUser: wantKeptUserEnv,
+		},
+		{
+			name: "malformed structured Env entry still receives platform downward API XMC_XID",
 			mutate: func(spec *esspb.ExecutableSpec) {
 				spec.Env = []*esspb.EnvVar{
 					{Name: constants.XmcEnvVarXID, Source: nil},
 				}
 			},
-			wantXID: wantDefaultXID,
 		},
 	}
 
@@ -856,12 +861,18 @@ func TestConstructJobSet_XMCXIDInjection(t *testing.T) {
 			}
 			for _, tc := range containers {
 				gotXID := envVarsByName(tc.container.Env, constants.XmcEnvVarXID)
-				if diff := cmp.Diff(tt.wantXID, gotXID); diff != "" {
+				if diff := cmp.Diff(wantDefaultXID, gotXID); diff != "" {
 					t.Errorf("%s container %s mismatch (-want +got):\n%s", tc.kind, constants.XmcEnvVarXID, diff)
 				}
 				gotExpID := envVarsByName(tc.container.Env, constants.XmcEnvVarExperimentID)
 				if diff := cmp.Diff(wantDefaultExpID, gotExpID); diff != "" {
 					t.Errorf("%s container %s mismatch (-want +got):\n%s", tc.kind, constants.XmcEnvVarExperimentID, diff)
+				}
+				if tt.wantKeptUser != nil {
+					gotKept := envVarsByName(tc.container.Env, "USER_KEEP")
+					if diff := cmp.Diff(tt.wantKeptUser, gotKept); diff != "" {
+						t.Errorf("%s container USER_KEEP mismatch (-want +got):\n%s", tc.kind, diff)
+					}
 				}
 			}
 		})

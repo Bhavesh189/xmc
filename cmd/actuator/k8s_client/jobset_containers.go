@@ -250,7 +250,7 @@ func (c *Client) generateEnvVarsForSpec(spec *esspb.ExecutableSpec) []corev1.Env
 	downwardEnvVars := downwardAPIFieldRefEnvVars()
 	envVars := make([]corev1.EnvVar, 0, len(spec.GetEnvVars())+len(spec.GetEnv())+2+len(downwardEnvVars))
 	envVars = appendSpecEnvVars(envVars, spec)
-	userSetXID := slices.ContainsFunc(envVars, func(ev corev1.EnvVar) bool {
+	envVars = slices.DeleteFunc(envVars, func(ev corev1.EnvVar) bool {
 		return ev.Name == constants.XmcEnvVarXID
 	})
 	metricsEnabled := false
@@ -259,13 +259,7 @@ func (c *Client) generateEnvVarsForSpec(spec *esspb.ExecutableSpec) []corev1.Env
 	}
 	envVars = append(envVars, corev1.EnvVar{Name: constants.XmcEnvVarManagedBy, Value: "true"})
 	envVars = append(envVars, corev1.EnvVar{Name: constants.XmcEnvVarMetricsEnabled, Value: strconv.FormatBool(metricsEnabled)})
-	for _, ev := range downwardEnvVars {
-		if ev.Name == constants.XmcEnvVarXID && userSetXID {
-			continue
-		}
-		envVars = append(envVars, ev)
-	}
-	return envVars
+	return append(envVars, downwardEnvVars...)
 }
 
 // defaultSecurityContext returns the default security context for XManager Cloud jobs.

@@ -375,9 +375,10 @@ injected into containers as environment variables (`XMC_EXPERIMENT_ID`, `XMC_XID
 arbitrary cluster event back to a database row, and what lets the `xmc` SDK tag metrics without
 hardcoding experiment identity.
 
-Reserved system labels and annotations can never be overwritten by user-supplied values, and
-`XMC_XID` preserves an explicit user-supplied value when present without adding a duplicate. The
-full table is in [Execution Model §5](execution_model.md#5-identifier-and-metadata-contract).
+These are reserved system keys: user-supplied labels, annotations, and environment variables can
+never overwrite them (any user-supplied `XMC_XID` entry is stripped before injecting the
+downward-API field reference so no duplicates are emitted). The full table is in
+[Execution Model §5](execution_model.md#5-identifier-and-metadata-contract).
 
 ### 7.4 Configuration
 
