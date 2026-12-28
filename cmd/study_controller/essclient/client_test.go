@@ -34,6 +34,7 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/testing/protocmp"
+	emptypb "google.golang.org/protobuf/types/known/emptypb"
 	spb "xmanager_cloud/api/protos/experiment"
 	xmcoauth "xmanager_cloud/pkg/auth/oauth2"
 )
@@ -47,15 +48,16 @@ func (s stubTokenSource) Token() (*oauth2.Token, error) { return s.tok, s.err }
 
 type fakeESSServer struct {
 	spb.UnimplementedExperimentStateServiceServer
-	gotAuth         string
-	gotName         string
-	resp            *spb.Experiment
-	err             error
-	listReqs        []*spb.ListWorkUnitsRequest
-	listFn          func(context.Context, *spb.ListWorkUnitsRequest) (*spb.ListWorkUnitsResponse, error)
-	batchCreateFn   func(context.Context, *spb.BatchCreateWorkUnitsRequest) (*spb.BatchCreateWorkUnitsResponse, error)
-	updateLaunchFn  func(context.Context, *spb.UpdateExperimentLaunchStateRequest) (*spb.Experiment, error)
-	completeFinalFn func(context.Context, *spb.CompleteStudyFinalizationRequest) (*spb.Experiment, error)
+	gotAuth           string
+	gotName           string
+	resp              *spb.Experiment
+	err               error
+	listReqs          []*spb.ListWorkUnitsRequest
+	listFn            func(context.Context, *spb.ListWorkUnitsRequest) (*spb.ListWorkUnitsResponse, error)
+	batchCreateFn     func(context.Context, *spb.BatchCreateWorkUnitsRequest) (*spb.BatchCreateWorkUnitsResponse, error)
+	updateLaunchFn    func(context.Context, *spb.UpdateExperimentLaunchStateRequest) (*spb.Experiment, error)
+	completeFinalFn   func(context.Context, *spb.CompleteStudyFinalizationRequest) (*spb.Experiment, error)
+	recordHeartbeatFn func(context.Context, *spb.RecordStudyReconcileHeartbeatRequest) (*emptypb.Empty, error)
 }
 
 func (f *fakeESSServer) GetExperiment(ctx context.Context, req *spb.GetExperimentRequest) (*spb.Experiment, error) {
@@ -98,6 +100,13 @@ func (f *fakeESSServer) CompleteStudyFinalization(ctx context.Context, req *spb.
 		return f.completeFinalFn(ctx, req)
 	}
 	return &spb.Experiment{Name: req.GetName()}, nil
+}
+
+func (f *fakeESSServer) RecordStudyReconcileHeartbeat(ctx context.Context, req *spb.RecordStudyReconcileHeartbeatRequest) (*emptypb.Empty, error) {
+	if f.recordHeartbeatFn != nil {
+		return f.recordHeartbeatFn(ctx, req)
+	}
+	return &emptypb.Empty{}, nil
 }
 
 func TestIDTokenCredentials(t *testing.T) {
@@ -392,6 +401,9 @@ func TestClient_ListAndBatchCreateWorkUnits(t *testing.T) {
 		if _, err := (*Client)(nil).CompleteStudyFinalization(context.Background(), "experiments/42"); err == nil {
 			t.Fatal("(*Client)(nil).CompleteStudyFinalization() error = nil, want error")
 		}
+		if err := (*Client)(nil).RecordStudyReconcileHeartbeat(context.Background(), "experiments/42"); err == nil {
+			t.Fatal("(*Client)(nil).RecordStudyReconcileHeartbeat() error = nil, want error")
+		}
 		conn, err := grpc.NewClient(lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
 		if err != nil {
 			t.Fatalf("grpc.NewClient() error = %v", err)
@@ -455,6 +467,25 @@ func TestClient_ListAndBatchCreateWorkUnits(t *testing.T) {
 		}
 		if _, err := directClient.CompleteStudyFinalization(context.Background(), "experiments/42"); status.Code(err) != codes.Unavailable {
 			t.Errorf("CompleteStudyFinalization() code = %v, want Unavailable", status.Code(err))
+		}
+
+		wantHeartbeatReq := &spb.RecordStudyReconcileHeartbeatRequest{Name: "experiments/42"}
+		var gotHeartbeatReq *spb.RecordStudyReconcileHeartbeatRequest
+		fakeSrv.recordHeartbeatFn = func(_ context.Context, req *spb.RecordStudyReconcileHeartbeatRequest) (*emptypb.Empty, error) {
+			gotHeartbeatReq = req
+			return &emptypb.Empty{}, nil
+		}
+		if err := directClient.RecordStudyReconcileHeartbeat(context.Background(), "experiments/42"); err != nil {
+			t.Fatalf("RecordStudyReconcileHeartbeat() error = %v", err)
+		}
+		if diff := cmp.Diff(wantHeartbeatReq, gotHeartbeatReq, protocmp.Transform()); diff != "" {
+			t.Errorf("RecordStudyReconcileHeartbeat req mismatch (-want +got):\n%s", diff)
+		}
+		fakeSrv.recordHeartbeatFn = func(context.Context, *spb.RecordStudyReconcileHeartbeatRequest) (*emptypb.Empty, error) {
+			return nil, status.Error(codes.PermissionDenied, "not study controller")
+		}
+		if err := directClient.RecordStudyReconcileHeartbeat(context.Background(), "experiments/42"); status.Code(err) != codes.PermissionDenied {
+			t.Errorf("RecordStudyReconcileHeartbeat() code = %v, want PermissionDenied", status.Code(err))
 		}
 	})
 }
