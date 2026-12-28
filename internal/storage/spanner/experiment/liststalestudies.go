@@ -32,7 +32,7 @@ SELECT Xid, BitReversedXid
 FROM Experiments
 WHERE ExperimentType = @studyType
   AND (ActiveState = @activeState OR IFNULL(StudyFinalizationPending, FALSE) = TRUE)
-  AND COALESCE(LastReconcileTime, CreateTime) < @cutoff`
+  AND (LastReconcileTime < @cutoff OR (LastReconcileTime IS NULL AND CreateTime < @cutoff))`
 
 	listStaleStudiesFirstPageSQL = listStaleStudiesBaseSQL + `
 ORDER BY BitReversedXid ASC

@@ -63,14 +63,14 @@ var (
 		"SELECT Xid FROM Experiments " +
 			"WHERE ExperimentType = $1 " +
 			"AND (ActiveState = $2 OR StudyFinalizationPending = TRUE) " +
-			"AND COALESCE(LastReconcileTime, CreateTime) < $3 " +
+			"AND (LastReconcileTime < $3 OR (LastReconcileTime IS NULL AND CreateTime < $3)) " +
 			"ORDER BY Xid ASC LIMIT $4",
 	)
 	listStaleStudiesNextPageSQL = safesql.New(
 		"SELECT Xid FROM Experiments " +
 			"WHERE ExperimentType = $1 " +
 			"AND (ActiveState = $2 OR StudyFinalizationPending = TRUE) " +
-			"AND COALESCE(LastReconcileTime, CreateTime) < $3 " +
+			"AND (LastReconcileTime < $3 OR (LastReconcileTime IS NULL AND CreateTime < $3)) " +
 			"AND Xid > $4 " +
 			"ORDER BY Xid ASC LIMIT $5",
 	)
