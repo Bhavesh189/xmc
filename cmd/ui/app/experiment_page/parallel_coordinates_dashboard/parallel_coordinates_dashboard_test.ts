@@ -12,20 +12,32 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import { signal } from '@angular/core';
 import { NoopAnimationsModule } from '@angular/platform-browser/animations';
 import { provideRouter } from '@angular/router';
+import * as echarts from 'echarts';
 import { NEVER, of, throwError } from 'rxjs';
 
-import { ChartData, PlotType } from 'app/service/dashboard_models';
+import { buildParallelAxisId } from 'app/common/components/dashboard/parallel_coordinates_options_builder';
+import { ChartData, PlotType, RunTrajectory } from 'app/service/dashboard_models';
 import { DashboardService } from 'app/service/dashboard_service';
 import { FeatureFlagService } from 'app/service/feature_flag_service';
 import { WorkUnitsService } from 'app/service/work_units_service';
-import { bootstrap, cleanState, getHarness, setupModule } from 'app/testing/test';
+import {
+  bootstrap,
+  bootstrapTemplate,
+  cleanState,
+  getDebugEl,
+  getEl,
+  getHarness,
+  setupModule,
+} from 'app/testing/test';
 
 import { ParallelCoordinatesDashboard } from './parallel_coordinates_dashboard';
 import { ParallelCoordinatesDashboardHarness } from './testing/parallel_coordinates_dashboard_harness';
 
 const BIG_WID = '9007199254740993';
+const CANVAS_SELECTOR = '[data-testid="parallel-coordinates-canvas"]';
 
 const STUDY_CHART_DATA: ChartData = {
   name: 'experiments/42/charts/study-42-parallel-coordinates',
@@ -133,10 +145,12 @@ describe('ParallelCoordinatesDashboard', () => {
       'Status',
       'lr',
       'opt',
-      'loss',
+      'lossarrow_upward',
       'Created',
       'Completed',
     ]);
+    expect(await harness.getTrialCountText()).toBe('Showing 3 of 3 trials');
+    expect(await harness.getObjectiveAriaSort()).toBe('ascending');
 
     // Row 0 preserves 0, "", lossless >53-bit wid, objective 0, and timestamps
     expect(await harness.getCellText(0, 'wid')).toBe(BIG_WID);
@@ -274,5 +288,127 @@ describe('ParallelCoordinatesDashboard', () => {
     expect(await harness.getErrorBanner()).not.toBeNull();
     expect(await harness.hasWorkUnitsTableFallback()).toBe(true);
     expect(state.workUnitsService.searchWorkUnits).toHaveBeenCalledTimes(2);
+  });
+
+  function buildPagedStudyData(
+    count: number,
+    goal: 'MINIMIZE' | 'MAXIMIZE' = 'MINIMIZE',
+  ): ChartData {
+    const trajectories: RunTrajectory[] = Array.from({ length: count }, (_, i) => ({
+      wid: String(i + 1),
+      state: 'COMPLETED',
+      numericValues: { lr: i * 0.1 },
+      categoricalValues: { opt: i % 2 === 0 ? '' : 'adam' },
+      objectiveValue: i < count - 2 ? (i + 1) * 0.1 : undefined,
+    }));
+    return {
+      name: 'experiments/42/charts/study-42-parallel-coordinates',
+      plotsData: [
+        {
+          plotId: 'parallel',
+          type: PlotType.PARALLEL_COORDINATES,
+          parallelCoordinatesData: {
+            axes: [
+              { parameterId: 'lr', scaleType: 'LINEAR', doubleRange: { minValue: 0, maxValue: 2 } },
+              {
+                parameterId: 'opt',
+                scaleType: 'SCALE_TYPE_UNSPECIFIED',
+                categoricalValues: ['', 'adam'],
+              },
+            ],
+            objective: { metricId: 'loss', goal, minValue: 0, maxValue: 2 },
+            trajectories,
+          },
+        },
+      ],
+    };
+  }
+
+  function dispatchBrush(dim: number, intervals: number[][]): void {
+    const canvas = getEl(CANVAS_SELECTOR) as HTMLElement;
+    echarts.getInstanceByDom(canvas)!.dispatchAction({
+      type: 'axisAreaSelect',
+      parallelAxisId: buildParallelAxisId(dim),
+      intervals,
+    });
+  }
+
+  it('filters via multi-axis ECharts brushing, clears single/all brushes, and shows zero-match copy', async () => {
+    state.dashboardService.getChartData.mockReturnValue(of(buildPagedStudyData(6)));
+    bootstrap(ParallelCoordinatesDashboard, { xid: '42' });
+    const harness = await getHarness(ParallelCoordinatesDashboardHarness);
+
+    expect(await harness.getTrialCountText()).toBe('Showing 6 of 6 trials');
+    dispatchBrush(0, [[0, 0.35]]);
+    expect(await harness.getTrialCountText()).toBe('Showing 4 of 6 trials');
+    expect(await harness.getActiveBrushChipTexts()).toEqual(['lr: 0–0.35']);
+
+    dispatchBrush(1, [[0, 0]]);
+    expect(await harness.getTrialCountText()).toBe('Showing 2 of 6 trials');
+    expect(await harness.getActiveBrushChipTexts()).toEqual(['lr: 0–0.35', 'opt: ""']);
+
+    await harness.clickClearAxisBrush(0);
+    expect(await harness.getTrialCountText()).toBe('Showing 3 of 6 trials');
+    expect(await harness.getActiveBrushChipTexts()).toEqual(['opt: ""']);
+
+    dispatchBrush(0, [[1.5, 2.0]]);
+    expect(await harness.getTrialCountText()).toBe('Showing 0 of 6 trials');
+    expect(await harness.getNoDataMessage()).toBe('No trials match the active axis filters.');
+
+    await harness.clickClearAllBrushes();
+    expect(await harness.getTrialCountText()).toBe('Showing 6 of 6 trials');
+    expect(await harness.getActiveBrushChipTexts()).toEqual([]);
+  });
+
+  it('sorts goal-best first, toggles reverse sort, and keeps unmeasured trials last', async () => {
+    state.dashboardService.getChartData.mockReturnValue(of(buildPagedStudyData(5, 'MAXIMIZE')));
+    bootstrap(ParallelCoordinatesDashboard, { xid: '42' });
+    const harness = await getHarness(ParallelCoordinatesDashboardHarness);
+
+    expect(await harness.getObjectiveAriaSort()).toBe('descending');
+    expect(await harness.getCellText(0, 'wid')).toBe('3');
+    expect(await harness.getCellText(3, 'wid')).toBe('4');
+    expect(await harness.getCellText(4, 'wid')).toBe('5');
+
+    await harness.clickObjectiveSort();
+    expect(await harness.getObjectiveAriaSort()).toBe('ascending');
+    expect(await harness.getCellText(0, 'wid')).toBe('1');
+    expect(await harness.getCellText(3, 'wid')).toBe('4');
+    expect(await harness.getCellText(4, 'wid')).toBe('5');
+  });
+
+  it('paginates after filter+sort, clamps page on filter shrink, preserves state on refresh, and resets on xid change', async () => {
+    const xid = signal('42');
+    state.dashboardService.getChartData.mockImplementation(() => of(buildPagedStudyData(12)));
+    bootstrapTemplate('<xmc-parallel-coordinates-dashboard [xid]="xid()" />', { xid });
+    const harness = await getHarness(ParallelCoordinatesDashboardHarness);
+
+    expect(await harness.getRows()).toHaveLength(10);
+    expect(await harness.getPageRangeText()).toBe('1–10 of 12');
+    expect(await harness.isPageNavDisabled('first-page-btn')).toBe(true);
+    expect(await harness.isPageNavDisabled('next-page-btn')).toBe(false);
+
+    await harness.clickPageNav('last-page-btn');
+    expect(await harness.getPageRangeText()).toBe('11–12 of 12');
+    expect(await harness.isPageNavDisabled('last-page-btn')).toBe(true);
+
+    await harness.selectPageSize(5);
+    expect(await harness.getPageRangeText()).toBe('6–10 of 12');
+
+    dispatchBrush(0, [[0, 0.15]]);
+    expect(await harness.getPageRangeText()).toBe('1–2 of 2');
+
+    await harness.clickObjectiveSort();
+    expect(await harness.getObjectiveAriaSort()).toBe('descending');
+    (
+      getDebugEl(ParallelCoordinatesDashboard).componentInstance as ParallelCoordinatesDashboard
+    ).refresh();
+    expect(await harness.getActiveBrushChipTexts()).toEqual(['lr: 0–0.15']);
+    expect(await harness.getObjectiveAriaSort()).toBe('descending');
+
+    xid.set('99');
+    expect(await harness.getActiveBrushChipTexts()).toEqual([]);
+    expect(await harness.getObjectiveAriaSort()).toBe('ascending');
+    expect(await harness.getPageRangeText()).toBe('1–5 of 12');
   });
 });
