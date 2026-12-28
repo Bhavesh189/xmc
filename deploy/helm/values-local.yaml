@@ -29,6 +29,9 @@ xid_custom_image: "xid_service_image:latest"
 actuator_custom_image: "actuator_image:latest"
 reconciler_custom_image: "reconciler_image:latest"
 ess_custom_image: "experiment_state_server_image:latest"
+health_service_custom_image: "health_service_image:latest"
+dashboard_service_custom_image: "dashboard_service_image:latest"
+rod_custom_image: "rod_data_provider_image:latest"
 xmc_bridge_custom_image: "xmc_bridge_image:latest"
 postgres_migrator_custom_image: "postgres_migrator_image:latest"
 
@@ -49,6 +52,18 @@ essDeployment:
 
 logMonitorDeployment:
   enabled: false
+
+gateway:
+  enabled: false
+  gke:
+    enabled: false
+
+vpa:
+  enabled: false
+
+certs:
+  validator:
+    existingSecret: "validation-secret"
 
 auth:
   disableAuthentication: false
