@@ -208,10 +208,6 @@ export class ParallelCoordinatesDashboard implements OnDestroy {
       });
     });
     effect(() => {
-      const idx = this.view.view().page.pageIndex;
-      untracked(() => this.view.pageIndex.set(idx));
-    });
-    effect(() => {
       const el = this.chartCanvas()?.nativeElement;
       const d = this.parallelData();
       const matched = this.view.view().matchedWids;

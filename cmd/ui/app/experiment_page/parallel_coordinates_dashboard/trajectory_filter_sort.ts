@@ -154,12 +154,18 @@ export class StudyTrajectoryState {
   readonly activeBrushes = signal<ReadonlyMap<number, AxisBrush>>(new Map());
   readonly sortDirOverride = signal<SortDirection | null>(null);
   readonly pageSize = signal<number>(10);
-  readonly pageIndex = signal<number>(0);
-  readonly view = computed(() => {
+  private readonly rawPageIndex = signal<number>(0);
+  readonly filteredRuns = computed(() => {
     const d = this.parallelData();
+    return d ? filterRuns(d.trajectories, this.activeBrushes(), d) : [];
+  });
+  readonly pageIndex = computed(() =>
+    clampPageIndex(this.rawPageIndex(), this.filteredRuns().length, this.pageSize()),
+  );
+  readonly view = computed(() => {
     const brushes = [...this.activeBrushes().values()].sort((a, b) => a.dim - b.dim);
-    const runs = d ? filterRuns(d.trajectories, this.activeBrushes(), d) : [];
-    const sortDir = this.sortDirOverride() ?? defaultSortDir(d?.objective?.goal);
+    const runs = this.filteredRuns();
+    const sortDir = this.sortDirOverride() ?? defaultSortDir(this.parallelData()?.objective?.goal);
     const matchedWids = brushes.length ? new Set(runs.map((t) => t.wid)) : undefined;
     const page = paginateRuns(sortByObjective(runs, sortDir), this.pageIndex(), this.pageSize());
     return { brushes, sortDir, matchedWids, page, filteredCount: runs.length };
@@ -168,7 +174,7 @@ export class StudyTrajectoryState {
   toggleSort = () => this.sortDirOverride.set(this.view().sortDir === 'asc' ? 'desc' : 'asc');
   setPage = (idx: number, size = this.pageSize()) => {
     this.pageSize.set(size);
-    this.pageIndex.set(clampPageIndex(idx, this.view().filteredCount, size));
+    this.rawPageIndex.set(clampPageIndex(idx, this.filteredRuns().length, size));
   };
   clear(chart?: echarts.ECharts, dim?: number): void {
     const prev = this.activeBrushes();
@@ -183,7 +189,7 @@ export class StudyTrajectoryState {
   reset = (c?: echarts.ECharts) => {
     this.clear(c);
     this.sortDirOverride.set(null);
-    this.pageIndex.set(0);
+    this.rawPageIndex.set(0);
   };
   syncToChart = (c?: echarts.ECharts) =>
     this.activeBrushes().forEach((b) => this.dispatch(c, b.axisId, [[...b.rawInterval]]));
