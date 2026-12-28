@@ -40,6 +40,11 @@ export class ParallelCoordinatesDashboardHarness extends ComponentHarness {
     return !!(await this._loadingBar());
   }
 
+  async isRefreshing(): Promise<boolean> {
+    const bar = await this._loadingBar();
+    return bar ? bar.isRefreshing() : false;
+  }
+
   async hasCanvas(): Promise<boolean> {
     return !!(await this._canvas());
   }

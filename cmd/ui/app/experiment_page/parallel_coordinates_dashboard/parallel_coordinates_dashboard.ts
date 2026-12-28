@@ -22,7 +22,6 @@ import {
   inject,
   input,
   OnDestroy,
-  signal,
   untracked,
   viewChild,
 } from '@angular/core';
@@ -31,7 +30,7 @@ import { MatIconModule } from '@angular/material/icon';
 import { MatTableModule } from '@angular/material/table';
 import { RouterLink } from '@angular/router';
 import * as echarts from 'echarts';
-import { BehaviorSubject, catchError, combineLatest, of, switchMap, tap } from 'rxjs';
+import { BehaviorSubject, catchError, map, of, scan, startWith, switchMap } from 'rxjs';
 
 import { buildParallelCoordinatesOption } from 'app/common/components/dashboard/parallel_coordinates_options_builder';
 import { ErrorBannerComponent } from 'app/common/components/error_banner/error_banner';
@@ -40,6 +39,7 @@ import { StatusChip, StatusOption } from 'app/common/components/status_chip/stat
 import {
   ParallelAxis,
   ParallelCoordinatesData,
+  PlotData,
   PlotType,
   RunTrajectory,
   TrajectoryWorkUnitState,
@@ -65,6 +65,27 @@ const TRAJECTORY_STATUS_MAP: Readonly<Record<TrajectoryWorkUnitState, StatusOpti
   FAILED: StatusOption.FAILED,
   SCHEDULING_PAUSED: StatusOption.SCHEDULING_PAUSED,
 };
+
+interface StudyFetchState {
+  readonly isLoading: boolean;
+  readonly data?: ParallelCoordinatesData;
+  readonly fallbackNotice: string | null;
+}
+
+const INITIAL_FETCH_STATE: StudyFetchState = { isLoading: false, fallbackNotice: null };
+
+function extractParallelData(plots: readonly PlotData[] = []): ParallelCoordinatesData | undefined {
+  const plot =
+    plots.find((p) => p.type === PlotType.PARALLEL_COORDINATES || p.parallelCoordinatesData) ??
+    plots[0];
+  return plot?.parallelCoordinatesData ?? plot?.content?.parallelCoordinatesData;
+}
+
+function formatFetchError(err: { status?: number; message?: string }): string {
+  return err?.status === 404
+    ? 'Study parallel coordinates chart is still being provisioned or is unavailable. Showing work units table.'
+    : err?.message || 'Failed to load study parallel coordinates chart. Showing work units table.';
+}
 
 /** Study-level parallel coordinates chart and single-RPC trajectories table. */
 @Component({
@@ -93,12 +114,12 @@ const TRAJECTORY_STATUS_MAP: Readonly<Record<TrajectoryWorkUnitState, StatusOpti
         flex-direction: column;
         gap: 12px;
       }
-      .parallel-chart-canvas {
-        width: 100%;
-        height: 360px;
-      }
+      .parallel-chart-canvas,
       .trajectories-table {
         width: 100%;
+      }
+      .parallel-chart-canvas {
+        height: 360px;
       }
       .work-unit-link {
         color: #1a73e8;
@@ -135,35 +156,34 @@ export class ParallelCoordinatesDashboard implements OnDestroy {
   readonly chartCanvas = viewChild<ElementRef<HTMLDivElement>>('chartCanvas');
 
   private readonly dashboardService = inject(DashboardService);
-  private readonly featureFlagService = inject(FeatureFlagService);
   private readonly refreshTrigger$ = new BehaviorSubject<void>(undefined);
   private chartInstance?: echarts.ECharts;
   private resizeObserver?: ResizeObserver;
   private resizeAnimationId: number | null = null;
   private lastWidth = 0;
 
-  protected readonly isDashboardEnabled = this.featureFlagService.isPerformanceDashboardEnabled;
-  protected readonly isLoading = signal<boolean>(false);
-  protected readonly fallbackNotice = signal<string | null>(null);
+  protected readonly isDashboardEnabled = inject(FeatureFlagService).isPerformanceDashboardEnabled;
 
-  private readonly chartData = toSignal(
-    combineLatest([toObservable(this.xid), this.refreshTrigger$]).pipe(
-      switchMap(([xid]) => this.fetchStudyChartData(xid)),
+  private readonly fetchState = toSignal(
+    toObservable(this.xid).pipe(
+      switchMap((xid) =>
+        this.refreshTrigger$.pipe(
+          switchMap(() => this.fetchStudyChartData(xid)),
+          scan(
+            (prev, next): StudyFetchState => (next.isLoading ? { ...next, data: prev.data } : next),
+            INITIAL_FETCH_STATE,
+          ),
+        ),
+      ),
     ),
+    { initialValue: INITIAL_FETCH_STATE },
   );
 
-  protected readonly parallelData = computed<ParallelCoordinatesData | undefined>(() => {
-    const plots = this.chartData()?.plotsData ?? [];
-    const plot =
-      plots.find((p) => p.type === PlotType.PARALLEL_COORDINATES || p.parallelCoordinatesData) ??
-      plots[0];
-    return plot?.parallelCoordinatesData ?? plot?.content?.parallelCoordinatesData;
-  });
-
-  protected readonly axes = computed<readonly ParallelAxis[]>(
-    () => this.parallelData()?.axes ?? [],
-  );
-  protected readonly displayedColumns = computed<readonly string[]>(() => [
+  protected readonly isLoading = computed(() => this.fetchState().isLoading);
+  protected readonly fallbackNotice = computed(() => this.fetchState().fallbackNotice);
+  protected readonly parallelData = computed(() => this.fetchState().data);
+  protected readonly axes = computed(() => this.parallelData()?.axes ?? []);
+  protected readonly displayedColumns = computed(() => [
     'wid',
     'state',
     ...this.axes().map((a) => `param_${a.parameterId}`),
@@ -176,11 +196,8 @@ export class ParallelCoordinatesDashboard implements OnDestroy {
     effect(() => {
       const canvasEl = this.chartCanvas()?.nativeElement;
       const data = this.parallelData();
-      if (canvasEl && data) {
-        untracked(() => this.ensureAndRenderChart(canvasEl, data));
-        return;
-      }
-      this.cleanupChart();
+      if (canvasEl && data) untracked(() => this.ensureAndRenderChart(canvasEl, data));
+      else this.cleanupChart();
     });
   }
 
@@ -198,42 +215,35 @@ export class ParallelCoordinatesDashboard implements OnDestroy {
 
   protected formatParamValue(trajectory: RunTrajectory, axis: ParallelAxis): string | null {
     if (axis.categoricalValues !== undefined) {
-      if (!Object.prototype.hasOwnProperty.call(trajectory.categoricalValues, axis.parameterId))
-        return null;
-      const val = trajectory.categoricalValues[axis.parameterId];
-      return val === '' ? '""' : val;
+      const cat = trajectory.categoricalValues;
+      if (!cat || !Object.prototype.hasOwnProperty.call(cat, axis.parameterId)) return null;
+      return cat[axis.parameterId] === '' ? '""' : cat[axis.parameterId];
     }
-    return Object.prototype.hasOwnProperty.call(trajectory.numericValues, axis.parameterId)
-      ? String(trajectory.numericValues[axis.parameterId])
+    const num = trajectory.numericValues;
+    return num && Object.prototype.hasOwnProperty.call(num, axis.parameterId)
+      ? String(num[axis.parameterId])
       : null;
   }
 
   private fetchStudyChartData(xid: string) {
-    if (!this.isDashboardEnabled || !xid) {
-      this.isLoading.set(false);
-      return of(undefined);
-    }
-    this.isLoading.set(true);
-    this.fallbackNotice.set(null);
+    if (!this.isDashboardEnabled || !xid) return of(INITIAL_FETCH_STATE);
     return this.dashboardService.getChartData({ name: buildStudyChartName(xid) }).pipe(
-      tap(() => this.isLoading.set(false)),
-      catchError((err: { status?: number; message?: string }) => {
-        this.isLoading.set(false);
-        this.fallbackNotice.set(
-          err?.status === 404
-            ? 'Study parallel coordinates chart is still being provisioned or is unavailable. Showing work units table.'
-            : err?.message ||
-                'Failed to load study parallel coordinates chart. Showing work units table.',
-        );
-        return of(undefined);
-      }),
+      map(
+        (res): StudyFetchState => ({
+          isLoading: false,
+          data: extractParallelData(res.plotsData),
+          fallbackNotice: null,
+        }),
+      ),
+      startWith<StudyFetchState>({ isLoading: true, fallbackNotice: null }),
+      catchError((err: { status?: number; message?: string }) =>
+        of<StudyFetchState>({ isLoading: false, fallbackNotice: formatFetchError(err) }),
+      ),
     );
   }
 
   private ensureAndRenderChart(canvasEl: HTMLDivElement, data: ParallelCoordinatesData): void {
-    if (this.chartInstance && this.chartInstance.getDom() !== canvasEl) {
-      this.cleanupChart();
-    }
+    if (this.chartInstance && this.chartInstance.getDom() !== canvasEl) this.cleanupChart();
     if (!this.chartInstance) {
       this.chartInstance = echarts.init(canvasEl);
       if (typeof ResizeObserver !== 'undefined') {

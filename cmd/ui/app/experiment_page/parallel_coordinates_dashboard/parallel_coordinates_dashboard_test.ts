@@ -17,7 +17,7 @@ import { provideRouter } from '@angular/router';
 import * as echarts from 'echarts';
 import { NEVER, of, throwError } from 'rxjs';
 
-import { ChartData, PlotType } from 'app/service/dashboard_models';
+import { ChartData, PlotType, RunTrajectory } from 'app/service/dashboard_models';
 import { DashboardService } from 'app/service/dashboard_service';
 import { FeatureFlagService } from 'app/service/feature_flag_service';
 import { WorkUnitsService } from 'app/service/work_units_service';
@@ -239,5 +239,45 @@ describe('ParallelCoordinatesDashboard', () => {
 
     comp.ngOnDestroy();
     expect(reinitializedChart!.isDisposed()).toBe(true);
+  });
+
+  it('handles trajectories with undefined numericValues and categoricalValues maps', async () => {
+    const partialTrajectory = { wid: '99', state: 'RUNNING' } as unknown as RunTrajectory;
+    state.dashboardService.getChartData.mockReturnValue(
+      of({
+        name: 'experiments/42/charts/study-42-parallel-coordinates',
+        plotsData: [
+          {
+            plotId: 'parallel',
+            type: PlotType.PARALLEL_COORDINATES,
+            parallelCoordinatesData: {
+              axes: STUDY_CHART_DATA.plotsData![0].parallelCoordinatesData!.axes,
+              trajectories: [partialTrajectory],
+            },
+          },
+        ],
+      }),
+    );
+    bootstrap(ParallelCoordinatesDashboard, { xid: '42' });
+    const harness = await getHarness(ParallelCoordinatesDashboardHarness);
+
+    expect(await harness.getRows()).toHaveLength(1);
+    expect(await harness.getCellText(0, 'param_lr')).toBe('—');
+    expect(await harness.getCellText(0, 'param_opt')).toBe('—');
+  });
+
+  it('preserves existing chart data and marks loading bar as refreshing on refresh', async () => {
+    state.dashboardService.getChartData
+      .mockReturnValueOnce(of(STUDY_CHART_DATA))
+      .mockReturnValueOnce(NEVER);
+    const comp = bootstrap(ParallelCoordinatesDashboard, { xid: '42' });
+    const harness = await getHarness(ParallelCoordinatesDashboardHarness);
+    expect(await harness.hasLoadingBar()).toBe(false);
+
+    comp.refresh();
+    expect(await harness.hasLoadingBar()).toBe(true);
+    expect(await harness.isRefreshing()).toBe(true);
+    expect(await harness.hasCanvas()).toBe(true);
+    expect(await harness.getRows()).toHaveLength(2);
   });
 });
