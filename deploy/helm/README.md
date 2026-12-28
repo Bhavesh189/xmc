@@ -335,19 +335,24 @@ When ClickHouse CSI mode is inactive (`secrets.csi.enabled: false` or `secrets.c
 
 ---
 
+## In-Cluster Redis Fallback (`redis.inCluster.enabled`)
+
+When deploying onto a GKE cluster on a VPC without Private Service Access peering to Cloud Memorystore (for example, an Autopilot host cluster on the `default` VPC), set `redis.inCluster.enabled: true` (wired by default in CTK v2 when `deploy_redis: false` and `redis_in_cluster: true`) and supply a strong, non-default `redisPassword`:
+
+- **Hardened ephemeral deployment**: Renders `Deployment/redis` (digest-pinned `redis:6.2.24-alpine`, `Recreate` rollout strategy, `save ""` / `appendonly no` ephemeral mode, bounded `emptyDir` volumes, Autopilot-compatible `resources`, `maxmemory` capped at `384mb` with `maxmemory-policy noeviction`, non-root `999:999`, `readOnlyRootFilesystem: true`, `exec` `redis-cli ping` probes), `Service/redis-service` (`ClusterIP:6379`), and `NetworkPolicy/redis-network-policy` in `.Release.Namespace`.
+- **Credential & command hardening**: A non-root `initContainer` (`init-redis-config`) writes `/run/redis/redis.conf` (mode `0400`) onto a `tmpfs` `emptyDir` from `Secret/redis-secret` (`redis-password`) so the password never appears in `argv` (`/proc/1/cmdline`), and disables dangerous admin commands (`FLUSHALL`, `FLUSHDB`, `CONFIG`, `SHUTDOWN`, `DEBUG`, `SLAVEOF`, `REPLICAOF`, `SAVE`, `BGSAVE`, `BGREWRITEAOF`, `MODULE`) while keeping `EVAL`/`EVALSHA`/`SCRIPT`/`TIME` enabled for `redislock` and delayed-queue Lua scripts.
+- **Fail-closed secret validation**: Outside development environments (`isDevEnvironment: false`), rendering fails closed if `redisPassword` is `< 16` characters, contains control characters/newlines, or matches a known placeholder/default (`YOUR_REDIS_PASSWORD`, `default-redis-password-12345`, `null`, empty).
+- **Secret rotation & 1P components**: `checksum/redis-secret` rolls `Deployment/redis`, `experiment-state-server-deployment`, `actuator-deployment`, and `health-service-deployment` together (expect a brief `Recreate` downtime window during rotation; when `pause_scheduling_enabled` is true, `actuator` may briefly restart until Redis is back). 1P component clients in separate releases—such as `xmc-study-controller` in `xmc-cmp-hpo`—are **not** rolled automatically and must be restarted manually after rotating `redisPassword` (`kubectl rollout restart deployment/xmc-study-controller -n <namespace>`).
+- **NetworkPolicy & CNI**: `NetworkPolicy/redis-network-policy` restricts TCP `6379` ingress to `experiment-state-server`, `actuator`, `health-service`, and `xmc-study-controller` in `.Release.Namespace` and denies all egress. `NetworkPolicy` is only enforced when the cluster CNI supports it (enabled by default on GKE Autopilot; ignored on GKE Standard without Dataplane V2 or Calico).
+- **Private-cluster image mirroring & Redis 6.2 EOL**: In private GKE clusters without Cloud NAT, mirror `redis:6.2.24-alpine` to Artifact Registry (`us-docker.pkg.dev/...`) and set `redis.inCluster.image`. Note that Redis 6.2 reaches EOL on April 1, 2027 (plan migration to Valkey 8 or Redis 7.2+).
+- **Operational caveats**: Traffic between XMC pods and `redis-service` uses plaintext TCP `6379` inside the cluster network, and the single-replica `emptyDir` topology is non-HA (pod restarts drop in-flight queue/lock state).
+- **Routing**: Routes `ess-config`, `actuator-config`, `health-config`, and `xmc-bridge-config` (`REDIS_ADDR`) to `redis-service.<Release.Namespace>.svc.cluster.local:6379`.
+
+---
+
 ## Certificates, BYO TLS & Zero-`cert-manager` Deployments
 
 By default, the chart uses `cert-manager` (`certs.type: "gts"` and `certs.validator.existingSecret: ""`) to provision Gateway TLS certificates and the internal `validation-secret` RSA key pair. Clusters without `cert-manager` CRDs — or environments managing TLS certificates externally (for example via Vault, External Secrets Operator, or an upstream ingress/LB) — can disable all `cert-manager.io/v1` resources using the two settings below.
-
-### In-Cluster Redis Fallback (`redis.inCluster.enabled`)
-
-When deploying onto a GKE cluster on a VPC without Private Service Access peering to Cloud Memorystore (for example, an Autopilot host cluster on the `default` VPC), set `redis.inCluster.enabled: true` (wired automatically by CTK v2 when `deploy_redis: false`) and supply a strong, non-default `redisPassword`:
-
-- Renders `Deployment/redis` (digest-pinned `redis:6.2.24-alpine`, `Recreate` rollout strategy, `--save ""` / `--appendonly no` ephemeral mode, bounded `emptyDir` volumes, Autopilot-compatible resources, non-root `999:999`, `readOnlyRootFilesystem: true`, `tcpSocket` probes), `Service/redis-service` (`ClusterIP:6379`), and `NetworkPolicy/redis-network-policy` in `.Release.Namespace`.
-- Fails closed outside development environments (`isDevEnvironment: false`) if `redisPassword` is empty, whitespace-only, or left at a known default/placeholder (`YOUR_REDIS_PASSWORD` or `default-redis-password-12345`).
-- Authenticates `redis-server` with `Secret/redis-secret` (`redis-password`) and attaches a `checksum/redis-secret` pod annotation on `Deployment/redis`, `experiment-state-server-deployment`, `actuator-deployment`, and `health-service-deployment` so rotating `redisPassword` rolls both server and core-plane clients together.
-- Restricts `NetworkPolicy/redis-network-policy` ingress on TCP `6379` to same-namespace Redis clients (`experiment-state-server`, `actuator`, `health-service`, `xmc-study-controller`, and pods labeled `xmc.google.com/redis-client: "true"`) and denies all egress from the Redis pod.
-- Routes `ess-config`, `actuator-config`, `health-config`, and `xmc-bridge-config` (`REDIS_ADDR`) to `redis-service.<Release.Namespace>.svc.cluster.local:6379`.
 
 ### Gateway TLS (`certs.type`)
 

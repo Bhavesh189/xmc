@@ -54,60 +54,76 @@ class RedisInClusterTest(unittest.TestCase):
 
     def test_disabled_by_default_and_on_string_false(self) -> None:
         """Default and string 'false' omit in-cluster Redis and preserve redisAddr."""
-        for values in (
-            {"redisAddr": "10.0.0.5:6379", "healthServiceDeployment.enabled": "true"},
-            {
-                "redis.inCluster.enabled": "false",
-                "redisAddr": "10.0.0.5:6379",
-                "healthServiceDeployment.enabled": "true",
-            },
-        ):
-            with self.subTest(values=values):
-                self.assertNotIn("kind: Deployment", render_template(REDIS_DEPLOYMENT, values))
-                self.assertNotIn("kind: Service", render_template(REDIS_SERVICE, values))
+        cases: tuple[tuple[dict[str, str], dict[str, str] | None], ...] = (
+            ({"redisAddr": "10.0.0.5:6379", "healthServiceDeployment.enabled": "true"}, None),
+            (
+                {"redisAddr": "10.0.0.5:6379", "healthServiceDeployment.enabled": "true"},
+                {"redis.inCluster.enabled": "false"},
+            ),
+        )
+        for values, string_values in cases:
+            with self.subTest(values=values, string_values=string_values):
                 self.assertNotIn(
-                    "kind: NetworkPolicy", render_template(REDIS_NETWORK_POLICY, values)
+                    "kind: Deployment",
+                    render_template(REDIS_DEPLOYMENT, values, string_values=string_values),
+                )
+                self.assertNotIn(
+                    "kind: Service",
+                    render_template(REDIS_SERVICE, values, string_values=string_values),
+                )
+                self.assertNotIn(
+                    "kind: NetworkPolicy",
+                    render_template(REDIS_NETWORK_POLICY, values, string_values=string_values),
                 )
                 self.assertIn(
                     'redis_addr: "10.0.0.5:6379"',
-                    render_template(ESS_CONFIGMAP, values),
+                    render_template(ESS_CONFIGMAP, values, string_values=string_values),
                 )
                 self.assertIn(
                     'redis_addr: "10.0.0.5:6379"',
-                    render_template(ACTUATOR_CONFIGMAP, values),
+                    render_template(ACTUATOR_CONFIGMAP, values, string_values=string_values),
                 )
                 self.assertIn(
                     'health_redis_addr: "10.0.0.5:6379"',
-                    render_template(HEALTH_CONFIGMAP, values),
+                    render_template(HEALTH_CONFIGMAP, values, string_values=string_values),
                 )
                 self.assertIn(
                     'REDIS_ADDR: "10.0.0.5:6379"',
-                    render_template(COMPONENTS_CONFIGMAP, values),
+                    render_template(COMPONENTS_CONFIGMAP, values, string_values=string_values),
                 )
                 for client_tpl in (ESS_DEPLOYMENT, ACTUATOR_DEPLOYMENT, HEALTH_DEPLOYMENT):
                     self.assertNotIn(
                         "checksum/redis-secret",
-                        render_template(client_tpl, {**values, "essDeployment.enabled": "true"}),
+                        render_template(
+                            client_tpl,
+                            {**values, "essDeployment.enabled": "true"},
+                            string_values=string_values,
+                        ),
                     )
 
     def test_non_dev_rejects_missing_or_default_password(self) -> None:
-        """Non-dev deployments fail closed when redisPassword is empty, whitespace, or default."""
-        invalid_overrides: tuple[tuple[str, dict[str, str]], ...] = (
-            ("chart default placeholder", {}),
-            ("empty string", {"redisPassword": ""}),
-            ("whitespace only", {"redisPassword": "   "}),
-            ("placeholder value", {"redisPassword": "YOUR_REDIS_PASSWORD"}),
-            ("legacy hardcoded default", {"redisPassword": "default-redis-password-12345"}),
+        """Non-dev deployments fail closed on empty, placeholder, short, or control-char passwords."""
+        invalid_overrides: tuple[tuple[str, dict[str, str], dict[str, str] | None], ...] = (
+            ("chart default placeholder", {}, None),
+            ("empty string", {"redisPassword": ""}, None),
+            ("whitespace only", {"redisPassword": "   "}, None),
+            ("placeholder value", {"redisPassword": "YOUR_REDIS_PASSWORD"}, None),
+            ("lowercase placeholder", {"redisPassword": "your_redis_password"}, None),
+            ("legacy hardcoded default", {"redisPassword": "default-redis-password-12345"}, None),
+            ("null string", {}, {"redisPassword": "null"}),
+            ("too short", {"redisPassword": "short-secret"}, None),
+            ("control character", {}, {"redisPassword": "valid-length-pw\nwith-newline"}),
+            ("string isDevEnvironment=false", {"redisPassword": ""}, {"isDevEnvironment": "false"}),
         )
-        for label, extra in invalid_overrides:
+        for label, extra, string_values in invalid_overrides:
             values = {"redis.inCluster.enabled": "true", **extra}
             for template in (REDIS_DEPLOYMENT, REDIS_SECRET):
                 with self.subTest(case=label, template=template):
                     with self.assertRaisesRegex(
                         RuntimeError,
-                        "redisPassword must be set to a non-default secret",
+                        "redisPassword must",
                     ):
-                        render_template(template, values)
+                        render_template(template, values, string_values=string_values)
 
     def test_dev_environment_allows_default_password(self) -> None:
         """Development environments (isDevEnvironment=true) allow default fallback passwords."""
@@ -144,12 +160,18 @@ class RedisInClusterTest(unittest.TestCase):
                 self.assertIn("allowPrivilegeEscalation: false", dep)
                 self.assertIn("name: redis-secret", dep)
                 self.assertIn("key: redis-password", dep)
-                self.assertIn("- --requirepass", dep)
-                self.assertIn("- $(REDIS_PASSWORD)", dep)
-                self.assertIn("- --save", dep)
-                self.assertIn("- --appendonly", dep)
+                self.assertIn("name: init-redis-config", dep)
+                self.assertIn("redis-server", dep)
+                self.assertIn("/run/redis/redis.conf", dep)
+                self.assertNotIn("--requirepass", dep)
+                self.assertIn("maxmemory 384mb", dep)
+                self.assertIn("maxmemory-policy noeviction", dep)
+                self.assertIn('rename-command FLUSHALL ""', dep)
+                self.assertIn('rename-command CONFIG ""', dep)
+                self.assertNotIn("rename-command EVAL", dep)
                 self.assertIn("sizeLimit: 64Mi", dep)
-                self.assertIn("tcpSocket:", dep)
+                self.assertIn("sizeLimit: 1Mi", dep)
+                self.assertIn('REDISCLI_AUTH="$REDIS_PASSWORD" exec redis-cli ping', dep)
                 _redis_secret_checksum(dep)
 
                 svc = render_template(REDIS_SERVICE, values, namespace=namespace)
@@ -158,20 +180,6 @@ class RedisInClusterTest(unittest.TestCase):
                 self.assertIn(f"namespace: {namespace}", svc)
                 self.assertIn("type: ClusterIP", svc)
                 self.assertIn("port: 6379", svc)
-
-                netpol = render_template(REDIS_NETWORK_POLICY, values, namespace=namespace)
-                self.assertIn("kind: NetworkPolicy", netpol)
-                self.assertIn("name: redis-network-policy", netpol)
-                self.assertIn(f"namespace: {namespace}", netpol)
-                self.assertIn("- Ingress", netpol)
-                self.assertIn("- Egress", netpol)
-                self.assertIn("app: experiment-state-server", netpol)
-                self.assertIn("app: actuator", netpol)
-                self.assertIn("app: health-service", netpol)
-                self.assertIn("app: xmc-study-controller", netpol)
-                self.assertIn('xmc.google.com/redis-client: "true"', netpol)
-                self.assertIn("port: 6379", netpol)
-                self.assertIn("egress: []", netpol)
 
                 self.assertIn(
                     f'redis_addr: "{expected_addr}"',
@@ -189,6 +197,28 @@ class RedisInClusterTest(unittest.TestCase):
                     f'REDIS_ADDR: "{expected_addr}"',
                     render_template(COMPONENTS_CONFIGMAP, values, namespace=namespace),
                 )
+
+    def test_network_policy_restricts_clients_to_core_and_hpo(self) -> None:
+        """NetworkPolicy allows only core-plane and HPO pods on TCP 6379 and denies egress."""
+        for namespace in ("xmc", "custom-xmc-ns"):
+            values = {
+                "redis.inCluster.enabled": "true",
+                "redisPassword": "strong-test-redis-secret",
+            }
+            with self.subTest(namespace=namespace):
+                netpol = render_template(REDIS_NETWORK_POLICY, values, namespace=namespace)
+                self.assertIn("kind: NetworkPolicy", netpol)
+                self.assertIn("name: redis-network-policy", netpol)
+                self.assertIn(f"namespace: {namespace}", netpol)
+                self.assertIn("- Ingress", netpol)
+                self.assertIn("- Egress", netpol)
+                self.assertIn("app: experiment-state-server", netpol)
+                self.assertIn("app: actuator", netpol)
+                self.assertIn("app: health-service", netpol)
+                self.assertIn("app: xmc-study-controller", netpol)
+                self.assertNotIn("xmc.google.com/redis-client", netpol)
+                self.assertIn("port: 6379", netpol)
+                self.assertIn("egress: []", netpol)
 
     def test_secret_rotation_updates_checksum_on_redis_and_clients(self) -> None:
         """Rotating redisPassword updates checksum/redis-secret on Redis and client Deployments."""

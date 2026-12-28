@@ -767,10 +767,15 @@ deployments cannot silently launch in-cluster Redis with a publicly committed cr
 {{- if and (eq (include "xmanager-cloud.redisInClusterEnabled" .) "true") (ne (include "xmanager-cloud.authFlagEnabled" .Values.isDevEnvironment) "true") -}}
 {{- $pw := "" -}}
 {{- if and (hasKey .Values "redisPassword") (not (kindIs "invalid" .Values.redisPassword)) -}}
-{{- $pw = toString .Values.redisPassword | trim -}}
+{{- $pw = toString .Values.redisPassword -}}
 {{- end -}}
-{{- if or (eq $pw "") (eq $pw "YOUR_REDIS_PASSWORD") (eq $pw "default-redis-password-12345") -}}
-{{- fail "redisPassword must be set to a non-default secret when redis.inCluster.enabled is true outside development environments (isDevEnvironment=false)" -}}
+{{- $trimmed := trim $pw -}}
+{{- $lower := lower $trimmed -}}
+{{- if regexMatch "[\\x00-\\x1f\\x7f]" $pw -}}
+{{- fail "redisPassword must not contain control characters or newlines when redis.inCluster.enabled is true outside development environments (isDevEnvironment=false)" -}}
+{{- end -}}
+{{- if or (eq $trimmed "") (eq $lower "null") (eq $lower "your_redis_password") (eq $lower "default-redis-password-12345") (lt (len $trimmed) 16) -}}
+{{- fail "redisPassword must be a non-default secret of at least 16 characters when redis.inCluster.enabled is true outside development environments (isDevEnvironment=false)" -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}

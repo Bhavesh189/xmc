@@ -43,9 +43,6 @@ spec:
     - podSelector:
         matchLabels:
           app: xmc-study-controller
-    - podSelector:
-        matchLabels:
-          xmc.google.com/redis-client: "true"
     ports:
     - protocol: TCP
       port: 6379

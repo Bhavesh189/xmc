@@ -19,6 +19,8 @@
 {{- $resources := ternary $inCluster.resources (dict) (and (hasKey $inCluster "resources") (kindIs "map" $inCluster.resources)) }}
 {{- $requests := ternary $resources.requests (dict) (and (hasKey $resources "requests") (kindIs "map" $resources.requests)) }}
 {{- $limits := ternary $resources.limits (dict) (and (hasKey $resources "limits") (kindIs "map" $resources.limits)) }}
+{{- $image := $inCluster.image | default "redis:6.2.24-alpine@sha256:3f9c6e23ed6bea3b41d0ef709fc164c1a0b7c00d5a21a60e0e9c33ada5496881" }}
+{{- $maxmemory := $inCluster.maxmemory | default "384mb" }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -37,8 +39,10 @@ spec:
       app: redis
   template:
     metadata:
+      {{- with (include "xmanager-cloud.redisSecretChecksumAnnotation" .) }}
       annotations:
-        checksum/redis-secret: {{ include (print $.Template.BasePath "/ess/redis.yaml") . | sha256sum }}
+        {{ . }}
+      {{- end }}
       labels:
         app: redis
         app.kubernetes.io/name: redis
@@ -52,18 +56,72 @@ spec:
         fsGroup: 999
         seccompProfile:
           type: RuntimeDefault
+      initContainers:
+      - name: init-redis-config
+        image: {{ $image | quote }}
+        imagePullPolicy: IfNotPresent
+        command:
+        - sh
+        - -ec
+        - |
+          if [ -z "${REDIS_PASSWORD:-}" ]; then
+            echo "REDIS_PASSWORD must not be empty" >&2
+            exit 1
+          fi
+          escaped_pw=$(printf '%s' "$REDIS_PASSWORD" | sed 's/\\/\\\\/g; s/"/\\"/g')
+          umask 077
+          cat <<EOF > /run/redis/redis.conf
+          requirepass "$escaped_pw"
+          maxmemory {{ $maxmemory }}
+          maxmemory-policy noeviction
+          save ""
+          appendonly no
+          rename-command FLUSHALL ""
+          rename-command FLUSHDB ""
+          rename-command CONFIG ""
+          rename-command SHUTDOWN ""
+          rename-command DEBUG ""
+          rename-command SLAVEOF ""
+          rename-command REPLICAOF ""
+          rename-command SAVE ""
+          rename-command BGSAVE ""
+          rename-command BGREWRITEAOF ""
+          rename-command MODULE ""
+          EOF
+          chmod 0400 /run/redis/redis.conf
+        env:
+        - name: REDIS_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: redis-secret
+              key: redis-password
+        securityContext:
+          allowPrivilegeEscalation: false
+          privileged: false
+          readOnlyRootFilesystem: true
+          runAsNonRoot: true
+          runAsUser: 999
+          runAsGroup: 999
+          capabilities:
+            drop:
+            - ALL
+        resources:
+          requests:
+            cpu: "50m"
+            memory: "32Mi"
+          limits:
+            cpu: "100m"
+            memory: "64Mi"
+        volumeMounts:
+        - name: redis-config
+          mountPath: /run/redis
       containers:
       - name: redis
-        image: {{ $inCluster.image | default "redis:6.2.24-alpine@sha256:3f9c6e23ed6bea3b41d0ef709fc164c1a0b7c00d5a21a60e0e9c33ada5496881" | quote }}
+        image: {{ $image | quote }}
         imagePullPolicy: IfNotPresent
         command:
         - redis-server
-        - --requirepass
-        - $(REDIS_PASSWORD)
-        - --save
-        - ""
-        - --appendonly
-        - "no"
+        - /run/redis/redis.conf
         env:
         - name: REDIS_PASSWORD
           valueFrom:
@@ -91,21 +149,36 @@ spec:
             cpu: {{ $limits.cpu | default "500m" | quote }}
             memory: {{ $limits.memory | default "512Mi" | quote }}
         readinessProbe:
-          tcpSocket:
-            port: 6379
+          exec:
+            command:
+            - sh
+            - -c
+            - REDISCLI_AUTH="$REDIS_PASSWORD" exec redis-cli ping
           initialDelaySeconds: 5
           periodSeconds: 5
+          timeoutSeconds: 3
         livenessProbe:
-          tcpSocket:
-            port: 6379
+          exec:
+            command:
+            - sh
+            - -c
+            - REDISCLI_AUTH="$REDIS_PASSWORD" exec redis-cli ping
           initialDelaySeconds: 10
           periodSeconds: 10
+          timeoutSeconds: 5
         volumeMounts:
+        - name: redis-config
+          mountPath: /run/redis
+          readOnly: true
         - name: data
           mountPath: /data
         - name: tmp
           mountPath: /tmp
       volumes:
+      - name: redis-config
+        emptyDir:
+          medium: Memory
+          sizeLimit: 1Mi
       - name: data
         emptyDir:
           sizeLimit: 64Mi
