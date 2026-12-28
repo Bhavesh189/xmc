@@ -12,20 +12,25 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import { signal } from '@angular/core';
+
 import { reverseLogForward } from 'app/common/components/dashboard/parallel_coordinates_options_builder';
 import { ParallelCoordinatesData, RunTrajectory } from 'app/service/dashboard_models';
 
 import {
   AxisBrush,
+  buildRunKey,
   clampPageIndex,
   compareWidAsc,
   defaultSortDir,
+  extractWidForXid,
   filterRuns,
   formatBrushSummary,
   paginateRuns,
   parseParallelAxisDim,
   resolveAxisBrush,
   sortByObjective,
+  StudyTrajectoryState,
 } from './trajectory_filter_sort';
 
 const SAMPLE_DATA: ParallelCoordinatesData = {
@@ -209,5 +214,72 @@ describe('trajectory_filter_sort', () => {
     const empty = paginateRuns([], 2, 10);
     expect(empty.rangeLabel).toBe('0 of 0');
     expect(empty.nav.map((b) => b.off)).toEqual([true, true, true, true]);
+  });
+
+  it('tracks lossless xid:wid hover/pin state, selectRun, revealRun, and reconcileSelection', () => {
+    const bigWid = '9007199254740993';
+    expect(buildRunKey('42', bigWid)).toBe(`42:${bigWid}`);
+    expect(extractWidForXid(`42:${bigWid}`, '42')).toBe(bigWid);
+    expect(extractWidForXid(`42:${bigWid}`, '99')).toBeNull();
+    expect(extractWidForXid(null, '42')).toBeNull();
+
+    const trajectories: RunTrajectory[] = Array.from({ length: 12 }, (_, i) => ({
+      wid: i === 11 ? bigWid : String(i + 1),
+      state: 'COMPLETED',
+      numericValues: { lr: i * 0.1 },
+      categoricalValues: {},
+      objectiveValue: (i + 1) * 0.1,
+    }));
+    const dataSig = signal<ParallelCoordinatesData | undefined>({
+      axes: [{ parameterId: 'lr', scaleType: 'LINEAR', doubleRange: { minValue: 0, maxValue: 2 } }],
+      objective: { metricId: 'loss', goal: 'MINIMIZE', minValue: 0, maxValue: 2 },
+      trajectories,
+    });
+    const st = new StudyTrajectoryState(dataSig);
+
+    st.setHover('42', bigWid);
+    expect(st.hoveredRunKey()).toBe(`42:${bigWid}`);
+    st.clearHover('42', '1');
+    expect(st.hoveredRunKey()).toBe(`42:${bigWid}`);
+    st.clearHover('42', bigWid);
+    expect(st.hoveredRunKey()).toBeNull();
+
+    st.togglePin('42', '1');
+    expect(st.pinnedRunKey()).toBe('42:1');
+    st.togglePin('42', '2');
+    expect(st.pinnedRunKey()).toBe('42:2');
+    st.togglePin('42', '2');
+    expect(st.pinnedRunKey()).toBeNull();
+
+    st.selectRun('42', bigWid);
+    expect(st.pinnedRunKey()).toBe(`42:${bigWid}`);
+    expect(st.pageIndex()).toBe(1);
+    st.selectRun('42', bigWid);
+    expect(st.pinnedRunKey()).toBe(`42:${bigWid}`);
+    st.selectRun('42', 'unknown');
+    expect(st.pinnedRunKey()).toBe(`42:${bigWid}`);
+
+    st.onBrushEvent({ parallelAxisId: 'parallel-axis-0', intervals: [[0, 0.25]] });
+    expect(st.filteredWidSet().has(bigWid)).toBe(false);
+    expect(st.pinnedRunKey()).toBe(`42:${bigWid}`);
+    st.selectRun('42', bigWid);
+    expect(st.activeBrushes().size).toBe(1);
+
+    st.revealRun('42', bigWid);
+    expect(st.activeBrushes().size).toBe(0);
+    expect(st.pinnedRunKey()).toBe(`42:${bigWid}`);
+    expect(st.pageIndex()).toBe(1);
+
+    st.reconcileSelection('42', dataSig());
+    expect(st.pinnedRunKey()).toBe(`42:${bigWid}`);
+    dataSig.set({ ...dataSig()!, trajectories: trajectories.slice(0, 5) });
+    st.reconcileSelection('42', dataSig());
+    expect(st.pinnedRunKey()).toBeNull();
+
+    st.setHover('42', '1');
+    st.togglePin('42', '1');
+    st.reset();
+    expect(st.hoveredRunKey()).toBeNull();
+    expect(st.pinnedRunKey()).toBeNull();
   });
 });

@@ -70,6 +70,31 @@ limitations under the License.
         }
       </div>
       <table class="trajectories-table" mat-table [dataSource]="st.page.rows">
+        <ng-container matColumnDef="pin">
+          <th *matHeaderCellDef mat-header-cell class="pin-col"></th>
+          <td *matCellDef="let row" mat-cell class="pin-col">
+            @let pinMeta = view.pinMeta(row.wid, xid());
+            <button
+              type="button"
+              data-testid="pin-row-btn"
+              [class]="pinMeta.cssClass"
+              [attr.aria-pressed]="pinnedTrajectory()?.wid === row.wid"
+              [attr.aria-label]="pinMeta.verb + ' trial ' + row.wid"
+              (click)="view.handlePinButtonClick($event, xid(), row.wid)"
+            >
+              <mat-icon aria-hidden="true">push_pin</mat-icon>
+            </button>
+            @if (bestRunWid() === row.wid) {
+              <mat-icon
+                class="best-trial-marker"
+                data-testid="best-trial-marker"
+                aria-label="Best trial"
+                title="Best trial"
+                >emoji_events</mat-icon
+              >
+            }
+          </td>
+        </ng-container>
         <ng-container matColumnDef="wid">
           <th *matHeaderCellDef mat-header-cell>WID</th>
           <td *matCellDef="let row" mat-cell>
@@ -138,6 +163,16 @@ limitations under the License.
           *matRowDef="let row; columns: displayedColumns()"
           data-testid="trajectory-row"
           mat-row
+          tabindex="0"
+          [class]="view.rowClass(row.wid, xid(), bestRunWid())"
+          [attr.aria-selected]="pinnedTrajectory()?.wid === row.wid"
+          [attr.data-wid]="row.wid"
+          (mouseenter)="view.setHover(xid(), row.wid)"
+          (mouseleave)="view.clearHover(xid(), row.wid)"
+          (focus)="view.setHover(xid(), row.wid)"
+          (blur)="view.clearHover(xid(), row.wid)"
+          (click)="view.handleRowClick($event, xid(), row.wid)"
+          (keydown)="view.handleRowKeydown($event, xid(), row.wid)"
         ></tr>
         <tr *matNoDataRow class="mat-row">
           <td class="mat-cell no-trajectories-cell" [attr.colspan]="displayedColumns().length">

@@ -313,10 +313,46 @@ describe('ExperimentPage Component', () => {
     state.experimentService.getExperiment.mockReturnValue(
       of({ ...MOCK_EXPERIMENT, experimentType: 'STUDY' }),
     );
-    const comp = bootstrap(ExperimentPage);
+    state.dashboardService.getChartData.mockReturnValue(
+      of({
+        plotsData: [
+          {
+            plotId: 'parallel',
+            type: PlotType.PARALLEL_COORDINATES,
+            parallelCoordinatesData: {
+              axes: [
+                {
+                  parameterId: 'lr',
+                  scaleType: 'LINEAR',
+                  doubleRange: { minValue: 0, maxValue: 1 },
+                },
+              ],
+              objective: { metricId: 'loss', goal: 'MINIMIZE', minValue: 0, maxValue: 1 },
+              trajectories: [
+                {
+                  wid: '101',
+                  state: 'COMPLETED',
+                  numericValues: { lr: 0.2 },
+                  categoricalValues: {},
+                  objectiveValue: 0.4,
+                },
+              ],
+            },
+          },
+        ],
+      }),
+    );
+    const comp: ExperimentPage = bootstrap(ExperimentPage);
     const harness = await getHarness(ExperimentPageHarness);
     expect(await harness.hasParallelCoordinatesDashboard()).toBe(true);
     expect(await harness.hasWorkUnitsTable()).toBe(false);
+    expect(comp.studyParallelData()?.trajectories.map((t) => t.wid)).toEqual(['101']);
+    expect(comp.filteredStudyRunWids().has('101')).toBe(true);
+    expect(comp.pinnedStudyTrajectory()).toBeUndefined();
+
+    comp.parallelCoordinatesDashboard()?.selectRun('101');
+    expect(await harness.hasParallelCoordinatesDashboard()).toBe(true);
+    expect(comp.pinnedStudyTrajectory()?.wid).toBe('101');
 
     comp.refresh();
     expect(state.dashboardService.getChartData).toHaveBeenCalledTimes(2);

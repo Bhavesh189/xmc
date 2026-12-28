@@ -19,7 +19,12 @@ import * as echarts from 'echarts';
 import { NEVER, of, throwError } from 'rxjs';
 
 import { buildParallelAxisId } from 'app/common/components/dashboard/parallel_coordinates_options_builder';
-import { ChartData, PlotType, RunTrajectory } from 'app/service/dashboard_models';
+import {
+  ChartData,
+  ParallelCoordinatesData,
+  PlotType,
+  RunTrajectory,
+} from 'app/service/dashboard_models';
 import { DashboardService } from 'app/service/dashboard_service';
 import { FeatureFlagService } from 'app/service/feature_flag_service';
 import { WorkUnitsService } from 'app/service/work_units_service';
@@ -104,7 +109,7 @@ describe('ParallelCoordinatesDashboard', () => {
     setupModule({
       imports: [ParallelCoordinatesDashboard, NoopAnimationsModule],
       providers: [
-        provideRouter([]),
+        provideRouter([{ path: '**', children: [] }]),
         { provide: DashboardService, useValue: dashboardService },
         { provide: WorkUnitsService, useValue: workUnitsService },
         { provide: FeatureFlagService, useValue: featureFlagService },
@@ -141,6 +146,7 @@ describe('ParallelCoordinatesDashboard', () => {
     expect(await harness.hasCanvas()).toBe(true);
     expect(await harness.getRows()).toHaveLength(3);
     expect(await harness.getHeaderTexts()).toEqual([
+      '',
       'WID',
       'Status',
       'lr',
@@ -215,6 +221,7 @@ describe('ParallelCoordinatesDashboard', () => {
     const harness = await getHarness(ParallelCoordinatesDashboardHarness);
 
     expect(await harness.getHeaderTexts()).toEqual([
+      '',
       'WID',
       'Status',
       'lr',
@@ -410,5 +417,158 @@ describe('ParallelCoordinatesDashboard', () => {
     expect(await harness.getActiveBrushChipTexts()).toEqual([]);
     expect(await harness.getObjectiveAriaSort()).toBe('ascending');
     expect(await harness.getPageRangeText()).toBe('1–5 of 12');
+  });
+
+  function getChartSeries(): Array<{ name: string; data: Array<{ name: string }> }> {
+    const chart = echarts.getInstanceByDom(getEl(CANVAS_SELECTOR) as HTMLElement)!;
+    return (
+      (chart.getOption()['series'] as Array<{ name: string; data: Array<{ name: string }> }>) ?? []
+    );
+  }
+
+  function triggerChartEvent(
+    eventName: 'mouseover' | 'mouseout' | 'click',
+    payload: unknown,
+  ): void {
+    const chart = echarts.getInstanceByDom(getEl(CANVAS_SELECTOR) as HTMLElement)!;
+    (chart as unknown as { trigger: (e: string, p: unknown) => void }).trigger(eventName, payload);
+  }
+
+  it('syncs bidirectional row/curve hover and keyboard focus/Enter/Space pin without interfering with WID links', async () => {
+    bootstrap(ParallelCoordinatesDashboard, { xid: '42' });
+    const harness = await getHarness(ParallelCoordinatesDashboardHarness);
+
+    expect(await harness.getRowAttr(0, 'tabindex')).toBe('0');
+    expect(await harness.getRowAttr(0, 'aria-selected')).toBe('false');
+    await harness.dispatchRowEvent(0, 'mouseenter');
+    expect(await harness.hasRowClass(0, 'trajectory-row-hovered')).toBe(true);
+    expect(getChartSeries().find((s) => s.name === 'Hovered trial')?.data[0].name).toBe(BIG_WID);
+    await harness.dispatchRowEvent(0, 'mouseleave');
+    expect(await harness.hasRowClass(0, 'trajectory-row-hovered')).toBe(false);
+
+    triggerChartEvent('mouseover', { componentType: 'visualMap', name: BIG_WID });
+    expect(await harness.hasRowClass(0, 'trajectory-row-hovered')).toBe(false);
+    triggerChartEvent('mouseover', { componentType: 'series', name: BIG_WID });
+    expect(await harness.hasRowClass(0, 'trajectory-row-hovered')).toBe(true);
+    triggerChartEvent('mouseout', { componentType: 'series', name: BIG_WID });
+    expect(await harness.hasRowClass(0, 'trajectory-row-hovered')).toBe(false);
+
+    await harness.dispatchRowEvent(0, 'focus');
+    expect(await harness.hasRowClass(0, 'trajectory-row-hovered')).toBe(true);
+    await harness.pressWidLinkKey(0, 'Enter');
+    await harness.clickWidLink(0);
+    expect(await harness.getRowAttr(0, 'aria-selected')).toBe('false');
+
+    await harness.dispatchRowEvent(0, 'keydown', { key: 'Enter' });
+    expect(await harness.getRowAttr(0, 'aria-selected')).toBe('true');
+    expect(await harness.hasRowClass(0, 'trajectory-row-pinned')).toBe(true);
+    expect(getChartSeries().find((s) => s.name === 'Pinned trial')?.data[0].name).toBe(BIG_WID);
+
+    await harness.dispatchRowEvent(0, 'keydown', { key: ' ' });
+    expect(await harness.getRowAttr(0, 'aria-selected')).toBe('false');
+    await harness.dispatchRowEvent(0, 'blur');
+    expect(await harness.hasRowClass(0, 'trajectory-row-hovered')).toBe(false);
+  });
+
+  it('enforces pin invariants across row/curve clicks, brush exclusion/clear, refresh, and xid changes', async () => {
+    const xid = signal('42');
+    const withoutBigWid: ChartData = {
+      ...STUDY_CHART_DATA,
+      plotsData: [
+        {
+          ...STUDY_CHART_DATA.plotsData![0],
+          parallelCoordinatesData: {
+            ...STUDY_CHART_DATA.plotsData![0].parallelCoordinatesData!,
+            trajectories:
+              STUDY_CHART_DATA.plotsData![0].parallelCoordinatesData!.trajectories.slice(1),
+          },
+        },
+      ],
+    };
+    state.dashboardService.getChartData
+      .mockReturnValueOnce(of(STUDY_CHART_DATA))
+      .mockReturnValueOnce(of(STUDY_CHART_DATA))
+      .mockReturnValueOnce(of(withoutBigWid))
+      .mockReturnValue(of(STUDY_CHART_DATA));
+
+    bootstrapTemplate('<xmc-parallel-coordinates-dashboard [xid]="xid()" />', { xid });
+    const harness = await getHarness(ParallelCoordinatesDashboardHarness);
+    const comp = getDebugEl(ParallelCoordinatesDashboard)
+      .componentInstance as ParallelCoordinatesDashboard;
+
+    triggerChartEvent('click', { componentType: 'series', name: BIG_WID });
+    expect(await harness.hasRowClass(0, 'trajectory-row-pinned')).toBe(true);
+    await harness.clickRow(1);
+    expect(await harness.hasRowClass(0, 'trajectory-row-pinned')).toBe(false);
+    expect(await harness.hasRowClass(1, 'trajectory-row-pinned')).toBe(true);
+    await harness.clickPinButton(1);
+    expect(await harness.hasRowClass(1, 'trajectory-row-pinned')).toBe(false);
+
+    await harness.clickRow(0);
+    dispatchBrush(0, [[0.5, 1.0]]);
+    expect(await harness.getRows()).toHaveLength(0);
+    await harness.clickClearAllBrushes();
+    expect(await harness.getRows()).toHaveLength(3);
+    expect(await harness.hasRowClass(0, 'trajectory-row-pinned')).toBe(true);
+
+    comp.refresh();
+    expect(await harness.hasRowClass(0, 'trajectory-row-pinned')).toBe(true);
+    comp.refresh();
+    expect(await harness.hasRowClass(0, 'trajectory-row-pinned')).toBe(false);
+
+    await harness.dispatchRowEvent(0, 'mouseenter');
+    await harness.clickRow(0);
+    expect(await harness.hasRowClass(0, 'trajectory-row-pinned')).toBe(true);
+    xid.set('99');
+    expect(await harness.hasRowClass(0, 'trajectory-row-pinned')).toBe(false);
+    expect(await harness.hasRowClass(0, 'trajectory-row-hovered')).toBe(false);
+  });
+
+  it('emits state outputs, renders bestRunWid marker, and supports selectRun/revealRun hooks', async () => {
+    const bestRunWid = signal<string | undefined>('12');
+    const latestData = signal<ParallelCoordinatesData | undefined>(undefined);
+    const latestPinned = signal<RunTrajectory | undefined>(undefined);
+    const latestFiltered = signal<ReadonlySet<string>>(new Set());
+    state.dashboardService.getChartData.mockReturnValue(of(buildPagedStudyData(12)));
+
+    bootstrapTemplate(
+      `<xmc-parallel-coordinates-dashboard
+        xid="42"
+        [bestRunWid]="bestRunWid()"
+        (parallelDataChange)="latestData.set($event)"
+        (pinnedTrajectoryChange)="latestPinned.set($event)"
+        (filteredRunWids)="latestFiltered.set($event)"
+      />`,
+      { bestRunWid, latestData, latestPinned, latestFiltered },
+    );
+    const harness = await getHarness(ParallelCoordinatesDashboardHarness);
+    const comp = getDebugEl(ParallelCoordinatesDashboard)
+      .componentInstance as ParallelCoordinatesDashboard;
+
+    expect(latestData()?.trajectories).toHaveLength(12);
+    expect(latestPinned()).toBeUndefined();
+    expect(latestFiltered().size).toBe(12);
+    expect(getChartSeries().find((s) => s.name === 'Best trial')?.data[0].name).toBe('12');
+
+    comp.selectRun('12');
+    expect(await harness.getPageRangeText()).toBe('11–12 of 12');
+    expect(latestPinned()?.wid).toBe('12');
+    expect(await harness.hasRowClass(1, 'trajectory-row-pinned')).toBe(true);
+    expect(await harness.hasRowClass(1, 'trajectory-row-best')).toBe(true);
+    expect(await harness.hasBestTrialMarker(1)).toBe(true);
+    comp.selectRun('12');
+    expect(latestPinned()?.wid).toBe('12');
+
+    dispatchBrush(0, [[0, 0.25]]);
+    expect(await harness.getActiveBrushChipTexts()).toEqual(['lr: 0–0.25']);
+    expect(latestFiltered().has('12')).toBe(false);
+    comp.selectRun('12');
+    expect(await harness.getActiveBrushChipTexts()).toEqual(['lr: 0–0.25']);
+
+    comp.revealRun('12');
+    expect(await harness.getActiveBrushChipTexts()).toEqual([]);
+    expect(latestFiltered().has('12')).toBe(true);
+    expect(await harness.getPageRangeText()).toBe('11–12 of 12');
+    expect(await harness.hasRowClass(1, 'trajectory-row-pinned')).toBe(true);
   });
 });

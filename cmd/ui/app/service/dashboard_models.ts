@@ -307,6 +307,7 @@ export interface ParallelObjective {
 
 export interface RunTrajectory {
   wid: string;
+  trialId?: string;
   state: TrajectoryWorkUnitState;
   createTime?: string;
   completeTime?: string;

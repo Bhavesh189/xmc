@@ -15,6 +15,7 @@
 import { computed, Signal, signal } from '@angular/core';
 import type * as echarts from 'echarts';
 
+import { extractParallelEventWid } from 'app/common/components/dashboard/parallel_coordinates_interaction';
 import {
   buildParallelAxisId,
   extractNumericDomain,
@@ -27,7 +28,32 @@ import {
   RunTrajectory,
 } from 'app/service/dashboard_models';
 
+export const PIN_STATE_META = {
+  pinned: { verb: 'Unpin', cssClass: 'inline-btn pin-btn pin-btn-active' },
+  unpinned: { verb: 'Pin', cssClass: 'inline-btn pin-btn' },
+} as const;
+const ROW_CLASSES = {
+  hovered: 'trajectory-row-hovered',
+  pinned: 'trajectory-row-pinned',
+  best: 'trajectory-row-best',
+} as const;
+export const isInteractiveDescendant = (e: Event): boolean =>
+  e.target instanceof Element &&
+  e.target !== e.currentTarget &&
+  !!e.target.closest('a, button, input, select, textarea');
+export const buildRowClass = (hovered: boolean, pinned: boolean, best: boolean): string =>
+  [
+    'trajectory-row',
+    hovered && ROW_CLASSES.hovered,
+    pinned && ROW_CLASSES.pinned,
+    best && ROW_CLASSES.best,
+  ]
+    .filter(Boolean)
+    .join(' ');
 export type SortDirection = 'asc' | 'desc';
+export const buildRunKey = (xid: string, wid: string): string => `${xid}:${wid}`;
+export const extractWidForXid = (key: string | null, xid: string): string | null =>
+  key?.startsWith(`${xid}:`) ? key.slice(xid.length + 1) : null;
 export interface AxisBrush {
   readonly dim: number;
   readonly axisId: string;
@@ -147,28 +173,61 @@ export class StudyTrajectoryState {
   readonly activeBrushes = signal<ReadonlyMap<number, AxisBrush>>(new Map());
   readonly sortDirOverride = signal<SortDirection | null>(null);
   readonly pageSize = signal<number>(10);
+  readonly hoveredRunKey = signal<string | null>(null);
+  readonly pinnedRunKey = signal<string | null>(null);
   private readonly rawPageIndex = signal<number>(0);
   readonly filteredRuns = computed(() => {
     const d = this.parallelData();
     return d ? filterRuns(d.trajectories, this.activeBrushes(), d) : [];
   });
+  readonly filteredWidSet = computed<ReadonlySet<string>>(
+    () => new Set(this.filteredRuns().map((t) => t.wid)),
+  );
+  readonly sortDir = computed<SortDirection>(
+    () => this.sortDirOverride() ?? defaultSortDir(this.parallelData()?.objective?.goal),
+  );
+  readonly sortedRuns = computed(() => sortByObjective(this.filteredRuns(), this.sortDir()));
   readonly pageIndex = computed(() =>
     clampPageIndex(this.rawPageIndex(), this.filteredRuns().length, this.pageSize()),
   );
   readonly view = computed(() => {
     const brushes = [...this.activeBrushes().values()].sort((a, b) => a.dim - b.dim);
-    const runs = this.filteredRuns();
-    const sortDir = this.sortDirOverride() ?? defaultSortDir(this.parallelData()?.objective?.goal);
-    const matchedWids = brushes.length ? new Set(runs.map((t) => t.wid)) : undefined;
-    const page = paginateRuns(sortByObjective(runs, sortDir), this.pageIndex(), this.pageSize());
-    return { brushes, sortDir, matchedWids, page, filteredCount: runs.length };
+    const runs = this.sortedRuns();
+    const matchedWids = brushes.length ? this.filteredWidSet() : undefined;
+    const page = paginateRuns(runs, this.pageIndex(), this.pageSize());
+    return { brushes, sortDir: this.sortDir(), matchedWids, page, filteredCount: runs.length };
   });
   constructor(private readonly parallelData: Signal<ParallelCoordinatesData | undefined>) {}
-  toggleSort = () => this.sortDirOverride.set(this.view().sortDir === 'asc' ? 'desc' : 'asc');
+  toggleSort = () => this.sortDirOverride.set(this.sortDir() === 'asc' ? 'desc' : 'asc');
   setPage = (idx: number, size = this.pageSize()) => {
     this.pageSize.set(size);
     this.rawPageIndex.set(clampPageIndex(idx, this.filteredRuns().length, size));
   };
+  setHover = (xid: string, wid: string): void => this.hoveredRunKey.set(buildRunKey(xid, wid));
+  clearHover = (xid?: string, wid?: string): void => {
+    if (!xid || !wid || this.hoveredRunKey() === buildRunKey(xid, wid))
+      this.hoveredRunKey.set(null);
+  };
+  togglePin = (xid: string, wid: string): void => {
+    const key = buildRunKey(xid, wid);
+    this.pinnedRunKey.set(this.pinnedRunKey() === key ? null : key);
+  };
+  selectRun(xid: string, wid: string): void {
+    if (!this.parallelData()?.trajectories.some((t) => t.wid === wid)) return;
+    this.pinnedRunKey.set(buildRunKey(xid, wid));
+    const idx = this.sortedRuns().findIndex((t) => t.wid === wid);
+    if (idx >= 0) this.rawPageIndex.set(Math.floor(idx / this.pageSize()));
+  }
+  revealRun(xid: string, wid: string, chart?: echarts.ECharts): void {
+    this.clear(chart);
+    this.selectRun(xid, wid);
+  }
+  reconcileSelection(xid: string, data?: ParallelCoordinatesData): void {
+    const wids = new Set(data?.trajectories.map((t) => t.wid));
+    const missing = (k: string | null) => !!k && !wids.has(extractWidForXid(k, xid) ?? '');
+    if (missing(this.pinnedRunKey())) this.pinnedRunKey.set(null);
+    if (missing(this.hoveredRunKey())) this.hoveredRunKey.set(null);
+  }
   clear(chart?: echarts.ECharts, dim?: number): void {
     const prev = this.activeBrushes();
     const targets = dim === undefined ? [...prev.values()] : prev.has(dim) ? [prev.get(dim)!] : [];
@@ -182,9 +241,53 @@ export class StudyTrajectoryState {
     this.clear(c);
     this.sortDirOverride.set(null);
     this.rawPageIndex.set(0);
+    this.hoveredRunKey.set(null);
+    this.pinnedRunKey.set(null);
   };
   syncToChart = (c?: echarts.ECharts) =>
     this.activeBrushes().forEach((b) => this.dispatch(c, b.axisId, [[...b.rawInterval]]));
+  pinnedTrajectory(xid: string): RunTrajectory | undefined {
+    const wid = extractWidForXid(this.pinnedRunKey(), xid);
+    return wid ? this.parallelData()?.trajectories.find((t) => t.wid === wid) : undefined;
+  }
+  renderState(xid: string, bestRunWid?: string) {
+    return {
+      matchedWids: this.view().matchedWids,
+      hoveredWid: extractWidForXid(this.hoveredRunKey(), xid),
+      pinnedWid: extractWidForXid(this.pinnedRunKey(), xid),
+      bestRunWid: bestRunWid ?? null,
+    };
+  }
+  rowClass = (wid: string, xid: string, bestRunWid?: string): string =>
+    buildRowClass(
+      extractWidForXid(this.hoveredRunKey(), xid) === wid,
+      extractWidForXid(this.pinnedRunKey(), xid) === wid,
+      bestRunWid === wid,
+    );
+  pinMeta = (wid: string, xid: string) =>
+    PIN_STATE_META[extractWidForXid(this.pinnedRunKey(), xid) === wid ? 'pinned' : 'unpinned'];
+  handleRowClick(event: Event, xid: string, wid: string): void {
+    if (!isInteractiveDescendant(event)) this.togglePin(xid, wid);
+  }
+  handlePinButtonClick(event: Event, xid: string, wid: string): void {
+    event.stopPropagation();
+    this.togglePin(xid, wid);
+  }
+  handleRowKeydown(event: KeyboardEvent, xid: string, wid: string): void {
+    if ((event.key !== 'Enter' && event.key !== ' ') || isInteractiveDescendant(event)) return;
+    event.preventDefault();
+    this.togglePin(xid, wid);
+  }
+  bindChartEvents(chart: echarts.ECharts, getXid: () => string): void {
+    chart.on('axisareaselected', (raw: unknown) => this.onBrushEvent(raw, chart));
+    const onWid = (fn: (x: string, w: string) => void) => (raw: unknown) => {
+      const wid = extractParallelEventWid(raw);
+      if (wid) fn(getXid(), wid);
+    };
+    chart.on('mouseover', onWid(this.setHover));
+    chart.on('mouseout', onWid(this.clearHover));
+    chart.on('click', onWid(this.togglePin));
+  }
   onBrushEvent(raw: unknown, chart?: echarts.ECharts): void {
     const ev = raw as { parallelAxisId?: string; axisIndex?: number; intervals?: number[][] };
     const d = this.parallelData();

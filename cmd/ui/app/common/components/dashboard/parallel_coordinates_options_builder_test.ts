@@ -15,6 +15,7 @@
 import { ParallelCoordinatesData } from 'app/service/dashboard_models';
 
 import { VIRIDIS_COLOR_STOPS as THEME_VIRIDIS_COLOR_STOPS } from './echarts_theme';
+import { ParallelDataItem } from './parallel_coordinates_interaction';
 import {
   buildParallelAxisId,
   buildParallelCoordinatesOption,
@@ -144,10 +145,10 @@ describe('parallel_coordinates_options_builder', () => {
 
     const unmeasuredOnly = buildParallelCoordinatesOption(data);
     expect(unmeasuredOnly.visualMap).toBeUndefined();
-    const seriesOnly = unmeasuredOnly.series as Array<{ data: unknown[][] }>;
+    const seriesOnly = unmeasuredOnly.series as Array<{ data: ParallelDataItem[] }>;
     expect(seriesOnly).toHaveLength(2);
     expect(seriesOnly[0].data).toEqual([]);
-    expect(seriesOnly[1].data).toEqual([[0.05, null]]);
+    expect(seriesOnly[1].data).toEqual([{ name: '1', value: [0.05, null] }]);
   });
 
   it('handles absent objective with axes present and missing trajectory values', () => {
@@ -162,10 +163,10 @@ describe('parallel_coordinates_options_builder', () => {
     const opt = buildParallelCoordinatesOption(data);
     expect((opt.title as { text?: string }).text).toBe('Study Parameters');
     expect(opt.visualMap).toBeUndefined();
-    const series = opt.series as Array<{ name: string; data: unknown[][] }>;
+    const series = opt.series as Array<{ name: string; data: ParallelDataItem[] }>;
     expect(series).toHaveLength(1);
     expect(series[0].name).toBe('Trials');
-    expect(series[0].data).toEqual([[null, null]]);
+    expect(series[0].data).toEqual([{ name: '1', value: [null, null] }]);
   });
 
   it('renders solid Trials series when no objective is defined', () => {
@@ -180,10 +181,10 @@ describe('parallel_coordinates_options_builder', () => {
 
     const opt = buildParallelCoordinatesOption(data);
     expect(opt.visualMap).toBeUndefined();
-    const series = opt.series as Array<{ name: string; data: unknown[][] }>;
+    const series = opt.series as Array<{ name: string; data: ParallelDataItem[] }>;
     expect(series).toHaveLength(1);
     expect(series[0].name).toBe('Trials');
-    expect(series[0].data).toEqual([[0.05]]);
+    expect(series[0].data).toEqual([{ name: '1', value: [0.05] }]);
   });
 
   it('handles unsorted discrete values, inverted bounds, and non-finite numeric values safely', () => {
@@ -222,10 +223,10 @@ describe('parallel_coordinates_options_builder', () => {
     expect(axes[0]).toMatchObject({ dim: 0, name: 'batch', min: 16, max: 64 });
     expect(axes[1]).toMatchObject({ dim: 1, name: 'inverted', min: 2, max: 10 });
     expect(opt.visualMap).toBeUndefined();
-    const series = opt.series as Array<{ data: unknown[][] }>;
+    const series = opt.series as Array<{ data: ParallelDataItem[] }>;
     expect(series).toHaveLength(2);
     expect(series[0].data).toEqual([]);
-    expect(series[1].data).toEqual([[32, null, null, null]]);
+    expect(series[1].data).toEqual([{ name: '1', value: [32, null, null, null] }]);
   });
 
   it('safely handles nullish trajectory value maps and null JSON fields without throwing', () => {
@@ -253,10 +254,10 @@ describe('parallel_coordinates_options_builder', () => {
 
     const opt = buildParallelCoordinatesOption(data);
     expect(opt.visualMap).toBeUndefined();
-    const series = opt.series as Array<{ data: unknown[][] }>;
+    const series = opt.series as Array<{ data: ParallelDataItem[] }>;
     expect(series).toHaveLength(2);
     expect(series[0].data).toEqual([]);
-    expect(series[1].data).toEqual([[null, null, null]]);
+    expect(series[1].data).toEqual([{ name: '1', value: [null, null, null] }]);
   });
 
   it('returns empty chart option via getEmptyChartOption when data is missing or empty', () => {
@@ -302,25 +303,94 @@ describe('parallel_coordinates_options_builder', () => {
       name: string;
       silent?: boolean;
       lineStyle?: unknown;
-      data: unknown[][];
+      data: ParallelDataItem[];
     }>;
     expect(series.map((s) => s.name)).toEqual([
       'Measured trials',
       'Unmeasured trials',
       'Filtered-out trials',
     ]);
-    expect(series[0].data).toEqual([[0.2, 0.2]]);
-    expect(series[1].data).toEqual([[0.3, null]]);
+    expect(series[0].data).toEqual([{ name: '1', value: [0.2, 0.2] }]);
+    expect(series[1].data).toEqual([{ name: '3', value: [0.3, null] }]);
     expect(series[2]).toMatchObject({
       silent: true,
       lineStyle: { opacity: 0.12, color: '#dadce0' },
-      data: [[0.8, 0.8]],
+      data: [{ name: '2', value: [0.8, 0.8] }],
     });
     expect((opt.visualMap as { seriesIndex?: number[] }).seriesIndex).toEqual([0]);
 
     const none = buildParallelCoordinatesOption(data, undefined, { matchedWids: new Set() });
-    const noneSeries = none.series as Array<{ name: string; data: unknown[][] }>;
+    const noneSeries = none.series as Array<{ name: string; data: ParallelDataItem[] }>;
     expect(noneSeries[0].data).toEqual([]);
     expect(noneSeries[1].data).toHaveLength(3);
+  });
+
+  it('renders distinct silent best, hover, and pin overlay series and omits filtered-out overlays', () => {
+    const data: ParallelCoordinatesData = {
+      axes: [{ parameterId: 'lr', scaleType: 'LINEAR', doubleRange: { minValue: 0, maxValue: 1 } }],
+      objective: { metricId: 'loss', goal: 'MINIMIZE', minValue: 0, maxValue: 1 },
+      trajectories: [
+        {
+          wid: '9007199254740993',
+          state: 'COMPLETED',
+          numericValues: { lr: 0.1 },
+          categoricalValues: {},
+          objectiveValue: 0.1,
+        },
+        {
+          wid: '9007199254740994',
+          state: 'COMPLETED',
+          numericValues: { lr: 0.5 },
+          categoricalValues: {},
+          objectiveValue: 0.5,
+        },
+      ],
+    };
+    const opt = buildParallelCoordinatesOption(data, undefined, {
+      bestRunWid: '9007199254740993',
+      hoveredWid: '9007199254740994',
+      pinnedWid: '9007199254740993',
+    });
+    const byName = new Map(
+      (
+        opt.series as Array<{
+          name: string;
+          z: number;
+          silent?: boolean;
+          lineStyle: { width: number; color: string; shadowBlur?: number };
+          data: ParallelDataItem[];
+        }>
+      ).map((s) => [s.name, s]),
+    );
+    expect(byName.get('Best trial')).toMatchObject({
+      silent: true,
+      z: 3,
+      lineStyle: { width: 2.5, color: '#1e8e3e' },
+      data: [{ name: '9007199254740993', value: [0.1, 0.1] }],
+    });
+    expect(byName.get('Hovered trial')).toMatchObject({
+      silent: true,
+      z: 4,
+      lineStyle: { width: 3, color: '#1a73e8' },
+      data: [{ name: '9007199254740994', value: [0.5, 0.5] }],
+    });
+    expect(byName.get('Pinned trial')).toMatchObject({
+      silent: true,
+      z: 5,
+      lineStyle: { width: 4, color: '#174ea6', shadowBlur: 8 },
+      data: [{ name: '9007199254740993', value: [0.1, 0.1] }],
+    });
+    const filtered = buildParallelCoordinatesOption(data, undefined, {
+      matchedWids: new Set(['9007199254740994']),
+      pinnedWid: '9007199254740993',
+      bestRunWid: '9007199254740993',
+    });
+    const names = (filtered.series as Array<{ name: string }>).map((s) => s.name);
+    expect(names).not.toContain('Pinned trial');
+    expect(names).not.toContain('Best trial');
+    const formatter = (opt.tooltip as { formatter: (p: unknown) => string }).formatter;
+    expect(formatter({ componentType: 'series', name: '9007199254740993' })).toContain(
+      'WID 9007199254740993',
+    );
   });
 });
