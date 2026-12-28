@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 
 from test.e2e.lib.command import run_cmd
@@ -43,14 +44,12 @@ def render_clickhouse_manifest(
     """Renders the lightweight in-KinD ClickHouse Secret, Deployment, and Service YAML."""
     pw_ref = f"{{name: {CLICKHOUSE_SECRET_NAME}, key: {CLICKHOUSE_SECRET_PASSWORD_KEY}}}"
     ports = "[{name: http, containerPort: 8123}, {name: tcp, containerPort: 9000}]"
-    svc_ports = (
-        "[{name: http, port: 8123, targetPort: 8123}, {name: tcp, port: 9000, targetPort: 9000}]"
-    )
+    svc = "[{name: http, port: 8123, targetPort: 8123}, {name: tcp, port: 9000, targetPort: 9000}]"
     probe = "{httpGet: {path: /ping, port: 8123}, initialDelaySeconds: 1, periodSeconds: 2}"
     return (
         f"apiVersion: v1\nkind: Secret\n"
         f"metadata: {{name: {CLICKHOUSE_SECRET_NAME}, namespace: {namespace}}}\n"
-        f'type: Opaque\nstringData: {{{CLICKHOUSE_SECRET_PASSWORD_KEY}: "{password}"}}\n---\n'
+        f"type: Opaque\nstringData: {json.dumps({CLICKHOUSE_SECRET_PASSWORD_KEY: password})}\n---\n"
         f"apiVersion: apps/v1\nkind: Deployment\n"
         f"metadata: {{name: clickhouse, namespace: {namespace}, labels: {{app: clickhouse}}}}\n"
         f"spec:\n  replicas: 1\n  selector: {{matchLabels: {{app: clickhouse}}}}\n"
@@ -60,7 +59,7 @@ def render_clickhouse_manifest(
         f"          env: [{{name: CLICKHOUSE_PASSWORD, valueFrom: {{secretKeyRef: {pw_ref}}}}}]\n"
         f"          ports: {ports}\n          readinessProbe: {probe}\n---\n"
         f"apiVersion: v1\nkind: Service\nmetadata: {{name: clickhouse, namespace: {namespace}}}\n"
-        f"spec:\n  selector: {{app: clickhouse}}\n  ports: {svc_ports}\n"
+        f"spec:\n  selector: {{app: clickhouse}}\n  ports: {svc}\n"
     )
 
 
@@ -73,7 +72,7 @@ def render_study_controller_oidc_secret(
     return (
         f"apiVersion: v1\nkind: Secret\n"
         f"metadata: {{name: {STUDY_CONTROLLER_OIDC_SECRET}, namespace: {namespace}}}\n"
-        f'type: Opaque\nstringData: {{username: "{username}", password: "{password}"}}\n'
+        f"type: Opaque\nstringData: {json.dumps({'username': username, 'password': password})}\n"
     )
 
 

@@ -206,7 +206,7 @@ def profile_release_status(workspace_root: str, profile: str = HPO_PREVIEW_PROFI
         return _PROFILE_STATUS_PREVIEW if profile == HPO_PREVIEW_PROFILE else "stable"
     with open(profile_yaml, encoding="utf-8") as handle:
         for raw_line in handle:
-            line = raw_line.split("#", 1)[0].strip()
+            line = raw_line.split("#", 1)[0].rstrip()
             if line.startswith("status:"):
                 return line.split(":", 1)[1].strip().strip("\"'") or "stable"
     return "stable"

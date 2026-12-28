@@ -37,11 +37,11 @@ class TestHpoDeployer(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_render_manifests_and_profile_values(self) -> None:
-        ch, key = hd.render_clickhouse_manifest(), hd.CLICKHOUSE_SECRET_PASSWORD_KEY
+        ch, key = hd.render_clickhouse_manifest(password='p"w'), hd.CLICKHOUSE_SECRET_PASSWORD_KEY
         ch_tokens = (
             hd.CLICKHOUSE_IMAGE,
             hd.CLICKHOUSE_SECRET_NAME,
-            f"{key}:",
+            f'"{key}": "p\\"w"',
             "/ping",
             "8123",
             "9000",
@@ -49,8 +49,8 @@ class TestHpoDeployer(unittest.TestCase):
         self.assertTrue(all(t in ch for t in ch_tokens), ch)
         self.assertIn(f"key: {key}", ch)
 
-        secret = hd.render_study_controller_oidc_secret()
-        sec_tokens = ("study-controller-oidc", '"study-controller@xmc.local"', '"password123"')
+        secret = hd.render_study_controller_oidc_secret(password='s"p')
+        sec_tokens = ("study-controller-oidc", '"study-controller@xmc.local"', '"s\\"p"')
         self.assertTrue(all(t in secret for t in sec_tokens), secret)
 
         vals = hd.render_hpo_profile_values()

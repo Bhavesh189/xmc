@@ -306,7 +306,7 @@ class TestParseArgs(unittest.TestCase):
             os.makedirs(pdir)
             pyaml = os.path.join(pdir, "profile.yaml")
             with open(pyaml, "w", encoding="utf-8") as f:
-                f.write("name: stable-2026b\nstatus: preview\n")
+                f.write("name: stable-2026b\nmeta:\n  status: stable\nstatus: preview\n")
             self.assertEqual(profile_release_status(tmp, "stable-2026b"), "preview")
             blocked = E2EConfig("p", "i", "c", "kind", tmp, "/s", hpo=True)
             with self.assertRaisesRegex(ValueError, "--allow-preview-profile"):
