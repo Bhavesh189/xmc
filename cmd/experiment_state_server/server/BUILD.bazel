@@ -64,6 +64,7 @@ go_library(
         "//cmd/experiment_state_server/config",
         "//cmd/experiment_state_server/resumption",
         "//cmd/experiment_state_server/retentionsweep",
+        "//cmd/experiment_state_server/studysweep",
         "//cmd/experiment_state_server/toollibs",
         "//internal/auth",
         "//internal/common/health",

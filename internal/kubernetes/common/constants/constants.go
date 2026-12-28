@@ -154,6 +154,9 @@ const (
 	// RedisStudyReconcileStream is the name of the Redis stream carrying study reconcile ticks
 	// from the Experiment State Server to the Study Controller.
 	RedisStudyReconcileStream = "xmc-study-reconcile-stream"
+	// StudyReconcileLockKeyPrefix is the Redis key prefix for per-study reconcile lease locks
+	// shared by the Study Controller and the ESS study liveness sweeper.
+	StudyReconcileLockKeyPrefix = "xmc:study-reconcile-lock:"
 	// RedisStudyControllerGroup is the name of the Redis consumer group for Study Controller workers.
 	RedisStudyControllerGroup = "study-controller-group"
 	// RedisStudyReconcileDLQ is the name of the Redis dead-letter stream for study reconcile ticks.

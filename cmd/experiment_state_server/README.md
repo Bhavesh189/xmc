@@ -12,6 +12,7 @@ The **Experiment State Server (ESS)** is the central control plane service in XM
 - **Hyperparameter Optimization Studies**: Validates and persists `STUDY` experiments with their study definition, and pins the components a study requires (see [STUDY Experiments](#study-experiments)).
 - **Paused Task Resumption (`resumption/`)**: When `XMC_PAUSE_SCHEDULING_ENABLED` is enabled, runs a background consumer on `xmc-scheduling-resume-stream` (`ess-group`) that claims resumption triggers from the Health Service, fences concurrent workers via `PauseSchedulingState.ResumptionWorkerId`, filters obsolete/terminal tasks, and replays buffered `PausedTasks` back to `xmc-tasks-stream` with backlog throttling.
 - **Expired Row Sweeping (`retentionsweep/`)**: Every replica calls `storage.ExpiredRowStore.DeleteExpiredRows` at startup and then every 12 hours to delete expired status messages, status history, processed paused tasks, and CLI login codes. On PostgreSQL an advisory lock lets only one replica sweep at a time; on Cloud Spanner the call is a no-op because `ROW DELETION POLICY` deletes these rows (see [Expired Rows](../../internal/storage/README.md#expired-rows-expiredrowstore)).
+- **Study Liveness Sweeping (`studysweep/`)**: Every replica runs a periodic background sweeper (default every `15s`) that queries `ListStaleStudies` for `STUDY` experiments that are `ACTIVE` or have `study_finalization_pending = true` with `COALESCE(LastReconcileTime, CreateTime) < now - 30s`, skips studies whose `xmc:study-reconcile-lock:{xid}` Redis lease is held, and enqueues a deduplicated `delay == 0` recovery tick onto the Study Controller's delayed reconcile queue (see [Study Liveness Sweeper](#study-liveness-sweeper)).
 - **Authentication & Authorization**: Integrates OAuth2/OIDC token verification and Google Cloud IAM validation (`auth_dev.go` / `auth_prod.go`).
 
 ---
@@ -25,6 +26,7 @@ cmd/experiment_state_server/
 ├── health.go                   # Health check probe handlers (liveness and readiness)
 ├── resumption/                 # Pause scheduling resumption stream consumer, worker, and task filter
 ├── retentionsweep/             # Periodic expired-row sweeper (storage.ExpiredRowStore)
+├── studysweep/                 # Periodic study liveness sweeper for stale STUDY experiments
 ├── server/                     # gRPC API handler implementations
 │   ├── getexperiment.go        # Fetch single experiment handler
 │   ├── getexperimentstatus.go  # Fetch experiment status handler
@@ -277,6 +279,27 @@ reconcile timestamp in the storage-only `Experiments.LastReconcileTime` column:
 - **Monotonic storage-only write**: Advances `Experiments.LastReconcileTime` strictly monotonically
   to `time.Now().UTC()` (older timestamps never overwrite newer ones across lease loss) without
   modifying `Experiments.UpdateTime` or `ExperimentStatus.update_time`.
+
+#### Study Liveness Sweeper
+
+Every ESS replica runs a background study liveness sweeper ([`studysweep/sweeper.go`](studysweep/sweeper.go))
+wired in [`server/prod.go`](server/prod.go) reusing `studyReconcilePublisher.Client` (no-op when the
+publisher is `nil`):
+
+- **Stale-study query**: Every `15s`, queries `ExperimentStore.ListStaleStudies` with
+  `cutoff = now - 30s` (strict `<`), matching `STUDY` experiments where
+  `active_state = ACTIVE OR study_finalization_pending = true` and
+  `COALESCE(LastReconcileTime, CreateTime) < cutoff` in deterministic keyset-paginated batches.
+- **Lock-aware skip**: Checks `EXISTS xmc:study-reconcile-lock:{xid}` before enqueueing; if held,
+  records `locked` and skips enqueue so `30s–60s` slow reconciles do not trigger noisy `contended`
+  ticks, while pod crashes recover on the first sweep after the `70s` lease expires.
+- **Deduplicated delayed enqueue**: Enqueues `StudyReconcilePayload{Experiment: "experiments/{xid}"}`
+  via `DelayedPublisherClient.AddDelayedMessage(..., 0, strconv.FormatInt(xid, 10))`. First-wins
+  deduplication on `dedup:{xid}` preserves in-flight `75s` `PostponeDelayedMessage` retries and
+  deduplicates concurrent ESS replicas without leader election; `xmc-study-controller`'s
+  `DelayedPromoter` promotes the `delay == 0` entry within `1s`.
+- **Prometheus metrics**: Exports `xmc_ess_study_liveness_sweeps_total{status="ok"|"error"}` and
+  `xmc_ess_study_liveness_studies_total{outcome="enqueued"|"deduplicated"|"locked"|"error"}`.
 
 #### Rejecting Manual Study Trial Restarts
 

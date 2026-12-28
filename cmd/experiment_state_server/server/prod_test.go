@@ -224,7 +224,7 @@ func TestNewGRPCAuthorizer_Secretless(t *testing.T) {
 
 func TestStartBackgroundWorkers_StartsExpiredRowSweeper(t *testing.T) {
 	t.Parallel()
-	cleanups, err := startBackgroundWorkers(t.Context(), &config.Config{}, nil, &storage.MockStorage{})
+	cleanups, err := startBackgroundWorkers(t.Context(), &config.Config{}, nil, &storage.MockStorage{}, nil)
 	if err != nil {
 		t.Fatalf("startBackgroundWorkers() unexpected error: %v", err)
 	}
@@ -248,6 +248,36 @@ func TestProdServer_HealthCheckers(t *testing.T) {
 		}
 		if ps.Storage() != nil {
 			t.Errorf("Storage() on nil ProdServer = %v, want nil", ps.Storage())
+		}
+	})
+}
+
+func TestStartBackgroundWorkers_StudyLivenessSweeper(t *testing.T) {
+	t.Parallel()
+
+	t.Run("nil publisher skips study sweeper", func(t *testing.T) {
+		t.Parallel()
+		cleanups, err := startBackgroundWorkers(t.Context(), &config.Config{}, nil, &storage.MockStorage{}, nil)
+		if err != nil {
+			t.Fatalf("startBackgroundWorkers(nil publisher) error = %v", err)
+		}
+		defer func() { _ = runCleanups(cleanups) }()
+		if len(cleanups) != 1 {
+			t.Errorf("cleanups len = %d, want 1 (retentionsweep only)", len(cleanups))
+		}
+	})
+
+	t.Run("non-nil publisher starts study sweeper", func(t *testing.T) {
+		t.Parallel()
+		pub, pubCleanup := initStudyReconcilePublisher(&config.Config{RedisAddr: "127.0.0.1:0"})
+		defer func() { _ = pubCleanup() }()
+		cleanups, err := startBackgroundWorkers(t.Context(), &config.Config{}, nil, &storage.MockStorage{}, pub)
+		if err != nil {
+			t.Fatalf("startBackgroundWorkers(with publisher) error = %v", err)
+		}
+		defer func() { _ = runCleanups(cleanups) }()
+		if len(cleanups) != 2 {
+			t.Errorf("cleanups len = %d, want 2 (retentionsweep + studysweep)", len(cleanups))
 		}
 	})
 }
