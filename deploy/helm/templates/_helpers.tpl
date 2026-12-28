@@ -758,6 +758,35 @@ are not mistaken for enabled flags.
 {{- end -}}
 
 {{/*
+Validates in-cluster Redis secret configuration outside development environments.
+When redis.inCluster.enabled is true and isDevEnvironment is not enabled, refuses to render
+with an empty, whitespace-only, or known placeholder/default redisPassword so production
+deployments cannot silently launch in-cluster Redis with a publicly committed credential.
+*/}}
+{{- define "xmanager-cloud.validateRedisInCluster" -}}
+{{- if and (eq (include "xmanager-cloud.redisInClusterEnabled" .) "true") (ne (include "xmanager-cloud.authFlagEnabled" .Values.isDevEnvironment) "true") -}}
+{{- $pw := "" -}}
+{{- if and (hasKey .Values "redisPassword") (not (kindIs "invalid" .Values.redisPassword)) -}}
+{{- $pw = toString .Values.redisPassword | trim -}}
+{{- end -}}
+{{- if or (eq $pw "") (eq $pw "YOUR_REDIS_PASSWORD") (eq $pw "default-redis-password-12345") -}}
+{{- fail "redisPassword must be set to a non-default secret when redis.inCluster.enabled is true outside development environments (isDevEnvironment=false)" -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Pod template checksum annotation for Secret/redis-secret when in-cluster Redis is enabled.
+Emitted only when redis.inCluster.enabled is true so rotating redisPassword rolls both
+Deployment/redis and core-plane Redis clients without changing Memorystore deployments.
+*/}}
+{{- define "xmanager-cloud.redisSecretChecksumAnnotation" -}}
+{{- if eq (include "xmanager-cloud.redisInClusterEnabled" .) "true" -}}
+checksum/redis-secret: {{ include (print $.Template.BasePath "/ess/redis.yaml") . | sha256sum }}
+{{- end -}}
+{{- end -}}
+
+{{/*
 Resolves the Redis address for XMC services:
 - When redis.inCluster.enabled is true, returns redis-service.<Release.Namespace>.svc.cluster.local:6379.
 - Otherwise returns .Values.redisAddr (defaulting to "" when unset).

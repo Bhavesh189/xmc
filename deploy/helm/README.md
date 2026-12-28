@@ -341,10 +341,12 @@ By default, the chart uses `cert-manager` (`certs.type: "gts"` and `certs.valida
 
 ### In-Cluster Redis Fallback (`redis.inCluster.enabled`)
 
-When deploying onto a GKE cluster on a VPC without Private Service Access peering to Cloud Memorystore (for example, an Autopilot host cluster on the `default` VPC), set `redis.inCluster.enabled: true` (wired automatically by CTK v2 when `deploy_redis: false`):
+When deploying onto a GKE cluster on a VPC without Private Service Access peering to Cloud Memorystore (for example, an Autopilot host cluster on the `default` VPC), set `redis.inCluster.enabled: true` (wired automatically by CTK v2 when `deploy_redis: false`) and supply a strong, non-default `redisPassword`:
 
-- Renders `Deployment/redis` (pinned `redis:6-alpine`, Autopilot-compatible resources, non-root `999:999`, `readOnlyRootFilesystem: true`, `tcpSocket` probes) and `Service/redis-service` (`ClusterIP:6379`) in `.Release.Namespace`.
-- Authenticates `redis-server` with `Secret/redis-secret` (`redis-password`).
+- Renders `Deployment/redis` (digest-pinned `redis:6.2.24-alpine`, `Recreate` rollout strategy, `--save ""` / `--appendonly no` ephemeral mode, bounded `emptyDir` volumes, Autopilot-compatible resources, non-root `999:999`, `readOnlyRootFilesystem: true`, `tcpSocket` probes), `Service/redis-service` (`ClusterIP:6379`), and `NetworkPolicy/redis-network-policy` in `.Release.Namespace`.
+- Fails closed outside development environments (`isDevEnvironment: false`) if `redisPassword` is empty, whitespace-only, or left at a known default/placeholder (`YOUR_REDIS_PASSWORD` or `default-redis-password-12345`).
+- Authenticates `redis-server` with `Secret/redis-secret` (`redis-password`) and attaches a `checksum/redis-secret` pod annotation on `Deployment/redis`, `experiment-state-server-deployment`, `actuator-deployment`, and `health-service-deployment` so rotating `redisPassword` rolls both server and core-plane clients together.
+- Restricts `NetworkPolicy/redis-network-policy` ingress on TCP `6379` to same-namespace Redis clients (`experiment-state-server`, `actuator`, `health-service`, `xmc-study-controller`, and pods labeled `xmc.google.com/redis-client: "true"`) and denies all egress from the Redis pod.
 - Routes `ess-config`, `actuator-config`, `health-config`, and `xmc-bridge-config` (`REDIS_ADDR`) to `redis-service.<Release.Namespace>.svc.cluster.local:6379`.
 
 ### Gateway TLS (`certs.type`)

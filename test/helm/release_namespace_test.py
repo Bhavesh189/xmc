@@ -87,6 +87,7 @@ CONDITIONAL_RENDER_MATRIX: tuple[tuple[str, dict[str, str]], ...] = (
         {
             **ENABLE_ALL_VALUES,
             "redis.inCluster.enabled": "true",
+            "redisPassword": "test-redis-password",
         },
     ),
 )

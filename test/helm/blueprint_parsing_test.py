@@ -117,9 +117,12 @@ class BlueprintParsingTest(unittest.TestCase):
         """Verifies CTK v2 blueprint enables redis.inCluster when deploy_redis is false."""
         with open(find_repo_file(BLUEPRINT_PATH), encoding="utf-8") as blueprint_file:
             blueprint = blueprint_file.read()
+        with open(find_repo_file(DEPLOYMENT_TEMPLATE_PATH), encoding="utf-8") as template_file:
+            template = template_file.read()
 
         set_values = parse_set_values(extract_module_block(blueprint, "xmc_app_helm"))
         self.assertRegex(blueprint, re.compile(r'^  redis_password:\s*""', re.MULTILINE))
+        self.assertRegex(template, re.compile(r'^  redis_password:\s*""', re.MULTILINE))
         self.assertEqual("$(!vars.deploy_redis)", set_values.get("redis.inCluster.enabled"))
         self.assertIn("vars.deploy_redis ?", set_values.get("redisAddr", ""))
         self.assertIn("vars.deploy_redis ?", set_values.get("redisPassword", ""))

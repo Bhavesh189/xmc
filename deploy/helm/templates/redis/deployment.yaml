@@ -13,6 +13,7 @@
 # limitations under the License.
 
 {{- if eq (include "xmanager-cloud.redisInClusterEnabled" .) "true" }}
+{{- include "xmanager-cloud.validateRedisInCluster" . }}
 {{- $redis := ternary .Values.redis (dict) (kindIs "map" .Values.redis) }}
 {{- $inCluster := ternary $redis.inCluster (dict) (and (hasKey $redis "inCluster") (kindIs "map" $redis.inCluster)) }}
 {{- $resources := ternary $inCluster.resources (dict) (and (hasKey $inCluster "resources") (kindIs "map" $inCluster.resources)) }}
@@ -29,11 +30,15 @@ metadata:
     app.kubernetes.io/part-of: xmanager-cloud
 spec:
   replicas: 1
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app: redis
   template:
     metadata:
+      annotations:
+        checksum/redis-secret: {{ include (print $.Template.BasePath "/ess/redis.yaml") . | sha256sum }}
       labels:
         app: redis
         app.kubernetes.io/name: redis
@@ -49,12 +54,16 @@ spec:
           type: RuntimeDefault
       containers:
       - name: redis
-        image: {{ $inCluster.image | default "redis:6-alpine" | quote }}
+        image: {{ $inCluster.image | default "redis:6.2.24-alpine@sha256:3f9c6e23ed6bea3b41d0ef709fc164c1a0b7c00d5a21a60e0e9c33ada5496881" | quote }}
         imagePullPolicy: IfNotPresent
         command:
         - redis-server
         - --requirepass
         - $(REDIS_PASSWORD)
+        - --save
+        - ""
+        - --appendonly
+        - "no"
         env:
         - name: REDIS_PASSWORD
           valueFrom:
@@ -98,7 +107,9 @@ spec:
           mountPath: /tmp
       volumes:
       - name: data
-        emptyDir: {}
+        emptyDir:
+          sizeLimit: 64Mi
       - name: tmp
-        emptyDir: {}
+        emptyDir:
+          sizeLimit: 64Mi
 {{- end }}
