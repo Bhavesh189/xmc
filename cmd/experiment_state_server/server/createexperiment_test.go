@@ -393,6 +393,9 @@ func TestCreateExperiment_StudyConfig(t *testing.T) {
 	multiObjective := prototest.Modify(experimenttest.StudyConfig(), func(cfg *msgpb.StudyConfig) {
 		cfg.Metrics = append(cfg.Metrics, &msgpb.MetricSpec{MetricId: "loss", Goal: msgpb.MetricSpec_MINIMIZE})
 	})
+	invalidMetricID := prototest.Modify(experimenttest.StudyConfig(), func(cfg *msgpb.StudyConfig) {
+		cfg.Metrics[0].MetricId = "eval loss"
+	})
 	tests := []struct {
 		name        string
 		expType     msgpb.Experiment_ExperimentType
@@ -402,6 +405,7 @@ func TestCreateExperiment_StudyConfig(t *testing.T) {
 		{name: "study with config is persisted", expType: msgpb.Experiment_STUDY, studyConfig: experimenttest.StudyConfig(), wantCode: codes.OK},
 		{name: "study without config", expType: msgpb.Experiment_STUDY, wantCode: codes.InvalidArgument},
 		{name: "multi-objective study", expType: msgpb.Experiment_STUDY, studyConfig: multiObjective, wantCode: codes.InvalidArgument},
+		{name: "study with uningestible metric_id", expType: msgpb.Experiment_STUDY, studyConfig: invalidMetricID, wantCode: codes.InvalidArgument},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
