@@ -22,6 +22,7 @@ go_library(
         "auth.go",
         "authentication.go",
         "authorization.go",
+        "config.go",
         "membership_query.go",
         "principal.go",
         "test_utils.go",
@@ -51,6 +52,7 @@ go_test(
         "auth_test.go",
         "authentication_test.go",
         "authorization_test.go",
+        "config_test.go",
         "membership_query_test.go",
         "principal_test.go",
         "test_utils_test.go",
@@ -58,6 +60,7 @@ go_test(
     embed = [":auth"],
     deps = [
         "//api/protos/xid:messages_go_proto",
+        "//internal/logging",
         "//pkg/auth/jwks",
         "//pkg/auth/jwks/jwkstest",
         "//pkg/auth/oauth2",

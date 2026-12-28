@@ -149,8 +149,8 @@ func TestLoadConfig_AuthSettings(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			clearDBEnv(t)
-			t.Setenv("IAP_EXPECTED_ISSUER", tc.iap)
-			t.Setenv("OIDC_ISSUER_URL", tc.oidc)
+			t.Setenv(auth.EnvIAPExpectedIssuer, tc.iap)
+			t.Setenv(auth.EnvOIDCIssuerURL, tc.oidc)
 			t.Setenv("health_jwks_url", tc.jwks)
 			loadJWKSConfig()
 			got, err := LoadConfig()

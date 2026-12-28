@@ -152,24 +152,3 @@ func TestAuthorizer_ConfigureJWKSValidator(t *testing.T) {
 		})
 	}
 }
-
-func TestResolveIAPIssuer(t *testing.T) {
-	tests := []struct {
-		name       string
-		configured string
-		oidcIssuer string
-		want       string
-	}{
-		{name: "both empty defaults to IAP", want: DefaultIAPIssuer},
-		{name: "falls back to OIDC issuer", oidcIssuer: "https://dex.example.com/dex", want: "https://dex.example.com/dex"},
-		{name: "uses configured issuer", configured: "https://iap.example.com", want: "https://iap.example.com"},
-		{name: "configured overrides OIDC issuer", configured: "https://iap.example.com", oidcIssuer: "https://dex.example.com/dex", want: "https://iap.example.com"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := ResolveIAPIssuer(tt.configured, tt.oidcIssuer); got != tt.want {
-				t.Errorf("ResolveIAPIssuer(%q, %q) = %q, want %q", tt.configured, tt.oidcIssuer, got, tt.want)
-			}
-		})
-	}
-}

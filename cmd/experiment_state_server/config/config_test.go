@@ -15,9 +15,12 @@
 package config
 
 import (
+	"log/slog"
 	"os"
 	"strings"
 	"testing"
+
+	"xmanager_cloud/internal/auth"
 )
 
 func TestConfig_RegisterConfigs(t *testing.T) {
@@ -122,6 +125,48 @@ func TestValidate(t *testing.T) {
 			}
 			if !strings.Contains(err.Error(), tc.wantErrMsg) {
 				t.Errorf("validate() error = %q, want substring %q", err.Error(), tc.wantErrMsg)
+			}
+		})
+	}
+}
+
+func TestLoad_IAPIssuer(t *testing.T) {
+	tests := []struct {
+		name    string
+		iapEnv  string
+		oidcEnv string
+		want    string
+	}{
+		{
+			name:    "defaults to IAP issuer and ignores OIDC_ISSUER_URL",
+			oidcEnv: "https://oidc.example.com/dex",
+			want:    auth.DefaultIAPIssuer,
+		},
+		{
+			name:    "uses IAP_EXPECTED_ISSUER when set",
+			iapEnv:  "https://iap.example.com",
+			oidcEnv: "https://oidc.example.com/dex",
+			want:    "https://iap.example.com",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			origCfg := cfg
+			origLogger := slog.Default()
+			t.Cleanup(func() {
+				cfg = origCfg
+				slog.SetDefault(origLogger)
+			})
+
+			cfg = Config{RedisAddr: "redis:6379"}
+			t.Setenv("IAP_EXPECTED_HTTP_AUDIENCE", "http-aud")
+			t.Setenv("IAP_EXPECTED_GRPC_AUDIENCE", "grpc-aud")
+			t.Setenv(auth.EnvIAPExpectedIssuer, tc.iapEnv)
+			t.Setenv(auth.EnvOIDCIssuerURL, tc.oidcEnv)
+
+			if got := Load().IAPIssuer; got != tc.want {
+				t.Errorf("Load().IAPIssuer = %q, want %q", got, tc.want)
 			}
 		})
 	}
