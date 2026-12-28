@@ -300,7 +300,8 @@ Variables intended for direct consumption by training scripts, profilers, or use
 | `XMC_EXECUTION_ID` | Actuator | Execution attempt index (`eid`). Tagged on emitted metrics. |
 | `XMC_JOB_NAME` | Actuator | Replicated job name (e.g. `worker`). Used for replica/role identification. |
 | `XMC_JOB_INDEX` | Actuator | Replicated job index (0-based task rank within the job). Used as a distributed rank fallback. |
-| `XMC_EXPERIMENT_ID` | Actuator | Parent experiment ID (`xid`). *(Note: the `xmc` Python SDK expects `XMC_XID` rather than `XMC_EXPERIMENT_ID`, so `XMC_XID` must be set explicitly on the work unit when using the SDK; see [Metrics & Observability §1.1](../flows/metrics_and_observability.md#11-emission--the-sdk).)* |
+| `XMC_EXPERIMENT_ID` | Actuator | Parent experiment ID (`xid`), sourced from `xmc.google.com/experiment-id`. |
+| `XMC_XID` | Actuator | Parent experiment ID (`xid`) for the `xmc` Python SDK, sourced from `xmc.google.com/experiment-id`. Any user-supplied `XMC_XID` entry in the container spec is stripped so the platform-injected value always takes precedence without duplicates. `XMC_GATEWAY_URL` remains user-supplied on work units and study trial templates; see [Metrics & Observability §1.1](../flows/metrics_and_observability.md#11-emission--the-sdk). |
 
 #### Internal and platform variables
 
