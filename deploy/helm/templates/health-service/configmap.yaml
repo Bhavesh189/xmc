@@ -27,7 +27,7 @@ data:
   {{- if .Values.logMonitorDeployment.enabled }}
   health_log_monitor_url: "http://log-monitor-service:8080"
   {{- end }}
-  health_redis_addr: {{ .Values.redisAddr | quote }}
+  health_redis_addr: {{ include "xmanager-cloud.redisAddr" . | quote }}
   health_observability_url: {{ .Values.healthService.observabilityUrl | quote }}
   health_app_version: {{ .Values.imageTag | quote }}
   health_status_cache_ttl: {{ .Values.healthService.cacheTTL | quote }}

@@ -14,6 +14,7 @@
 
 """Hermetic unit tests for blueprint module extraction and set_values parsing."""
 
+import importlib.util
 import re
 import unittest
 
@@ -112,6 +113,40 @@ class BlueprintParsingTest(unittest.TestCase):
                 self.assertRegex(blueprint, re.compile(var_pattern, re.MULTILINE))
                 self.assertRegex(template, re.compile(var_pattern, re.MULTILINE))
                 self.assertEqual(var_ref, set_values.get(helm_key))
+
+    def test_blueprint_wires_in_cluster_redis_fallback(self) -> None:
+        """Verifies CTK v2 blueprint quotes ternary expressions and wires Redis settings."""
+        with open(find_repo_file(BLUEPRINT_PATH), encoding="utf-8") as blueprint_file:
+            blueprint = blueprint_file.read()
+        with open(find_repo_file(DEPLOYMENT_TEMPLATE_PATH), encoding="utf-8") as template_file:
+            template = template_file.read()
+
+        if importlib.util.find_spec("yaml") is not None:
+            import yaml
+
+            self.assertIsInstance(yaml.safe_load(blueprint), dict)
+
+        set_values = parse_set_values(extract_module_block(blueprint, "xmc_app_helm"))
+        self.assertRegex(blueprint, re.compile(r"^  redis_in_cluster:\s*true\b", re.MULTILINE))
+        self.assertRegex(blueprint, re.compile(r'^  redis_addr:\s*""', re.MULTILINE))
+        self.assertRegex(blueprint, re.compile(r'^  redis_password:\s*""', re.MULTILINE))
+        self.assertRegex(template, re.compile(r'^  redis_password:\s*""', re.MULTILINE))
+        self.assertRegex(
+            blueprint,
+            re.compile(r"value:\s*'[^']*vars\.deploy_redis[^']*'", re.MULTILINE),
+        )
+        self.assertEqual(
+            "$(!vars.deploy_redis && vars.redis_in_cluster)",
+            set_values.get("redis.inCluster.enabled"),
+        )
+        self.assertEqual(
+            '$(vars.deploy_redis ? format("%s:%s", redis.redis_host, redis.redis_port) : vars.redis_addr)',
+            set_values.get("redisAddr"),
+        )
+        self.assertEqual(
+            r'$(vars.deploy_redis ? redis.auth_string : replace(replace(vars.redis_password, "\\", "\\\\"), ",", "\\,"))',
+            set_values.get("redisPassword"),
+        )
 
 
 if __name__ == "__main__":

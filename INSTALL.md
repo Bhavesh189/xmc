@@ -444,7 +444,7 @@ For direct control over your infrastructure:
    - GKE cluster with Workload Identity enabled.
    - Cloud Storage FUSE CSI driver add-on enabled on the GKE cluster (required for GCS volumes).
    - Database backend: Cloud Spanner database instance (default) or a network-reachable Strictly-BYO PostgreSQL 16+ server with pre-created `ess` and `xid` databases (see [Strictly-BYO PostgreSQL Setup & Operations (GKE)](#strictly-byo-postgresql-setup--operations-gke)).
-   - Memorystore Redis cache.
+   - Memorystore Redis cache (or enable the in-cluster Redis fallback via `redis.inCluster.enabled: true` with a strong `redisPassword` for VPC-isolated clusters).
 2. **Deploy Helm Release**: Point your local kubeconfig context to the cluster and deploy the application chart:
    ```bash
    helm upgrade --install xmc ./deploy/helm -n xmc --create-namespace -f my-values.yaml
@@ -751,8 +751,11 @@ Supply these parameters in your Cluster Toolkit overrides file (`xmanager-cloud-
 | `health_scheduling_resume_batch_size` | No | `100` | Number of paused tasks replayed per batch from the database (Cloud Spanner or PostgreSQL) during unpause resumption |
 | `health_scheduling_resume_max_backlog` | No | `500` | Maximum unprocessed tasks in `xmc-tasks-stream` before resumption worker pauses replay |
 | `use_redis_queue` | No | `true` | Uses Memorystore Redis for internal queues when true |
-| `deploy_redis` | No | `true` | Provisions Memorystore Redis instance when true |
+| `deploy_redis` | No | `true` | Provisions Memorystore Redis instance when `true`; when `false`, skips Memorystore and enables the in-cluster Redis fallback (`redis.inCluster.enabled: true` -> `redis-service.<namespace>.svc.cluster.local:6379`) by default unless `redis_in_cluster: false` is set. (Note: `xmanager-cloud.yaml` itself still creates its VPC and Private Service Access peering; use `deploy_redis: false` when deploying XMC onto a host cluster on a different VPC such as `default`, or when supplying an external Redis via `redis_in_cluster: false` + `redis_addr`.) |
 | `redis_region` | No | - | Memorystore Redis region (defaults to region above) |
+| `redis_in_cluster` | No | `true` | Enables the in-cluster Redis fallback when `deploy_redis: false` (set `false` alongside `redis_addr` to use a BYO external Redis) |
+| `redis_addr` | No | `""` | External Redis `host:port` passed to Helm `redisAddr` when `deploy_redis: false` and `redis_in_cluster: false` |
+| `redis_password` | Conditional | `""` | Non-default password for in-cluster or external Redis (`Secret/redis-secret`) required when `deploy_redis: false` outside dev (`isDevEnvironment: false`; Helm: `redisPassword`, >= 16 characters with no control characters when `redis_in_cluster: true`; rotating `redis_password` requires manually restarting `xmc-study-controller` in `xmc-cmp-hpo`) |
 | `database_backend` | No | `"spanner"` | Primary database backend (`"spanner"` or `"postgres"`; Helm: `database.backend`) |
 | `postgres_host` | Conditional | `""` | Strictly-BYO PostgreSQL 16+ hostname or IP reachable from GKE (required when `database_backend: "postgres"`; Helm: `database.postgres.host`) |
 | `postgres_port` | No | `5432` | PostgreSQL server port (Helm: `database.postgres.port`) |

@@ -745,3 +745,74 @@ XMC_CLUSTER_LOCATION: {{ $clusterLocation | default "local" | quote }}
 {{- join "\n" $lines -}}
 {{- end -}}
 {{- end -}}
+
+{{/*
+Reports whether the in-cluster Redis fallback is enabled (redis.inCluster.enabled).
+Renders "true" when enabled and nothing otherwise, so string overrides such as "false"
+are not mistaken for enabled flags.
+*/}}
+{{- define "xmanager-cloud.redisInClusterEnabled" -}}
+{{- $redis := ternary .Values.redis (dict) (kindIs "map" .Values.redis) -}}
+{{- $inCluster := ternary $redis.inCluster (dict) (and (hasKey $redis "inCluster") (kindIs "map" $redis.inCluster)) -}}
+{{- if and (hasKey $inCluster "enabled") (eq (include "xmanager-cloud.authFlagEnabled" $inCluster.enabled) "true") -}}true{{- end -}}
+{{- end -}}
+
+{{/*
+Validates in-cluster Redis configuration when redis.inCluster.enabled is true:
+- Always enforces a safe positive Redis memory size for redis.inCluster.maxmemory so
+  arbitrary strings cannot inject shell or redis.conf directives into init-redis-config.
+- Outside development environments (isDevEnvironment=false), refuses to render with an
+  empty, whitespace-only, short, control-character, or known placeholder/default
+  redisPassword so production deployments cannot silently launch in-cluster Redis with
+  a weak or publicly committed credential.
+*/}}
+{{- define "xmanager-cloud.validateRedisInCluster" -}}
+{{- if eq (include "xmanager-cloud.redisInClusterEnabled" .) "true" -}}
+{{- $redis := ternary .Values.redis (dict) (kindIs "map" .Values.redis) -}}
+{{- $inCluster := ternary $redis.inCluster (dict) (and (hasKey $redis "inCluster") (kindIs "map" $redis.inCluster)) -}}
+{{- if and (hasKey $inCluster "maxmemory") (not (kindIs "invalid" $inCluster.maxmemory)) (ne (toString $inCluster.maxmemory) "") -}}
+{{- $maxmemory := toString $inCluster.maxmemory -}}
+{{- if not (regexMatch "^[1-9][0-9]*([bB]|[kKmMgG][bB]?)?$" $maxmemory) -}}
+{{- fail "redis.inCluster.maxmemory must be a positive Redis memory size (for example 384mb or 1gb)" -}}
+{{- end -}}
+{{- end -}}
+{{- if ne (include "xmanager-cloud.authFlagEnabled" .Values.isDevEnvironment) "true" -}}
+{{- $pw := "" -}}
+{{- if and (hasKey .Values "redisPassword") (not (kindIs "invalid" .Values.redisPassword)) -}}
+{{- $pw = toString .Values.redisPassword -}}
+{{- end -}}
+{{- $trimmed := trim $pw -}}
+{{- $lower := lower $trimmed -}}
+{{- if regexMatch "[\\x00-\\x1f\\x7f]" $pw -}}
+{{- fail "redisPassword must not contain control characters or newlines when redis.inCluster.enabled is true outside development environments (isDevEnvironment=false)" -}}
+{{- end -}}
+{{- if or (eq $trimmed "") (eq $lower "null") (eq $lower "your_redis_password") (eq $lower "default-redis-password-12345") (lt (len $trimmed) 16) -}}
+{{- fail "redisPassword must be a non-default secret of at least 16 characters when redis.inCluster.enabled is true outside development environments (isDevEnvironment=false)" -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Pod template checksum annotation for Secret/redis-secret when in-cluster Redis is enabled.
+Emitted only when redis.inCluster.enabled is true so rotating redisPassword rolls both
+Deployment/redis and core-plane Redis clients without changing Memorystore deployments.
+*/}}
+{{- define "xmanager-cloud.redisSecretChecksumAnnotation" -}}
+{{- if eq (include "xmanager-cloud.redisInClusterEnabled" .) "true" -}}
+checksum/redis-secret: {{ include (print $.Template.BasePath "/ess/redis.yaml") . | sha256sum }}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Resolves the Redis address for XMC services:
+- When redis.inCluster.enabled is true, returns redis-service.<Release.Namespace>.svc.cluster.local:6379.
+- Otherwise returns .Values.redisAddr (defaulting to "" when unset).
+*/}}
+{{- define "xmanager-cloud.redisAddr" -}}
+{{- if eq (include "xmanager-cloud.redisInClusterEnabled" .) "true" -}}
+{{- printf "redis-service.%s.svc.cluster.local:6379" (.Release.Namespace | default "xmc") -}}
+{{- else -}}
+{{- .Values.redisAddr | default "" -}}
+{{- end -}}
+{{- end -}}
