@@ -113,6 +113,16 @@ class BlueprintParsingTest(unittest.TestCase):
                 self.assertRegex(template, re.compile(var_pattern, re.MULTILINE))
                 self.assertEqual(var_ref, set_values.get(helm_key))
 
+    def test_blueprint_wires_in_cluster_redis_fallback(self) -> None:
+        """Verifies CTK v2 blueprint enables redis.inCluster when deploy_redis is false."""
+        with open(find_repo_file(BLUEPRINT_PATH), encoding="utf-8") as blueprint_file:
+            blueprint = blueprint_file.read()
+
+        set_values = parse_set_values(extract_module_block(blueprint, "xmc_app_helm"))
+        self.assertEqual("$(!vars.deploy_redis)", set_values.get("redis.inCluster.enabled"))
+        self.assertIn("vars.deploy_redis ?", set_values.get("redisAddr", ""))
+        self.assertIn("vars.deploy_redis ?", set_values.get("redisPassword", ""))
+
 
 if __name__ == "__main__":
     unittest.main()

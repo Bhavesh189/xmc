@@ -82,6 +82,13 @@ CONDITIONAL_RENDER_MATRIX: tuple[tuple[str, dict[str, str]], ...] = (
             "database.postgres.password": "test-password",
         },
     ),
+    (
+        "redis-in-cluster",
+        {
+            **ENABLE_ALL_VALUES,
+            "redis.inCluster.enabled": "true",
+        },
+    ),
 )
 
 HARDCODED_XMC_NAMESPACE_RE = re.compile(r"""(?m)^\s*namespace:\s*["']?xmc["']?\s*$""")

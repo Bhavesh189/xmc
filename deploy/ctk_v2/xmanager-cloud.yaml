@@ -531,10 +531,15 @@ deployment_groups:
       - name: featureFlags.rod_resource_availability_screen
         value: $(vars.rod_resource_availability_screen)
         type: auto
+      - name: redis.inCluster.enabled
+        value: $(!vars.deploy_redis)
+        type: auto
       - name: redisAddr
-        value: "$(redis.redis_host):$(redis.redis_port)"
+        value: $(vars.deploy_redis ? format("%s:%s", redis.redis_host, redis.redis_port) : "")
+        type: string
       - name: redisPassword
-        value: $(redis.auth_string)
+        value: $(vars.deploy_redis ? redis.auth_string : "")
+        type: string
       - name: certs.type
         value: "gts"
       - name: certs.email

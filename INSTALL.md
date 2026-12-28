@@ -751,7 +751,7 @@ Supply these parameters in your Cluster Toolkit overrides file (`xmanager-cloud-
 | `health_scheduling_resume_batch_size` | No | `100` | Number of paused tasks replayed per batch from the database (Cloud Spanner or PostgreSQL) during unpause resumption |
 | `health_scheduling_resume_max_backlog` | No | `500` | Maximum unprocessed tasks in `xmc-tasks-stream` before resumption worker pauses replay |
 | `use_redis_queue` | No | `true` | Uses Memorystore Redis for internal queues when true |
-| `deploy_redis` | No | `true` | Provisions Memorystore Redis instance when true |
+| `deploy_redis` | No | `true` | Provisions Memorystore Redis instance when true; when `false`, deploys the in-cluster Redis fallback (`redis.inCluster.enabled: true` -> `redis-service.<namespace>.svc.cluster.local:6379`) for clusters on a VPC without Private Service Access peering (such as `default`) |
 | `redis_region` | No | - | Memorystore Redis region (defaults to region above) |
 | `database_backend` | No | `"spanner"` | Primary database backend (`"spanner"` or `"postgres"`; Helm: `database.backend`) |
 | `postgres_host` | Conditional | `""` | Strictly-BYO PostgreSQL 16+ hostname or IP reachable from GKE (required when `database_backend: "postgres"`; Helm: `database.postgres.host`) |

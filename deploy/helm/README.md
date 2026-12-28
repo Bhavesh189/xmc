@@ -339,6 +339,14 @@ When ClickHouse CSI mode is inactive (`secrets.csi.enabled: false` or `secrets.c
 
 By default, the chart uses `cert-manager` (`certs.type: "gts"` and `certs.validator.existingSecret: ""`) to provision Gateway TLS certificates and the internal `validation-secret` RSA key pair. Clusters without `cert-manager` CRDs — or environments managing TLS certificates externally (for example via Vault, External Secrets Operator, or an upstream ingress/LB) — can disable all `cert-manager.io/v1` resources using the two settings below.
 
+### In-Cluster Redis Fallback (`redis.inCluster.enabled`)
+
+When deploying onto a GKE cluster on a VPC without Private Service Access peering to Cloud Memorystore (for example, an Autopilot host cluster on the `default` VPC), set `redis.inCluster.enabled: true` (wired automatically by CTK v2 when `deploy_redis: false`):
+
+- Renders `Deployment/redis` (pinned `redis:6-alpine`, Autopilot-compatible resources, non-root `999:999`, `readOnlyRootFilesystem: true`, `tcpSocket` probes) and `Service/redis-service` (`ClusterIP:6379`) in `.Release.Namespace`.
+- Authenticates `redis-server` with `Secret/redis-secret` (`redis-password`).
+- Routes `ess-config`, `actuator-config`, `health-config`, and `xmc-bridge-config` (`REDIS_ADDR`) to `redis-service.<Release.Namespace>.svc.cluster.local:6379`.
+
 ### Gateway TLS (`certs.type`)
 
 When `gateway.enabled: true` and `gateway.certMap: ""`, `certs.type` must be one of:

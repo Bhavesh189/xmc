@@ -745,3 +745,27 @@ XMC_CLUSTER_LOCATION: {{ $clusterLocation | default "local" | quote }}
 {{- join "\n" $lines -}}
 {{- end -}}
 {{- end -}}
+
+{{/*
+Reports whether the in-cluster Redis fallback is enabled (redis.inCluster.enabled).
+Renders "true" when enabled and nothing otherwise, so string overrides such as "false"
+are not mistaken for enabled flags.
+*/}}
+{{- define "xmanager-cloud.redisInClusterEnabled" -}}
+{{- $redis := ternary .Values.redis (dict) (kindIs "map" .Values.redis) -}}
+{{- $inCluster := ternary $redis.inCluster (dict) (and (hasKey $redis "inCluster") (kindIs "map" $redis.inCluster)) -}}
+{{- if and (hasKey $inCluster "enabled") (eq (include "xmanager-cloud.authFlagEnabled" $inCluster.enabled) "true") -}}true{{- end -}}
+{{- end -}}
+
+{{/*
+Resolves the Redis address for XMC services:
+- When redis.inCluster.enabled is true, returns redis-service.<Release.Namespace>.svc.cluster.local:6379.
+- Otherwise returns .Values.redisAddr (defaulting to "" when unset).
+*/}}
+{{- define "xmanager-cloud.redisAddr" -}}
+{{- if eq (include "xmanager-cloud.redisInClusterEnabled" .) "true" -}}
+{{- printf "redis-service.%s.svc.cluster.local:6379" (.Release.Namespace | default "xmc") -}}
+{{- else -}}
+{{- .Values.redisAddr | default "" -}}
+{{- end -}}
+{{- end -}}
