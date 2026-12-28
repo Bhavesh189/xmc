@@ -38,8 +38,6 @@ export interface AxisBrush {
 }
 const AXIS_ID_RE = /^parallel-axis-(\d+)$/;
 const INT_WID_RE = /^-?\d+$/;
-const hasOwn = (o: object | undefined, k: string) =>
-  !!o && Object.prototype.hasOwnProperty.call(o, k);
 const inRange = (v: unknown, [lo, hi, tol]: readonly [number, number, number]) =>
   typeof v === 'number' && Number.isFinite(v) && v >= lo - tol && v <= hi + tol;
 
@@ -93,9 +91,18 @@ function matchesAxisBrush(t: RunTrajectory, b: AxisBrush, data: ParallelCoordina
   if (!axis) return true;
   const k = axis.parameterId;
   if (b.categories) {
-    return hasOwn(t.categoricalValues, k) && b.categories.includes(t.categoricalValues[k]);
+    return (
+      !!t.categoricalValues &&
+      Object.hasOwn(t.categoricalValues, k) &&
+      b.categories.includes(t.categoricalValues[k])
+    );
   }
-  return !!b.range && hasOwn(t.numericValues, k) && inRange(t.numericValues[k], b.range);
+  return (
+    !!b.range &&
+    !!t.numericValues &&
+    Object.hasOwn(t.numericValues, k) &&
+    inRange(t.numericValues[k], b.range)
+  );
 }
 export const formatBrushSummary = (b: AxisBrush): string =>
   b.categories
@@ -106,8 +113,8 @@ export const defaultSortDir = (goal?: ObjectiveGoalType): SortDirection =>
 export function compareWidAsc(a: string, b: string): number {
   if (a === b) return 0;
   if (INT_WID_RE.test(a) && INT_WID_RE.test(b)) {
-    const [ba, bb] = [BigInt(a), BigInt(b)];
-    return ba < bb ? -1 : ba > bb ? 1 : 0;
+    const d = BigInt(a) - BigInt(b);
+    return d < 0n ? -1 : d > 0n ? 1 : 0;
   }
   return a < b ? -1 : 1;
 }
@@ -121,7 +128,7 @@ export function sortByObjective(
     const bOk = typeof b.objectiveValue === 'number' && Number.isFinite(b.objectiveValue);
     if (aOk !== bOk) return aOk ? -1 : 1;
     const diff = aOk && bOk ? (a.objectiveValue! - b.objectiveValue!) * sign : 0;
-    return diff !== 0 ? diff : compareWidAsc(a.wid, b.wid);
+    return diff || compareWidAsc(a.wid, b.wid);
   });
 }
 export const clampPageIndex = (idx: number, total: number, size: number): number =>
@@ -142,12 +149,8 @@ export function paginateRuns(items: readonly RunTrajectory[], rawPage: number, s
       ['last-page-btn', 'Last page', 'last_page', atEnd, last],
     ] as const
   ).map(([id, label, icon, off, p]) => ({ id, label, icon, off, p }));
-  return {
-    pageIndex,
-    rows: items.slice(start, start + size),
-    rangeLabel: total ? `${start + 1}–${Math.min(total, start + size)} of ${total}` : '0 of 0',
-    nav,
-  };
+  const rangeLabel = total ? `${start + 1}–${Math.min(total, start + size)} of ${total}` : '0 of 0';
+  return { pageIndex, rows: items.slice(start, start + size), rangeLabel, nav };
 }
 export class StudyTrajectoryState {
   private syncing = false;
