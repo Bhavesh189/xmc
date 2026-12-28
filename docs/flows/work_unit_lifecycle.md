@@ -146,13 +146,19 @@ sequenceDiagram
 Step 2 runs right after authentication and the parent name check, before the experiment is read
 or the payload is validated, so callers other than the study controller get `PERMISSION_DENIED`
 and learn nothing else. Unlike step 6 of `CreateWorkUnit`, the experiment priority comes from the
-read in step 3, and the experiment is not read again. Step 5 assigns the IDs `next .. next+N-1`
-from a single next-ID read. If step 6 or 7 fails for some work units, they get a `FATAL` status
-message, written for all of them in one transaction (and any recorded operation from step 6 is
+read in step 3, and the experiment is not read again. Step 5 revalidates on the locked/serializable
+`Experiments` row that `launch_state == LAUNCHING` (`FAILED_PRECONDITION`) and that
+`total_trials + len(requests) <= max_trial_budget` and
+`active_trials + len(requests) <= max_parallel_trials` (`RESOURCE_EXHAUSTED`), assigns the IDs
+`next .. next+N-1` from a single next-ID read, and inserts the work units subject to the
+`WorkUnitsByExperimentAndTrialId` unique index (`ALREADY_EXISTS` on duplicate `(experiment, trial_id)`
+retries or stale concurrent holders). If step 6 or 7 fails for some work units, they get a `FATAL`
+status message, written for all of them in one transaction (and any recorded operation from step 6 is
 marked `Done` with `INTERNAL`), and the RPC returns `INTERNAL` naming them; the remaining work units
-are still scheduled. This cleanup runs even if the caller cancels the RPC. The trials are already
-stored, so the controller must not create them again when it retries; ESS does not deduplicate
-batches.
+are still scheduled. This cleanup runs even if the caller cancels the RPC. Because the trials are
+already persisted and `(experiment, trial_id)` uniqueness is enforced at the database layer,
+re-submitting the same trial IDs fails atomically with `ALREADY_EXISTS` without duplicating trials
+or inflating counts.
 
 ---
 
@@ -248,7 +254,9 @@ succeeded.
 This is the *only* mechanism in XMC that re-runs work, and it is reachable only by explicit user
 action — which is exactly the property the contract requires.
 
-`BatchRestartWorkUnits` applies the same flow across many work units.
+`BatchRestartWorkUnits` applies the same flow across many work units. Both `RestartWorkUnit` and
+`BatchRestartWorkUnits` reject `STUDY` experiments with `FAILED_PRECONDITION` (early in the handler
+and inside the restart transaction), so manual restarts apply only to `STANDARD` work units.
 
 ---
 
@@ -378,7 +386,7 @@ sequenceDiagram
 | Failure | Effect | Recovery |
 | :--- | :--- | :--- |
 | ESS crashes after committing but before enqueuing | Operation exists with no task; work unit stays in its pre-actuation state. | Client retries the RPC; the idempotency key prevents duplicate cluster mutations if a task did land. |
-| ESS fails to enqueue the task (for example, a Redis error) | ESS closes any recorded operation as done with the error (`INTERNAL` when the error carries no gRPC status) and the RPC fails. Create and restart also record a `FATAL` status message on the execution; stop records an `ERROR` one. `UpdateWorkUnit` has no operation and writes no status message; its metadata change stays committed. | For `CreateWorkUnit` and `BatchCreateWorkUnits`, the work units are already committed, so restart the unscheduled work units instead of retrying create. For restart and stop, the client retries the RPC. For `UpdateWorkUnit`, retrying with the same `priority` is a no-op and does not enqueue a task (`shouldEnqueueWorkUnitTask` only enqueues when `priority` changes); update `priority` to a different value (or change and restore it) to trigger cluster propagation. |
+| ESS fails to enqueue the task (for example, a Redis error) | ESS closes any recorded operation as done with the error (`INTERNAL` when the error carries no gRPC status) and the RPC fails. Create and restart also record a `FATAL` status message on the execution; stop records an `ERROR` one. `UpdateWorkUnit` has no operation and writes no status message; its metadata change stays committed. | For `CreateWorkUnit` (`STANDARD` experiments), the work unit is already committed, so restart the unscheduled work unit instead of retrying create. For `BatchCreateWorkUnits` (`STUDY` experiments), the trials are already committed with a `FATAL` status message and cannot be manually restarted (`RestartWorkUnit` / `BatchRestartWorkUnits` reject `STUDY` with `FAILED_PRECONDITION`); the study controller treats the unscheduled trials as terminal and continues scheduling remaining budget. For restart and stop, the client retries the RPC. For `UpdateWorkUnit`, retrying with the same `priority` is a no-op and does not enqueue a task (`shouldEnqueueWorkUnitTask` only enqueues when `priority` changes); update `priority` to a different value (or change and restore it) to trigger cluster propagation. |
 | Actuator crashes mid-task | Message is unacknowledged in the Redis stream. | Reclaimed after the 5-minute abandoned-message timeout and redelivered to another consumer. |
 | Task fails repeatedly | Retried up to 5 times with a 2-minute processing timeout each. | After exhaustion, moved to `xmc-dlq-stream` for operator inspection. |
 | Task message has no `data` field | Cannot be handled, now or on a retry. | Moved to `xmc-dlq-stream` at once with reason `missing_data`, and acknowledged. |
