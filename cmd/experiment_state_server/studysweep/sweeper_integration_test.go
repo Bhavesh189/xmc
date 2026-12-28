@@ -120,7 +120,7 @@ func TestSweeper_RealRedis_LockSkipsAndRecoversAfterExpiry(t *testing.T) {
 	const xid = int64(701)
 
 	lockKey := constants.StudyReconcileLockKeyPrefix + strconv.FormatInt(xid, 10)
-	if err := client.Set(ctx, lockKey, "worker-token", 400*time.Millisecond).Err(); err != nil {
+	if err := client.Set(ctx, lockKey, "worker-token", 30*time.Second).Err(); err != nil {
 		t.Fatalf("SET lock key failed: %v", err)
 	}
 
@@ -144,8 +144,27 @@ func TestSweeper_RealRedis_LockSkipsAndRecoversAfterExpiry(t *testing.T) {
 		t.Fatalf("ZCard while locked = (%d, %v), want (0, nil)", card, err)
 	}
 
-	// Once lock expires (simulating pod death after 70s lease), next sweep enqueues recovery tick.
-	time.Sleep(500 * time.Millisecond)
+	// Expire the lock deterministically via PEXPIRE and wait for Redis to evict it.
+	if err := client.PExpire(ctx, lockKey, 1*time.Millisecond).Err(); err != nil {
+		t.Fatalf("PExpire lock key failed: %v", err)
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	for {
+		n, err := client.Exists(waitCtx, lockKey).Result()
+		if err != nil {
+			t.Fatalf("Exists(%s) failed while waiting for expiry: %v", lockKey, err)
+		}
+		if n == 0 {
+			break
+		}
+		select {
+		case <-waitCtx.Done():
+			t.Fatalf("timed out waiting for lock key %s to expire", lockKey)
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+
 	if err := s.sweepOnce(ctx); err != nil {
 		t.Fatalf("sweepOnce(after expiry) failed: %v", err)
 	}

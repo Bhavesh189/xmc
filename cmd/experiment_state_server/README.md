@@ -148,7 +148,8 @@ naming it to the `xmc-study-reconcile-stream` Redis stream (on `-redis_addr`), w
 [Study Controller](../../cmd/study_controller) consumes; the tick is delivered at least once. The
 publish is bounded at 2s and survives a client cancelling the RPC. A failed publish does not fail
 the RPC: ESS logs it and increments the `xmc_ess_study_reconcile_enqueue_failures_total` counter,
-and the study stays created without a reconcile tick until a future sweeper recovers it (see
+and the study stays created until the ESS `studysweep` liveness sweeper (`15s` interval / `30s`
+stale threshold) recovers it (see [Study Liveness Sweeper](#study-liveness-sweeper) and
 [Create Experiment](../../docs/flows/experiment_lifecycle.md#1-create-experiment)).
 
 When `ess_dashboard_service_addr` is configured (via environment variable or the `ess-config`

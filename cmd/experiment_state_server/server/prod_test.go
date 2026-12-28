@@ -23,6 +23,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -30,6 +31,7 @@ import (
 	"xmanager_cloud/cmd/experiment_state_server/config"
 	authz "xmanager_cloud/internal/auth"
 	"xmanager_cloud/internal/storage"
+	"xmanager_cloud/internal/task_queue_redis/redisclient"
 	oauth "xmanager_cloud/pkg/auth/oauth2"
 )
 
@@ -280,4 +282,36 @@ func TestStartBackgroundWorkers_StudyLivenessSweeper(t *testing.T) {
 			t.Errorf("cleanups len = %d, want 2 (retentionsweep + studysweep)", len(cleanups))
 		}
 	})
+
+	t.Run("invalid publisher rolls back earlier workers", func(t *testing.T) {
+		t.Parallel()
+		st := &rollbackTrackingStorage{
+			MockStorage: &storage.MockStorage{},
+			canceled:    make(chan struct{}),
+		}
+		cleanups, err := startBackgroundWorkers(t.Context(), &config.Config{}, nil, st, &redisclient.PublisherClient{})
+		if err == nil || !strings.Contains(err.Error(), "failed to start study liveness sweeper") {
+			t.Fatalf("startBackgroundWorkers(invalid publisher) error = %v, want error containing %q", err, "failed to start study liveness sweeper")
+		}
+		if cleanups != nil {
+			t.Errorf("startBackgroundWorkers(invalid publisher) cleanups = %v, want nil", cleanups)
+		}
+		select {
+		case <-st.canceled:
+		default:
+			t.Error("expected retentionsweep worker to be canceled and stopped during rollback")
+		}
+	})
+}
+
+type rollbackTrackingStorage struct {
+	*storage.MockStorage
+	once     sync.Once
+	canceled chan struct{}
+}
+
+func (s *rollbackTrackingStorage) DeleteExpiredRows(ctx context.Context, _ int) (int64, error) {
+	<-ctx.Done()
+	s.once.Do(func() { close(s.canceled) })
+	return 0, ctx.Err()
 }

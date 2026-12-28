@@ -339,3 +339,89 @@ func (c *countingStore) ListStaleStudies(_ context.Context, _ time.Time, _ int, 
 	}
 	return nil, "", nil
 }
+
+type fakeExistsClient struct {
+	val int64
+	err error
+}
+
+func (f *fakeExistsClient) Exists(_ context.Context, _ ...string) *redis.IntCmd {
+	return redis.NewIntResult(f.val, f.err)
+}
+
+func TestRedisLockChecker_IsLocked(t *testing.T) {
+	t.Run("held", func(t *testing.T) {
+		c, err := NewRedisLockChecker(&fakeExistsClient{val: 1})
+		if err != nil {
+			t.Fatalf("NewRedisLockChecker() failed: %v", err)
+		}
+		locked, err := c.IsLocked(context.Background(), "xmc:study-reconcile-lock:1")
+		if err != nil || !locked {
+			t.Errorf("IsLocked(held) = (%v, %v), want (true, nil)", locked, err)
+		}
+	})
+
+	t.Run("absent", func(t *testing.T) {
+		c, err := NewRedisLockChecker(&fakeExistsClient{val: 0})
+		if err != nil {
+			t.Fatalf("NewRedisLockChecker() failed: %v", err)
+		}
+		locked, err := c.IsLocked(context.Background(), "xmc:study-reconcile-lock:1")
+		if err != nil || locked {
+			t.Errorf("IsLocked(absent) = (%v, %v), want (false, nil)", locked, err)
+		}
+	})
+
+	t.Run("redis_error", func(t *testing.T) {
+		boom := errors.New("redis connection refused")
+		c, err := NewRedisLockChecker(&fakeExistsClient{err: boom})
+		if err != nil {
+			t.Fatalf("NewRedisLockChecker() failed: %v", err)
+		}
+		locked, err := c.IsLocked(context.Background(), "xmc:study-reconcile-lock:1")
+		if !errors.Is(err, boom) || locked {
+			t.Errorf("IsLocked(error) = (%v, %v), want (false, wrapping %v)", locked, err, boom)
+		}
+	})
+}
+
+type cancelingLockChecker struct {
+	cancel context.CancelFunc
+	keys   []string
+}
+
+func (c *cancelingLockChecker) IsLocked(_ context.Context, key string) (bool, error) {
+	c.keys = append(c.keys, key)
+	c.cancel()
+	return false, nil
+}
+
+func TestSweepOnce_MidBatchCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	store := &fakeStore{pages: [][]int64{{10, 20, 30}}}
+	locks := &cancelingLockChecker{cancel: cancel}
+	enq := &fakeEnqueuer{}
+	cfg, err := normalizeParams(Params{
+		Store:       store,
+		Enqueuer:    enq,
+		LockChecker: locks,
+	})
+	if err != nil {
+		t.Fatalf("normalizeParams() failed: %v", err)
+	}
+	s := &Sweeper{cfg: cfg}
+
+	beforeErr := testutil.ToFloat64(sweepsTotal.WithLabelValues(sweepStatusError))
+	err = s.sweepOnce(ctx)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("sweepOnce(mid-batch cancel) error = %v, want %v", err, context.Canceled)
+	}
+	if len(locks.keys) != 1 {
+		t.Errorf("checked lock keys = %v, want only first study before aborting batch", locks.keys)
+	}
+	if got := testutil.ToFloat64(sweepsTotal.WithLabelValues(sweepStatusError)) - beforeErr; got != 1 {
+		t.Errorf("sweeps_total{error} delta = %v, want 1", got)
+	}
+}
