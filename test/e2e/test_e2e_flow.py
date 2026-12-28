@@ -526,7 +526,7 @@ def _verify_rod_gateway_routes(page: Page) -> None:
     """Verifies prefix and exact-match gateway routing to rod-data-provider-service."""
     queues_payload = _assert_json_get(page, "/v1/clusterqueues")
     queue_names = {
-        q.get("queueName") for q in queues_payload.get("queues", []) if isinstance(q, dict)
+        q.get("queueName") for q in (queues_payload.get("queues") or []) if isinstance(q, dict)
     }
     if "cpu-cluster-queue" not in queue_names:
         raise RuntimeError(
@@ -544,7 +544,12 @@ def _verify_rod_gateway_routes(page: Page) -> None:
             f"{secondary_res.status} {secondary_res.text()}"
         )
     secondary_payload = secondary_res.json()
-    if "cpu-cluster-queue" not in secondary_payload.get("queuePredictability", {}):
+    if not isinstance(secondary_payload, dict):
+        raise RuntimeError(
+            f"Expected JSON object from POST /v1/clusterqueues:batchGetSecondaryData, "
+            f"got {type(secondary_payload).__name__}"
+        )
+    if "cpu-cluster-queue" not in (secondary_payload.get("queuePredictability") or {}):
         raise RuntimeError(
             f"Expected 'cpu-cluster-queue' in batchGetSecondaryData, got: {secondary_payload}"
         )
