@@ -88,7 +88,9 @@ fails with `INVALID_ARGUMENT`. It cannot be used in list filters.
 
 - `study_config` is set exactly when `experiment_type` is `STUDY`.
 - There is exactly one metric (a single objective) with a `MAXIMIZE` or `MINIMIZE` goal and a
-  printable `metric_id` of at most 256 bytes without surrounding whitespace.
+  `metric_id` matching `^[a-zA-Z0-9_.\-/]{1,255}$` (1 to 255 ASCII bytes: letters, digits, `_`,
+  `.`, `-`, `/`), matching metrics ingestion. Existing stored studies are not revalidated on read
+  or reconcile.
 - `algorithm` is `RANDOM_SEARCH`, `QUASI_RANDOM_SEARCH`, or `GRID_SEARCH`.
 - There are 1 to 100 parameters with unique IDs matching `^[A-Za-z_][A-Za-z0-9_.-]*$` (at most
   128 characters).

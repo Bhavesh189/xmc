@@ -400,3 +400,38 @@ func TestGetExperiment_StudyControllerAuthz(t *testing.T) {
 		})
 	}
 }
+
+func TestGetExperiment_LegacyStudyMetricIDNotRevalidated(t *testing.T) {
+	ctx := context.Background()
+	xidAcls := &xidmsgpb.XidAcls{
+		Owners: []*xidmsgpb.XidAcls_Role{{Principal: &xidmsgpb.XidAcls_Role_User{User: "alice@example.com"}}},
+	}
+	legacyStudy := &msgpb.Experiment{
+		Name:           "experiments/123",
+		Title:          "legacy study",
+		ExperimentType: msgpb.Experiment_STUDY,
+		TypeConfig: &msgpb.Experiment_StudyConfig{
+			StudyConfig: &msgpb.StudyConfig{
+				Metrics: []*msgpb.MetricSpec{{MetricId: "eval loss", Goal: msgpb.MetricSpec_MINIMIZE}},
+			},
+		},
+		Status: &msgpb.ExperimentStatus{ActiveState: msgpb.ExperimentStatus_ACTIVE},
+	}
+	srv := newTestServer(t,
+		withStorage(&storage.MockStorage{Experiment: legacyStudy}),
+		withAuthorizer(&mockAuthenticator{email: "alice@example.com"}),
+		withXidClient(&mockXidClient{
+			getXidEntryResp: &xidmsgpb.XidEntry{Name: proto.String("xids/123"), Acls: xidAcls},
+		}),
+	)
+
+	got, err := srv.GetExperiment(ctx, &msgpb.GetExperimentRequest{Name: "experiments/123"})
+	if err != nil {
+		t.Fatalf("GetExperiment() unexpected error for stored legacy study: %v", err)
+	}
+	want := proto.Clone(legacyStudy).(*msgpb.Experiment)
+	want.Acls = xidAcls
+	if diff := cmp.Diff(want, got, protocmp.Transform()); diff != "" {
+		t.Errorf("GetExperiment() mismatch (-want +got):\n%s", diff)
+	}
+}

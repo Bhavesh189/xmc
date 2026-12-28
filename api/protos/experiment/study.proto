@@ -83,8 +83,9 @@ message MetricSpec {
     MINIMIZE = 2;
   }
 
-  // The name of the metric that trials report. At most 256 bytes, not blank,
-  // without leading or trailing whitespace or non-printable characters.
+  // The name of the metric that trials report. Must match
+  // `^[a-zA-Z0-9_.\-/]{1,255}$` (1 to 255 ASCII bytes: letters, digits, `_`,
+  // `.`, `-`, `/`), matching metrics ingestion validation.
   string metric_id = 1 [(google.api.field_behavior) = REQUIRED];
   // The optimization goal of the metric.
   GoalType goal = 2 [(google.api.field_behavior) = REQUIRED];

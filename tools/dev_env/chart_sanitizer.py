@@ -33,7 +33,6 @@ UNSUPPORTED_LOCAL_API_GROUPS: tuple[str, ...] = (
     "acme.cert-manager.io",
     "gateway.networking.k8s.io",
     "autoscaling.k8s.io",
-    "kueue.x-k8s.io",
 )
 
 UNSUPPORTED_LOCAL_KINDS: tuple[str, ...] = (
@@ -48,10 +47,6 @@ UNSUPPORTED_LOCAL_KINDS: tuple[str, ...] = (
     "Issuer",
     "ClusterIssuer",
     "Certificate",
-    "LocalQueue",
-    "ClusterQueue",
-    "ResourceFlavor",
-    "WorkloadPriorityClass",
 )
 
 
