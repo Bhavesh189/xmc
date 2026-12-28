@@ -40,6 +40,7 @@ class TestAttemptResult(unittest.TestCase):
             Phase.SPANNER_SETUP: 3,
             Phase.POSTGRES_SETUP: 3,
             Phase.HELM_DEPLOY: 1,
+            Phase.HPO_DEPLOY: 1,
             Phase.TESTS: 1,
         }
 

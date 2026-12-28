@@ -28,7 +28,9 @@ from test.e2e.lib.config import (
     E2ETier,
     PostgresE2EConfig,
     parse_args,
+    profile_release_status,
     resolve_kind_binary,
+    validate_preview_profile_access,
 )
 
 
@@ -283,6 +285,36 @@ class TestParseArgs(unittest.TestCase):
         self.assertFalse(cfg.skip_build)
         self.assertEqual(cfg.test_script, "/env/custom_test.py")
         self.assertIs(cfg.db_backend, DatabaseBackend.POSTGRES)
+
+    def test_parse_args_hpo_flags_and_preview_guard(self) -> None:
+        with self.assertRaises(SystemExit) as ctx:
+            parse_args(["--hpo", "--kind-bin=/bin/kind"])
+        self.assertEqual(ctx.exception.code, 2)
+
+        base = ["--hpo", "--allow-preview-profile", "--kind-bin=/bin/kind"]
+        with self.assertLogs("xmc_e2e_runner", level="WARNING"):
+            cfg = parse_args([*base, "--workspace-root=/my/ws"])
+            custom = parse_args([*base, "--test-script=/custom/hpo.py"])
+        self.assertTrue(cfg.hpo and cfg.allow_preview_profile)
+        self.assertIs(cfg.tier, E2ETier.WORKLOAD)
+        self.assertEqual(cfg.test_script, os.path.join("/my/ws", "test", "e2e", "test_hpo_e2e.py"))
+        self.assertEqual(custom.test_script, "/custom/hpo.py")
+
+    def test_validate_preview_profile_access_and_profile_release_status(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pdir = os.path.join(tmp, "deploy", "profiles", "stable-2026b")
+            os.makedirs(pdir)
+            pyaml = os.path.join(pdir, "profile.yaml")
+            with open(pyaml, "w", encoding="utf-8") as f:
+                f.write("name: stable-2026b\nmeta:\n  status: stable\nstatus: preview\n")
+            self.assertEqual(profile_release_status(tmp, "stable-2026b"), "preview")
+            blocked = E2EConfig("p", "i", "c", "kind", tmp, "/s", hpo=True)
+            with self.assertRaisesRegex(ValueError, "--allow-preview-profile"):
+                validate_preview_profile_access(blocked)
+            with open(pyaml, "w", encoding="utf-8") as f:
+                f.write("name: stable-2026b\nstatus: stable\n")
+            self.assertEqual(profile_release_status(tmp, "stable-2026b"), "stable")
+            validate_preview_profile_access(blocked)
 
 
 if __name__ == "__main__":

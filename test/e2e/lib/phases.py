@@ -30,6 +30,7 @@ class Phase(enum.Enum):
     SPANNER_SETUP = "spanner-setup"
     POSTGRES_SETUP = "postgres-setup"
     HELM_DEPLOY = "helm-deploy"
+    HPO_DEPLOY = "hpo-deploy"
     TESTS = "tests"
 
     @property
