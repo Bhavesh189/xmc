@@ -1056,23 +1056,26 @@ func TestInitAuthorizer_SecretlessAndJWKS(t *testing.T) {
 		issuer := srv.URL
 		const clientID = "dex-client-id"
 		for _, tc := range []struct {
-			name      string
-			jwksURL   string
-			wantPath  string
-			otherPath string
+			name       string
+			cfgIssuer  string
+			oidcIssuer string
+			jwksURL    string
+			wantPath   string
+			otherPath  string
 		}{
-			{name: "explicit JWKSURL overrides OIDCIssuerURL", jwksURL: issuer + "/custom-jwks", wantPath: "/custom-jwks", otherPath: "/keys"},
-			{name: "OIDCIssuerURL fallback", jwksURL: "", wantPath: "/keys", otherPath: "/custom-jwks"},
+			{name: "explicit JWKSURL overrides OIDCIssuerURL", cfgIssuer: issuer, oidcIssuer: issuer + "/", jwksURL: issuer + "/custom-jwks", wantPath: "/custom-jwks", otherPath: "/keys"},
+			{name: "OIDCIssuerURL fallback", cfgIssuer: issuer, oidcIssuer: issuer + "/", jwksURL: "", wantPath: "/keys", otherPath: "/custom-jwks"},
+			{name: "empty IAPIssuer falls back to OIDCIssuerURL", cfgIssuer: "", oidcIssuer: issuer, jwksURL: "", wantPath: "/keys", otherPath: "/custom-jwks"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				fetched["/keys"].Store(false)
 				fetched["/custom-jwks"].Store(false)
 				authorizer, err := initAuthorizer(t.Context(), &server.Config{
-					IAPIssuer: issuer,
+					IAPIssuer: tc.cfgIssuer,
 					JWKSURL:   tc.jwksURL,
 				}, &oauth2.Config{
 					ClientID:      clientID,
-					OIDCIssuerURL: issuer + "/",
+					OIDCIssuerURL: tc.oidcIssuer,
 				}, auth.AdmitAll())
 				if err != nil {
 					t.Fatalf("initAuthorizer() unexpected error: %v", err)

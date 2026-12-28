@@ -276,14 +276,12 @@ func initAuthorizer(ctx context.Context, cfg *Config, oauthCfg oauth2.Config, ad
 		audiences = append(audiences, oauthCfg.ClientID)
 	}
 
-	issuer := auth.DefaultIAPIssuer
-	var jwksURL string
+	var configuredIssuer, jwksURL string
 	if cfg != nil {
-		if cfg.IAPIssuer != "" {
-			issuer = cfg.IAPIssuer
-		}
+		configuredIssuer = cfg.IAPIssuer
 		jwksURL = cfg.JWKSURL
 	}
+	issuer := auth.ResolveIAPIssuer(configuredIssuer, oauthCfg.OIDCIssuerURL)
 	if jwksURL == "" && oauthCfg.OIDCIssuerURL != "" {
 		jwksURL = fmt.Sprintf("%s/keys", strings.TrimSuffix(oauthCfg.OIDCIssuerURL, "/"))
 	}

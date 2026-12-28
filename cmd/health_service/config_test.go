@@ -137,8 +137,9 @@ func TestGetBuildVersion(t *testing.T) {
 }
 
 func TestLoadConfig_AuthSettings(t *testing.T) {
-	t.Run("defaults IAPIssuer to DefaultIAPIssuer when IAP_EXPECTED_ISSUER is unset", func(t *testing.T) {
+	t.Run("defaults IAPIssuer to DefaultIAPIssuer when issuer env vars are unset", func(t *testing.T) {
 		t.Setenv("IAP_EXPECTED_ISSUER", "")
+		t.Setenv("OIDC_ISSUER_URL", "")
 		got, err := LoadConfig()
 		if err != nil {
 			t.Fatalf("LoadConfig() unexpected error: %v", err)
@@ -148,9 +149,22 @@ func TestLoadConfig_AuthSettings(t *testing.T) {
 		}
 	})
 
-	t.Run("loads custom IAP_EXPECTED_ISSUER from environment without mutating global cfg", func(t *testing.T) {
+	t.Run("falls back to OIDC_ISSUER_URL when IAP_EXPECTED_ISSUER is unset", func(t *testing.T) {
+		t.Setenv("IAP_EXPECTED_ISSUER", "")
+		t.Setenv("OIDC_ISSUER_URL", "https://oidc.example.com/dex")
+		got, err := LoadConfig()
+		if err != nil {
+			t.Fatalf("LoadConfig() unexpected error: %v", err)
+		}
+		if got.IAPIssuer != "https://oidc.example.com/dex" {
+			t.Errorf("LoadConfig().IAPIssuer = %q, want %q", got.IAPIssuer, "https://oidc.example.com/dex")
+		}
+	})
+
+	t.Run("prefers IAP_EXPECTED_ISSUER over OIDC_ISSUER_URL without mutating global cfg", func(t *testing.T) {
 		origIssuer := cfg.IAPIssuer
 		t.Setenv("IAP_EXPECTED_ISSUER", "https://dex.example.com/dex")
+		t.Setenv("OIDC_ISSUER_URL", "https://oidc.example.com/dex")
 		got, err := LoadConfig()
 		if err != nil {
 			t.Fatalf("LoadConfig() unexpected error: %v", err)

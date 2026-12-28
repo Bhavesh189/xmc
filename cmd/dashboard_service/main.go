@@ -374,13 +374,10 @@ func newReadinessCheck(db commonhealth.ReadinessChecker, provider *dataengine.Pr
 // initAuthorizer builds the gRPC authorizer. admission must come from the same oauth2.Authenticator
 // the HTTP middleware uses, so gRPC and HTTP admit exactly the same principals.
 func initAuthorizer(ctx context.Context, cfg *server.Config, oauthCfg *oauth2.Config, admission auth.AdmissionChecker) (auth.AuthorizerInterface, error) {
-	var projectID, jwksURL string
-	issuer := auth.DefaultIAPIssuer
+	var projectID, configuredIssuer, jwksURL, oidcIssuer string
 	if cfg != nil {
 		projectID = cfg.ProjectID
-		if cfg.IAPIssuer != "" {
-			issuer = cfg.IAPIssuer
-		}
+		configuredIssuer = cfg.IAPIssuer
 		jwksURL = cfg.JWKSURL
 	}
 
@@ -397,6 +394,7 @@ func initAuthorizer(ctx context.Context, cfg *server.Config, oauthCfg *oauth2.Co
 	var audiences []string
 	var jwtSecret []byte
 	if oauthCfg != nil {
+		oidcIssuer = oauthCfg.OIDCIssuerURL
 		if oauthCfg.ClientID != "" {
 			audiences = append(audiences, oauthCfg.ClientID)
 		}
@@ -405,6 +403,7 @@ func initAuthorizer(ctx context.Context, cfg *server.Config, oauthCfg *oauth2.Co
 			jwksURL = fmt.Sprintf("%s/keys", strings.TrimSuffix(oauthCfg.OIDCIssuerURL, "/"))
 		}
 	}
+	issuer := auth.ResolveIAPIssuer(configuredIssuer, oidcIssuer)
 
 	authorizer, err := auth.NewAuthorizer(auth.AuthorizerParams{
 		IDService:     idService,

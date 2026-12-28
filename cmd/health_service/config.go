@@ -116,10 +116,11 @@ func LoadConfig() (*Config, error) {
 	}
 	localCfg := cfg
 	localCfg.DB = dbCfg
-	localCfg.IAPIssuer = os.Getenv("IAP_EXPECTED_ISSUER")
-	if localCfg.IAPIssuer == "" {
-		logging.Warn(context.Background(), "IAP_EXPECTED_ISSUER environment variable is not set or empty, using default issuer")
-		localCfg.IAPIssuer = auth.DefaultIAPIssuer
+	iapEnv := os.Getenv("IAP_EXPECTED_ISSUER")
+	oidcEnv := os.Getenv("OIDC_ISSUER_URL")
+	if iapEnv == "" && oidcEnv == "" {
+		logging.Warn(context.Background(), "IAP_EXPECTED_ISSUER and OIDC_ISSUER_URL are not set or empty, using default issuer")
 	}
+	localCfg.IAPIssuer = auth.ResolveIAPIssuer(iapEnv, oidcEnv)
 	return &localCfg, nil
 }
