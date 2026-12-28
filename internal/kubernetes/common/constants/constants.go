@@ -84,6 +84,10 @@ const (
 	// experiment ID of the job.
 	XmcEnvVarExperimentID = "XMC_EXPERIMENT_ID"
 
+	// XmcEnvVarXID is an environment variable set for all XManager Cloud jobs unless explicitly provided
+	// by the user spec. It mirrors XMC_EXPERIMENT_ID for the xmc metrics SDK.
+	XmcEnvVarXID = "XMC_XID"
+
 	// XmcEnvVarWorkUnitID is an environment variable set for all XManager Cloud jobs. It is set to the
 	// work unit ID of the job.
 	XmcEnvVarWorkUnitID = "XMC_WORK_UNIT_ID"

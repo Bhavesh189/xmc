@@ -16,6 +16,7 @@ package k8sclient
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -223,6 +224,7 @@ func downwardAPIFieldRefEnvVars() []corev1.EnvVar {
 		{constants.XmcEnvVarNamespace, "metadata.namespace"},
 		{constants.XmcEnvVarQueueName, fmt.Sprintf("metadata.labels['%s']", kueueQueueLabel)},
 		{constants.XmcEnvVarExperimentID, fmt.Sprintf("metadata.labels['%s']", constants.ExperimentIDLabel)},
+		{constants.XmcEnvVarXID, fmt.Sprintf("metadata.labels['%s']", constants.ExperimentIDLabel)},
 		{constants.XmcEnvVarWorkUnitID, fmt.Sprintf("metadata.labels['%s']", constants.WorkUnitIDLabel)},
 		{constants.XmcEnvVarExecutionID, fmt.Sprintf("metadata.labels['%s']", constants.ExecutionIDLabel)},
 		{constants.XmcEnvVarAuthor, fmt.Sprintf("metadata.annotations['%s']", constants.AuthorAnnotation)},
@@ -246,13 +248,22 @@ func downwardAPIFieldRefEnvVars() []corev1.EnvVar {
 
 func (c *Client) generateEnvVarsForSpec(spec *esspb.ExecutableSpec) []corev1.EnvVar {
 	envVars := appendSpecEnvVars(nil, spec)
+	userSetXID := slices.ContainsFunc(envVars, func(ev corev1.EnvVar) bool {
+		return ev.Name == constants.XmcEnvVarXID
+	})
 	metricsEnabled := false
 	if c != nil {
 		metricsEnabled = c.RuntimeConfig.MetricsEnabled
 	}
 	envVars = append(envVars, corev1.EnvVar{Name: constants.XmcEnvVarManagedBy, Value: "true"})
 	envVars = append(envVars, corev1.EnvVar{Name: constants.XmcEnvVarMetricsEnabled, Value: strconv.FormatBool(metricsEnabled)})
-	return append(envVars, downwardAPIFieldRefEnvVars()...)
+	for _, ev := range downwardAPIFieldRefEnvVars() {
+		if ev.Name == constants.XmcEnvVarXID && userSetXID {
+			continue
+		}
+		envVars = append(envVars, ev)
+	}
+	return envVars
 }
 
 // defaultSecurityContext returns the default security context for XManager Cloud jobs.

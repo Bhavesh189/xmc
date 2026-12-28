@@ -370,13 +370,14 @@ must never carry intent or state; a field that does needs a signed envelope like
 
 The `xid` / `wid` / `eid` triple is stamped onto every Kubernetes object XMC creates, as labels
 (`xmc.google.com/experiment-id`, `xmc.google.com/work-unit-id`, `xmc.google.com/execution-id`) and
-injected into containers as environment variables (`XMC_EXPERIMENT_ID`, `XMC_WORK_UNIT_ID`,
-`XMC_EXECUTION_ID`, and others). This is what lets the Reconciler map an arbitrary cluster event
-back to a database row, and what lets the `xmc` SDK tag metrics without configuration.
+injected into containers as environment variables (`XMC_EXPERIMENT_ID`, `XMC_XID`,
+`XMC_WORK_UNIT_ID`, `XMC_EXECUTION_ID`, and others). This is what lets the Reconciler map an
+arbitrary cluster event back to a database row, and what lets the `xmc` SDK tag metrics without
+hardcoding experiment identity.
 
-These are reserved system keys: user-supplied labels, annotations, and environment variables can
-never overwrite them. The full table is in
-[Execution Model §5](execution_model.md#5-identifier-and-metadata-contract).
+Reserved system labels and annotations can never be overwritten by user-supplied values, and
+`XMC_XID` preserves an explicit user-supplied value when present without adding a duplicate. The
+full table is in [Execution Model §5](execution_model.md#5-identifier-and-metadata-contract).
 
 ### 7.4 Configuration
 

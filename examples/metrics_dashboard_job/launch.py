@@ -234,10 +234,10 @@ def main(argv: Sequence[str]) -> None:
         xid = int(experiment.resource_name.split("/")[-1])
         print(f"\n[1/3] Created Experiment: {experiment.resource_name} (XID: {xid})")
 
-        # XMC_WORK_UNIT_ID, XMC_EXECUTION_ID and XMC_JOB_NAME are injected into the pod
-        # by the platform from its own labels, so they are deliberately absent here.
-        # XMC_XID is not: the platform publishes the experiment as XMC_EXPERIMENT_ID,
-        # and the SDK reads XMC_XID, so this is the one identifier the launcher owns.
+        # XMC_XID, XMC_WORK_UNIT_ID, XMC_EXECUTION_ID and XMC_JOB_NAME are injected into
+        # the pod by the platform from its own labels (preserving any user-supplied XMC_XID
+        # without duplicates). XMC_GATEWAY_URL remains user-supplied; XMC_XID is kept here
+        # for backwards compatibility with older clusters.
         worker_env = [
             work_unit_pb2.EnvVar(name="XMC_GATEWAY_URL", value=gateway_url),
             work_unit_pb2.EnvVar(name="XMC_XID", value=str(xid)),

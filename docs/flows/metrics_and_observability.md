@@ -48,18 +48,20 @@ rest you must supply in the work unit spec:
 
 | Variable                               | Source                       | Purpose                                              |
 | :------------------------------------- | :--------------------------- | :--------------------------------------------------- |
-| `XMC_XID`                              | **you** (work unit `EnvVar`) | Experiment ID. Mandatory.                            |
-| `XMC_GATEWAY_URL`                      | **you** (work unit `EnvVar`) | Ingestion Gateway address. Mandatory.                |
+| `XMC_GATEWAY_URL`                      | **you** (work unit `EnvVar`) | Ingestion Gateway address. Mandatory on work units and study trial templates. |
+| `XMC_XID`                              | Actuator (optional override) | Experiment ID. Injected from `xmc.google.com/experiment-id` unless supplied by the user. |
 | `XMC_WORK_UNIT_ID`, `XMC_EXECUTION_ID` | Actuator                     | Mandatory identity.                                  |
 | `XMC_JOB_NAME`, `XMC_JOB_INDEX`        | Actuator                     | Which replicated job, and the rank fallback.         |
 | `XMC_REPLICA_ID`                       | optional override            | Explicit rank, if the automatic resolution is wrong. |
 | `XMC_METRICS_DISABLED`                 | optional                     | Opt-out switch.                                      |
 
 > [!IMPORTANT]
-> The Actuator injects the experiment ID as **`XMC_EXPERIMENT_ID`**, but the Python SDK reads
-> **`XMC_XID`**. The two names are not the same variable, so the SDK does not pick the injected one
-> up. Set `XMC_XID` (and `XMC_GATEWAY_URL`) explicitly on the work unit — see
-> [`examples/metrics_job/launch.py`](../../examples/metrics_job/launch.py).
+> The Actuator injects both **`XMC_EXPERIMENT_ID`** and **`XMC_XID`** from the
+> `xmc.google.com/experiment-id` label by default, so workloads—including `STUDY` trial templates
+> authored before the experiment ID exists—do not need to hardcode `XMC_XID`. If a container spec
+> sets `XMC_XID` explicitly, the Actuator preserves the user-supplied value without adding a
+> duplicate. **`XMC_GATEWAY_URL`** remains user-supplied on work units and study trial templates —
+> see [`examples/metrics_job/launch.py`](../../examples/metrics_job/launch.py).
 
 The SDK's failure posture is worth stating plainly: a pod missing mandatory identity logs an error,
 sets `is_silenced`, and keeps quiet. Telemetry never takes down the job it is observing.
