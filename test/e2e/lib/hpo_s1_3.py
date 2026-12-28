@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import re
 import subprocess
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -276,9 +277,11 @@ def assert_jobset_append_injection(jobset: Mapping[str, Any], params: Mapping[st
 
 def count_study_reconcile_activity(log_text: str, xid: int | str) -> int:
     """Counts study-controller reconcile log entries (active or finalizing) for ``study-<xid>``."""
-    tag = f"study-{xid}"
+    pattern = re.compile(rf"\bstudy-{re.escape(str(xid))}\b")
     markers = ("Registered active study in Vizier", "Finalizing inactive study in Vizier")
-    return sum(tag in ln and any(m in ln for m in markers) for ln in log_text.splitlines())
+    return sum(
+        bool(pattern.search(ln)) and any(m in ln for m in markers) for ln in log_text.splitlines()
+    )
 
 
 def _kubectl(
@@ -458,7 +461,7 @@ def verify_s1_3_budget_parallel_and_placeholders(ctx: str, grpc_endpoint: str) -
         if len(read_vizier_trials(ctx, xid)) != 5:
             raise AssertionError(f"Expected 5 Vizier trials after quiet window for study {xid}")
         after = count_study_reconcile_activity(_kubectl(ctx, *log_args).stdout, xid)
-        if after != before:
+        if after > before:
             raise AssertionError(f"Study {xid} kept ticking: before={before}, after={after}")
         assert_no_pending_redis_tick(ctx, xid)
 
@@ -546,7 +549,7 @@ def verify_s1_3_last_child_race(ctx: str, grpc_endpoint: str) -> None:
                 2.0,
             )
         finally:
-            _kubectl(ctx, "scale", "deployment/xmc-study-controller", "--replicas=1", check=False)
+            _kubectl(ctx, "scale", "deployment/xmc-study-controller", "--replicas=1")
             _kubectl(
                 ctx,
                 "rollout",

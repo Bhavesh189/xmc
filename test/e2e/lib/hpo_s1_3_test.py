@@ -302,6 +302,7 @@ class TestHpoS13Validators(unittest.TestCase):
             "INFO Finalizing inactive study in Vizier vizier_study=owners/xmc/studies/study-12\n"
         )
         self.assertEqual(s13.count_study_reconcile_activity(logs, 12), 2)
+        self.assertEqual(s13.count_study_reconcile_activity(logs, 1), 0)
         self.assertEqual(s13.count_study_reconcile_activity(logs, 7), 0)
 
         ok_redis = subprocess.CompletedProcess(["kubectl"], 0, "\n", "")
