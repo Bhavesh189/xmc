@@ -25,7 +25,11 @@ spec:
   template:
     metadata:
       annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/reconciler/configmap.yaml") . | sha256sum }}
         checksum/db-config: {{ include (print $.Template.BasePath "/db-config.yaml") . | sha256sum }}
+        {{- with (include "xmanager-cloud.postgresSecretChecksumAnnotation" .) }}
+        {{ . }}
+        {{- end }}
       labels:
         app: reconciler
     spec:
@@ -96,7 +100,8 @@ spec:
             port: 8080
           initialDelaySeconds: 15
           periodSeconds: 20
-        {{- if or $gac $remoteK8s.enabled }}
+        {{- $pgCaCert := include "xmanager-cloud.postgresCaCertEnabled" . }}
+        {{- if or $gac $remoteK8s.enabled $pgCaCert }}
         volumeMounts:
         {{- if $gac }}
         - name: gcp-secrets-fallback
@@ -108,8 +113,9 @@ spec:
           mountPath: /etc/remote-k8s
           readOnly: true
         {{- end }}
+        {{- include "xmanager-cloud.postgresCaVolumeMount" . | nindent 8 }}
         {{- end }}
-      {{- if or $gac $remoteK8s.enabled }}
+      {{- if or $gac $remoteK8s.enabled $pgCaCert }}
       volumes:
       {{- if $gac }}
       - name: gcp-secrets-fallback
@@ -127,4 +133,5 @@ spec:
           - key: kubeconfig
             path: kubeconfig
       {{- end }}
+      {{- include "xmanager-cloud.postgresCaVolume" . | nindent 6 }}
       {{- end }}

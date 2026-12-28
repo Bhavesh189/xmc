@@ -40,6 +40,7 @@ CREATE TABLE Experiments (
   CompleteTime TIMESTAMPTZ,
   ExperimentType BIGINT NOT NULL DEFAULT 1, -- Experiment.ExperimentType; legacy rows default to STANDARD.
   StudyConfig BYTEA, -- Experiment.study_config (cloud.xmanager.v1.StudyConfig). NULL unless the experiment is a STUDY.
+  StudyFinalizationPending BOOLEAN NOT NULL DEFAULT FALSE, -- ExperimentStatus.study_finalization_pending; legacy rows default to FALSE.
   PRIMARY KEY (Xid)
 );
 
@@ -115,6 +116,8 @@ CREATE INDEX WorkUnitsByQueueName ON WorkUnits (QueueName);
 -- Partial index for active work unit queries by position.
 CREATE INDEX WorkUnitsByQueueAndPosition ON WorkUnits (QueueName, SortPhase DESC, PositionInQueue ASC, CreateTime ASC, WorkUnitId ASC, Xid ASC)
   INCLUDE (IsPendingOrRunningJob) WHERE IsPendingOrRunningJob IS NOT NULL;
+-- Enforces per-experiment trial_id uniqueness for STUDY work units while allowing NULL TrialId on STANDARD work units.
+CREATE UNIQUE INDEX WorkUnitsByExperimentAndTrialId ON WorkUnits (Xid, TrialId) WHERE TrialId IS NOT NULL;
 
 -- Table that holds the list of operations.
 CREATE TABLE Operations (
@@ -213,21 +216,6 @@ CREATE TABLE ChartPlots (
   PRIMARY KEY (ChartId, PlotId),
   FOREIGN KEY (ChartId) REFERENCES Charts (ChartId) ON DELETE CASCADE
 );
-
--- WorkUnitId is nullable (mirrors Artifacts), so it is kept outside the primary key.
-CREATE TABLE ArtifactCharts (
-  Xid BIGINT NOT NULL,
-  WorkUnitId BIGINT,
-  ArtifactId BIGINT NOT NULL,
-  ArtifactChartId TEXT NOT NULL,
-  ChartId TEXT NOT NULL,
-  CreatedAt TIMESTAMPTZ NOT NULL,
-  PRIMARY KEY (Xid, ArtifactId, ArtifactChartId),
-  FOREIGN KEY (Xid, ArtifactId) REFERENCES Artifacts (Xid, ArtifactId) ON DELETE CASCADE,
-  CONSTRAINT FK_ArtifactChart_ChartId FOREIGN KEY (ChartId) REFERENCES Charts (ChartId)
-);
-
-CREATE INDEX ArtifactChartsByChartId ON ArtifactCharts (ChartId);
 
 CREATE TABLE Components (
   ComponentId BIGINT NOT NULL,

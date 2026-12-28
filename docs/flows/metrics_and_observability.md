@@ -102,7 +102,9 @@ Pub/Sub topic instead, using the same composite key for ordering. The rest of th
 describes the Redpanda path, which is what the ClickHouse consumer below expects.
 
 The Gateway is deliberately unreachable from outside the cluster — a `ClusterIP` service behind a
-`NetworkPolicy`, with no `HTTPRoute`. Its clients are pods.
+`NetworkPolicy` (`ingestion-gateway-network-policy`), with no `HTTPRoute`. Its clients are pods
+labeled `xmc.google.com/metrics-client: "true"` running in queue namespaces labeled
+`xmc.google.com/metrics-client-namespace: "true"` (or in the gateway's own namespace).
 
 ### 1.3 Storage — Redpanda to ClickHouse
 
@@ -126,8 +128,9 @@ name, so those lead the key and let ClickHouse prune almost everything before re
 
 `GetChartData` resolves the chart, authorizes the caller against the experiment's XID ACLs — the
 _same_ check the ESS applies, so dashboards cannot leak data the user could not read directly —
-and compiles the plot spec into SQL against `xmc_metrics`. `PARALLEL_COORDINATES` plots are the
-exception: they read the study configuration and work units from the experiment store instead (see
+and compiles the plot spec into SQL against `xmc_metrics`. `PARALLEL_COORDINATES` plots combine
+the study configuration and work unit parameters from the experiment store with a single batched
+goal-best objective query against the metrics store (see
 [Study Lifecycle](study_lifecycle.md#3-study-visualization-parallel-coordinates-chart)).
 
 Charts are downsampled server-side. The client sends its plot width in pixels; the engine divides
@@ -167,7 +170,7 @@ graph LR
     CL["Cloud Logging"]
     SK["Log sink<br/>(filtered)"]
     PS[("Pub/Sub topic")]
-    LM["Log Monitor<br/>(GKE / Cloud Run)"]
+    LM["Log Monitor<br/>(GKE)"]
     SP[("Spanner")]
     UI["Web UI"]
 
@@ -178,8 +181,7 @@ graph LR
 A Cloud Logging sink, provisioned by
 [`deploy/ctk_v2/modules/log_monitor`](../../deploy/ctk_v2/modules/log_monitor), filters container
 logs and routes them to a Pub/Sub topic with a dead-letter topic attached. The Log Monitor
-subscribes to it as a GKE `Deployment` by default (`log_monitor_deployment_enabled: true`, or as a
-Cloud Run service when set to `false`).
+subscribes to it as a GKE `Deployment` (`log_monitor_deployment_enabled: true`).
 
 For each entry it:
 
@@ -195,11 +197,10 @@ Those messages surface through
 [`ListStatusMessages`](experiment_lifecycle.md#7-status-messages) alongside the scheduling and
 startup diagnostics written by the [Reconciler](reconciliation.md).
 
-**Deployment modes.** The Log Monitor reads a Pub/Sub subscription and writes Spanner —
-it never touches the Kubernetes API. By default it runs as an in-cluster GKE `Deployment`
-(`log_monitor_deployment_enabled: true`); setting `log_monitor_deployment_enabled: false` deploys
-it as a Cloud Run service outside the cluster instead. It is also optional: environments that
-do not enable the Log Monitor simply get no parsed application errors.
+**Deployment mode.** The Log Monitor reads a Pub/Sub subscription and writes Spanner —
+it never touches the Kubernetes API. It runs as an in-cluster GKE `Deployment` gated by
+`log_monitor_deployment_enabled` (default `true`). It is optional: environments that disable
+the Log Monitor simply get no parsed application errors.
 
 The `XMC LOG:` convention is what makes this affordable. Ingesting every line every job prints
 would be expensive and mostly noise, so the sink filters, and users opt into the pipeline by
@@ -219,7 +220,7 @@ The Health Service answers "is XMC working?" for the UI's status page and for op
 | Actuator                  | HTTP `GET /readyz`                                                           |
 | Reconciler                | HTTP `GET /readyz`                                                           |
 | XID Service               | gRPC health check on `xmc.XidService`                                        |
-| Log Monitor               | HTTP `GET /readyz` on `log-monitor-service` (GKE) or Cloud Run service state |
+| Log Monitor               | HTTP `GET /readyz` on `log-monitor-service`                                  |
 | Redis                     | `PING`                                                                       |
 | Spanner ESS / Spanner XID | Connectivity **plus schema version comparison**                              |
 

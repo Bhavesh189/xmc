@@ -15,12 +15,15 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"os"
 	"time"
 
+	"xmanager_cloud/internal/auth"
 	"xmanager_cloud/internal/configutil"
 	"xmanager_cloud/internal/featureflags"
+	"xmanager_cloud/internal/logging"
 	"xmanager_cloud/internal/storage/dbconfig"
 )
 
@@ -35,8 +38,8 @@ type Config struct {
 	XidAddr                    string
 	ActuatorURL                string
 	ReconcilerURL              string
+	LogMonitorEnabled          bool
 	LogMonitorURL              string
-	LogMonitorResourceName     string
 	ConfigDir                  string
 	DB                         dbconfig.Config
 	RedisAddr                  string
@@ -49,6 +52,8 @@ type Config struct {
 	FeatureFlags               featureflags.Flags
 	SchedulingResumeBatchSize  int
 	SchedulingResumeMaxBacklog int
+	IAPIssuer                  string
+	JWKSURL                    string
 }
 
 var buildVersion string
@@ -68,8 +73,8 @@ func init() {
 	configutil.StringEnv(&cfg.XidAddr, "health_xid_addr", "xid-svc:50051")
 	configutil.StringEnv(&cfg.ActuatorURL, "health_actuator_url", "http://actuator-service:8080")
 	configutil.StringEnv(&cfg.ReconcilerURL, "health_reconciler_url", "http://reconciler-svc:8080")
+	configutil.BoolEnv(&cfg.LogMonitorEnabled, "health_log_monitor_enabled", true)
 	configutil.StringEnv(&cfg.LogMonitorURL, "health_log_monitor_url", "")
-	configutil.StringEnv(&cfg.LogMonitorResourceName, "health_log_monitor_resource_name", "")
 	configutil.StringEnv(&cfg.RedisAddr, "health_redis_addr", "")
 	configutil.StringEnv(&cfg.AppVersion, "health_app_version", "")
 	configutil.StringEnv(&cfg.ObservabilityURL, "health_observability_url", "")
@@ -80,6 +85,7 @@ func init() {
 	cfg.FeatureFlags = featureflags.Load()
 	configutil.IntEnv(&cfg.SchedulingResumeBatchSize, "health_scheduling_resume_batch_size", 100)
 	configutil.IntEnv(&cfg.SchedulingResumeMaxBacklog, "health_scheduling_resume_max_backlog", 500)
+	loadJWKSConfig()
 	if cfg.SchedulingResumeBatchSize <= 0 {
 		cfg.SchedulingResumeBatchSize = 100
 	}
@@ -99,6 +105,11 @@ func init() {
 	flag.StringVar(&cfg.TLSCertFile, "tls_cert_file", "", "The TLS certificate file path.")
 	flag.StringVar(&cfg.TLSKeyFile, "tls_key_file", "", "The TLS private key file path.")
 	flag.StringVar(&cfg.ConfigDir, "config_dir", "/config", "The directory where ConfigMaps are mounted.")
+	flag.StringVar(&cfg.JWKSURL, "health_jwks_url", cfg.JWKSURL, "The JWKS endpoint URL for verifying OIDC tokens.")
+}
+
+func loadJWKSConfig() {
+	configutil.StringEnv(&cfg.JWKSURL, "health_jwks_url", "")
 }
 
 // LoadConfig loads and returns the configuration.
@@ -107,6 +118,13 @@ func LoadConfig() (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	cfg.DB = dbCfg
-	return &cfg, nil
+	localCfg := cfg
+	localCfg.DB = dbCfg
+	iapEnv := os.Getenv("IAP_EXPECTED_ISSUER")
+	oidcEnv := os.Getenv("OIDC_ISSUER_URL")
+	if iapEnv == "" && oidcEnv == "" {
+		logging.Warn(context.Background(), "IAP_EXPECTED_ISSUER and OIDC_ISSUER_URL are not set or empty, using default issuer")
+	}
+	localCfg.IAPIssuer = auth.ResolveIAPIssuer(iapEnv, oidcEnv)
+	return &localCfg, nil
 }

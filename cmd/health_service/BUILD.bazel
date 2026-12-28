@@ -53,7 +53,6 @@ go_library(
         "@com_github_prometheus_client_golang//prometheus/promhttp",
         "@org_golang_google_api//cloudidentity/v1beta1",
         "@org_golang_google_api//option",
-        "@org_golang_google_api//run/v2:run",
         "@org_golang_google_grpc//:grpc",
         "@org_golang_google_grpc//codes",
         "@org_golang_google_grpc//credentials/insecure",
@@ -81,6 +80,10 @@ go_binary(
 oci_image_for_service(
     name = "health_service_image",
     binary = ":health_service",
+    schema_versions = {
+        "ess": "//internal/storage/spanner/migrations/version:ess_version_txt",
+        "xid": "//internal/storage/spanner/migrations/version:xid_version_txt",
+    },
 )
 
 go_test(
@@ -91,11 +94,13 @@ go_test(
         "health_checker_test.go",
         "lazy_db_client_test.go",
         "list_configs_test.go",
+        "main_test.go",
         "pause_scheduling_test.go",
         "server_test.go",
     ],
     embed = [":health_service_lib"],
     deps = [
+        "//api/protos/components/v1alpha1",
         "//api/protos/xid:messages_go_proto",
         "//internal/auth",
         "//internal/broadcast",
@@ -106,18 +111,20 @@ go_test(
         "//internal/storage/factory",
         "//internal/storage/testing",
         "//internal/task_queue_redis/redisclient",
+        "//pkg/auth/jwks/jwkstest",
         "//pkg/auth/oauth2",
+        "//pkg/components/cms",
+        "//pkg/components/store/memory",
         "@com_github_google_go_cmp//cmp",
         "@com_github_google_uuid//:uuid",
         "@com_github_prometheus_client_golang//prometheus/testutil",
         "@com_google_cloud_go_iam//apiv1/iampb",
-        "@org_golang_google_api//option",
-        "@org_golang_google_api//run/v2:run",
         "@org_golang_google_grpc//:grpc",
         "@org_golang_google_grpc//codes",
         "@org_golang_google_grpc//credentials/insecure",
         "@org_golang_google_grpc//health",
         "@org_golang_google_grpc//status",
+        "@org_golang_google_protobuf//proto",
         "@org_golang_google_protobuf//testing/protocmp",
     ],
 )

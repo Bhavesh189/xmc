@@ -60,7 +60,10 @@ and leaves its XID entry in place.
 rules, `experiment_type` must be a known value, and a missing or `UNSPECIFIED` `experiment_type` is
 normalized to `STANDARD` before the experiment is stored. `study_config` is required when the type
 is `STUDY` and rejected for every other type. A study config must have a single objective metric, a
-supported search algorithm, and valid parameters; see
+supported search algorithm, valid parameters, and an immutable `trial_template` (`Executable` +
+optional `Priority`) that passes `JobSetExecutable` and `${trial.<parameter_id>}` placeholder
+validation (single-job append mode or full parameter coverage via `${trial.<parameter_id>}` in
+container `args_list` entries, with `${input.*}` rejected); see
 [STUDY Experiments](../../cmd/experiment_state_server/README.md#study-experiments).
 
 **Authorization (step 3).** Because there is no XID entry to check against yet, ESS authorizes the
@@ -82,19 +85,21 @@ runs one storage transaction, serializable for experiment types with component r
 
 1. **Resolve components**: repeat the requirement check authoritatively and read the records of the
    required components and their transitive dependencies.
-2. **Clamp the study budget**: for a `STUDY`, cap `study_config.max_trial_budget` at the resolved
-   `hpo` component's `parameters.maxTrialBudget` (`1000` when missing or invalid) and attach a
-   persisted `WARNING` status message when the budget is lowered
+2. **Clamp study limits**: for a `STUDY`, independently cap `study_config.max_trial_budget` at the
+   resolved `hpo` component's `parameters.maxTrialBudget` (`1000` when missing or invalid) and
+   `study_config.max_parallel_trials` at `parameters.maxParallelTrials` (`100` when missing or
+   invalid), attaching a persisted `WARNING` status message for each lowered limit (joined with
+   `"; "` when both are lowered)
    ([`internal/experiment/studybudget.go`](../../internal/experiment/studybudget.go)).
-3. **Insert the experiment** with the effective budget.
+3. **Insert the experiment** with the effective study limits.
 4. **Pin components**: write each resolved component as an `ExperimentComponentSnapshots` row at its
    current generation, after the experiment row it references.
-5. **Record the initial status message history**, including the clamp warning.
+5. **Record the initial status message history**, including any clamp warnings.
 
 The repeated check closes the window between the pre-check and the transaction: an unmet requirement
 found there still returns `FAILED_PRECONDITION` and leaves no experiment row, while other storage
 errors return `INTERNAL`. A retried transaction starts again from the requested status and study
-config, so the budget is never clamped twice.
+config, so limits are never clamped twice and warnings are not duplicated.
 
 **Study post-commit hooks (steps 10a–10b).** After the transaction commits, ESS runs two best-effort
 side effects for a `STUDY` (`STANDARD` experiments skip both):
@@ -113,7 +118,9 @@ side effects for a `STUDY` (`STANDARD` experiments skip both):
   (`xmc:study-reconcile-lock:{xid}`), acknowledging contended duplicate ticks without reconciling; a
   payload that does not name a valid experiment or a `STUDY` whose `StudyConfig` fails validation
   goes straight to the `xmc-study-reconcile-dlq-stream` dead-letter stream. Each submission enqueues
-  one tick (delivered at least once); periodic ticks are not implemented yet.
+  an initial tick (delivered at least once), and for `ACTIVE` `STUDY` experiments the Study
+  Controller schedules the next reconcile tick `10s` later in Redis (`delayed:xmc-study-reconcile-stream:*`)
+  until the study is cancelled or reaches a terminal state.
 - **Parallel-coordinates chart provisioning (step 10b)**: when a Dashboard Service observer is
   configured (`ess_dashboard_service_addr` non-empty via environment variable or the `ess-config`
   ConfigMap), ESS allocates a child artifact XID and persists a

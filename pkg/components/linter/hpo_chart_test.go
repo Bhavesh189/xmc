@@ -51,9 +51,10 @@ type studyControllerWorkload struct {
 				ServiceAccountName            string `yaml:"serviceAccountName"`
 				TerminationGracePeriodSeconds int    `yaml:"terminationGracePeriodSeconds"`
 				Containers                    []struct {
-					Image string   `yaml:"image"`
-					Args  []string `yaml:"args"`
-					Env   []struct {
+					Image           string   `yaml:"image"`
+					ImagePullPolicy string   `yaml:"imagePullPolicy"`
+					Args            []string `yaml:"args"`
+					Env             []struct {
 						Name      string `yaml:"name"`
 						Value     string `yaml:"value"`
 						ValueFrom struct {
@@ -70,11 +71,11 @@ type studyControllerWorkload struct {
 }
 
 type studyControllerSummary struct {
-	Kind, Name, ServiceAccount, Image string
-	Replicas                          int
-	TerminationGracePeriodSeconds     int
-	PodLabels                         map[string]string
-	Args                              []string
+	Kind, Name, ServiceAccount, Image, ImagePullPolicy string
+	Replicas                                           int
+	TerminationGracePeriodSeconds                      int
+	PodLabels                                          map[string]string
+	Args                                               []string
 	// Env maps every container environment variable to its value, or to
 	// "secretKeyRef:<secret>/<key>" when it is read from a Secret.
 	Env map[string]string
@@ -121,7 +122,7 @@ func summarizeStudyController(t *testing.T, manifest string) studyControllerSumm
 		return got
 	}
 	c := w.Spec.Template.Spec.Containers[0]
-	got.Image, got.Args = c.Image, c.Args
+	got.Image, got.ImagePullPolicy, got.Args = c.Image, c.ImagePullPolicy, c.Args
 	for _, e := range c.Env {
 		if got.Env == nil {
 			got.Env = map[string]string{}
@@ -154,7 +155,7 @@ func TestHPOChart_BridgeReleaseRendersWorkload(t *testing.T) {
 
 	want := studyControllerSummary{
 		Kind: "Deployment", Name: "xmc-study-controller", ServiceAccount: "xmc-study-controller",
-		Image: "registry.example.com/xmc/study-controller-dev:v7", Replicas: 1,
+		Image: "registry.example.com/xmc/study-controller-dev:v7", ImagePullPolicy: "Always", Replicas: 1,
 		PodLabels: map[string]string{
 			"app":                          "xmc-study-controller",
 			"app.kubernetes.io/name":       "xmc-study-controller",
@@ -314,6 +315,65 @@ func TestHPOChart_BridgeReleaseRequiresBridgeConfig(t *testing.T) {
 	}
 }
 
+// TestHPOChart_NonProdOIDCEnv checks that non-prod OIDC environment variables are rendered only
+// when hpoDeployment.isNonProdAuth is true, without mounting jwt-secret, and fail fast if required
+// OIDC values are missing.
+func TestHPOChart_NonProdOIDCEnv(t *testing.T) {
+	t.Parallel()
+
+	rendered, err := renderChartWithValues(hpoChartDir(t), "xmc-cmp-hpo", withBridgeValues(map[string]any{
+		"hpoDeployment": map[string]any{
+			"enabled":       true,
+			"isNonProdAuth": true,
+			"oidcTokenUrl":  "http://dex.dex.svc.cluster.local:5556/dex/token",
+			"oidcClientId":  "xmc-client",
+		},
+	}))
+	if err != nil {
+		t.Fatalf("renderChartWithValues(xmc-cmp-hpo) failed: %v", err)
+	}
+	wantEnv := map[string]string{
+		"REDIS_PASSWORD":   "secretKeyRef:redis-secret/redis-password",
+		"IS_NON_PROD_AUTH": "true",
+		"TOKEN_URL":        "http://dex.dex.svc.cluster.local:5556/dex/token",
+		"CLIENT_ID":        "xmc-client",
+		"CLIENT_SECRET":    "secretKeyRef:backend-oauth-secrets/client-secret",
+		"OIDC_USERNAME":    "secretKeyRef:study-controller-oidc/username",
+		"OIDC_PASSWORD":    "secretKeyRef:study-controller-oidc/password",
+	}
+	if diff := cmp.Diff(wantEnv, summarizeStudyController(t, rendered[hpoDeploymentFile]).Env); diff != "" {
+		t.Errorf("xmc-study-controller Env mismatch (-want +got):\n%s", diff)
+	}
+	if strings.Contains(rendered[hpoDeploymentFile], "jwt-secret") {
+		t.Errorf("xmc-study-controller Deployment must not mount jwt-secret, got:\n%s", rendered[hpoDeploymentFile])
+	}
+	assertWellFormedManifests(t, rendered[hpoDeploymentFile])
+
+	for _, tc := range []struct {
+		name    string
+		values  map[string]any
+		wantErr string
+	}{
+		{
+			name:    "missing oidcTokenUrl",
+			values:  withBridgeValues(map[string]any{"hpoDeployment": map[string]any{"enabled": true, "isNonProdAuth": true, "oidcClientId": "xmc-client"}}),
+			wantErr: "hpoDeployment.oidcTokenUrl is required",
+		},
+		{
+			name:    "missing oidcClientId",
+			values:  withBridgeValues(map[string]any{"hpoDeployment": map[string]any{"enabled": true, "isNonProdAuth": true, "oidcTokenUrl": "http://dex/token"}}),
+			wantErr: "hpoDeployment.oidcClientId is required",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if _, err := renderChartWithValues(hpoChartDir(t), "xmc-cmp-hpo", tc.values); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("renderChartWithValues() error = %v, want one containing %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
 // TestHPOChart_ProfileReleaseRendersOnlyComponent renders the hpo chart outside an xmc-cmp-*
 // release: only the Component CR is rendered, with spec.imageTag from imageTag. It needs no
 // hpoDeployment.redisAddr.
@@ -334,21 +394,25 @@ func TestHPOChart_ProfileReleaseRendersOnlyComponent(t *testing.T) {
 	}
 }
 
-// TestHPOChart_ComponentMaxTrialBudget checks that spec.parameters.maxTrialBudget defaults to "1000"
-// and renders overrides as strings, which the Experiment State Server parses.
-func TestHPOChart_ComponentMaxTrialBudget(t *testing.T) {
+// TestHPOChart_ComponentLimitParameters checks that spec.parameters.maxTrialBudget defaults to
+// "1000", spec.parameters.maxParallelTrials defaults to "100", and overrides render as strings
+// which the Experiment State Server parses.
+func TestHPOChart_ComponentLimitParameters(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
 		name   string
 		values map[string]any
-		want   string
+		want   map[string]any
 	}{
-		{name: "default", values: map[string]any{"enabled": true}, want: "1000"},
-		{name: "empty parameters", values: map[string]any{"parameters": map[string]any{}}, want: "1000"},
-		{name: "string override", values: map[string]any{"parameters": map[string]any{"maxTrialBudget": "250"}}, want: "250"},
-		{name: "integer override", values: map[string]any{"parameters": map[string]any{"maxTrialBudget": 5000}}, want: "5000"},
+		{name: "default", values: map[string]any{"enabled": true}, want: map[string]any{"maxTrialBudget": "1000", "maxParallelTrials": "100"}},
+		{name: "empty parameters", values: map[string]any{"parameters": map[string]any{}}, want: map[string]any{"maxTrialBudget": "1000", "maxParallelTrials": "100"}},
+		{name: "string maxTrialBudget override", values: map[string]any{"parameters": map[string]any{"maxTrialBudget": "250"}}, want: map[string]any{"maxTrialBudget": "250", "maxParallelTrials": "100"}},
+		{name: "integer maxTrialBudget override", values: map[string]any{"parameters": map[string]any{"maxTrialBudget": 5000}}, want: map[string]any{"maxTrialBudget": "5000", "maxParallelTrials": "100"}},
 		// Helm parses YAML integers as float64, which toString would render as "1e+06".
-		{name: "large float override", values: map[string]any{"parameters": map[string]any{"maxTrialBudget": float64(1000000)}}, want: "1000000"},
+		{name: "large float maxTrialBudget override", values: map[string]any{"parameters": map[string]any{"maxTrialBudget": float64(1000000)}}, want: map[string]any{"maxTrialBudget": "1000000", "maxParallelTrials": "100"}},
+		{name: "string maxParallelTrials override", values: map[string]any{"parameters": map[string]any{"maxParallelTrials": "25"}}, want: map[string]any{"maxTrialBudget": "1000", "maxParallelTrials": "25"}},
+		{name: "integer maxParallelTrials override", values: map[string]any{"parameters": map[string]any{"maxParallelTrials": 250}}, want: map[string]any{"maxTrialBudget": "1000", "maxParallelTrials": "250"}},
+		{name: "large float maxParallelTrials override", values: map[string]any{"parameters": map[string]any{"maxParallelTrials": float64(1000000)}}, want: map[string]any{"maxTrialBudget": "1000", "maxParallelTrials": "1000000"}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -365,7 +429,7 @@ func TestHPOChart_ComponentMaxTrialBudget(t *testing.T) {
 			if err := yaml.Unmarshal([]byte(rendered[hpoComponentFile]), &comp); err != nil {
 				t.Fatalf("failed to unmarshal rendered Component: %v", err)
 			}
-			if diff := cmp.Diff(map[string]any{"maxTrialBudget": tc.want}, comp.Spec.Parameters); diff != "" {
+			if diff := cmp.Diff(tc.want, comp.Spec.Parameters); diff != "" {
 				t.Errorf("spec.parameters mismatch (-want +got):\n%s", diff)
 			}
 		})
@@ -403,6 +467,34 @@ func TestHPOChart_StudyControllerServiceAccount(t *testing.T) {
 				t.Errorf("%s contains %q = %v, want %v:\n%s", tc.file, tc.want, got, tc.wantOut, rendered[tc.file])
 			}
 			assertWellFormedManifests(t, rendered[tc.file])
+		})
+	}
+}
+
+// TestHPOChart_ImagePullPolicy checks that xmc-study-controller defaults imagePullPolicy to Always
+// and honors bridge-injected hpoDeployment.imagePullPolicy overrides.
+func TestHPOChart_ImagePullPolicy(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name   string
+		values map[string]any
+		want   string
+	}{
+		{name: "default", values: withBridgeValues(nil), want: "Always"},
+		{name: "empty falls back to Always", values: withBridgeValues(map[string]any{"hpoDeployment": map[string]any{"imagePullPolicy": ""}}), want: "Always"},
+		{name: "IfNotPresent", values: withBridgeValues(map[string]any{"hpoDeployment": map[string]any{"imagePullPolicy": "IfNotPresent"}}), want: "IfNotPresent"},
+		{name: "Never", values: withBridgeValues(map[string]any{"hpoDeployment": map[string]any{"imagePullPolicy": "Never"}}), want: "Never"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			rendered, err := renderChartWithValues(hpoChartDir(t), "xmc-cmp-hpo", tc.values)
+			if err != nil {
+				t.Fatalf("renderChartWithValues(xmc-cmp-hpo) failed: %v", err)
+			}
+			if got := summarizeStudyController(t, rendered[hpoDeploymentFile]).ImagePullPolicy; got != tc.want {
+				t.Errorf("imagePullPolicy = %q, want %q", got, tc.want)
+			}
 		})
 	}
 }

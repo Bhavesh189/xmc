@@ -41,6 +41,7 @@ from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
 import dotenv
+import xm_cloud
 from absl import app
 from google.protobuf import json_format
 from training_metrics import (
@@ -57,8 +58,7 @@ from xdash import (
     scatter_plot,
     summary_kpi_plot,
 )
-from xmanager import xm_cloud
-from xmanager.xm_cloud import snapshot_code
+from xm_cloud import snapshot_code
 from xmanager_cloud.experiment_state_server.proto import (
     api_pb2 as ess_api_pb2,
     artifact_pb2,
@@ -119,8 +119,7 @@ def _resolve_dashboard_endpoint() -> str:
 
     endpoint = xmanager_endpoint
     for prefix in ("dns:///", "dns://", "grpc://", "https://", "http://"):
-        if endpoint.startswith(prefix):
-            endpoint = endpoint[len(prefix) :]
+        endpoint = endpoint.removeprefix(prefix)
     endpoint = endpoint.split(":")[0]  # Remove port if present
 
     if endpoint.startswith("grpc.api."):

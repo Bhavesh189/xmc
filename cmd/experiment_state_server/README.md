@@ -75,26 +75,50 @@ rejects it with `INVALID_ARGUMENT` when it does not match `experiment_type`.
 An experiment with `experiment_type: STUDY` is a hyperparameter optimization study. Its
 `study_config` ([`study.proto`](../../api/protos/experiment/study.proto)), the `type_config` member
 for studies, carries the search space (`parameters`), the objective (`metrics`), the search
-`algorithm`, `max_trial_budget`, and `max_parallel_trials`. Like `experiment_type`, `study_config`
-is immutable: it is set only by `CreateExperiment`, returned by `GetExperiment` and
-`ListExperiments`, and an `UpdateExperiment` mask that names it fails with `INVALID_ARGUMENT`. It
-cannot be used in list filters.
+`algorithm`, `max_trial_budget`, `max_parallel_trials`, and the immutable `trial_template`
+(`TrialTemplate`, embedding `Executable` and optional `Priority`). Like `experiment_type`,
+`study_config` (including `trial_template`) is immutable: it is set only by `CreateExperiment`,
+returned by `GetExperiment` and `ListExperiments`, and an `UpdateExperiment` mask that names it
+fails with `INVALID_ARGUMENT`. It cannot be used in list filters.
 
 `CreateExperiment` validates the study config before allocating an XID
-([`internal/validator/study.go`](../../internal/validator/study.go)) and returns `INVALID_ARGUMENT`
-unless:
+([`internal/validator/study.go`](../../internal/validator/study.go),
+[`internal/validator/studytemplate.go`](../../internal/validator/studytemplate.go)) and returns
+`INVALID_ARGUMENT` unless:
 
 - `study_config` is set exactly when `experiment_type` is `STUDY`.
 - There is exactly one metric (a single objective) with a `MAXIMIZE` or `MINIMIZE` goal and a
   printable `metric_id` of at most 256 bytes without surrounding whitespace.
 - `algorithm` is `RANDOM_SEARCH`, `QUASI_RANDOM_SEARCH`, or `GRID_SEARCH`.
-- There are 1 to 100 parameters with unique IDs. Trials receive each parameter as a
-  `--<parameter_id>=<value>` flag, so IDs must match `^[A-Za-z_][A-Za-z0-9_.-]*$` and be at most 128
-  characters long.
+- There are 1 to 100 parameters with unique IDs matching `^[A-Za-z_][A-Za-z0-9_.-]*$` (at most
+  128 characters).
 - Double and integer bounds satisfy `min_value <= max_value` (equal bounds fix the parameter) and
   double bounds are finite. Categorical and discrete parameters have 1 to 1000 unique values.
   `LOG` and `REVERSE_LOG` scales require positive values, and categorical parameters take no scale.
 - `max_trial_budget` and `max_parallel_trials` are positive.
+- `trial_template` is non-nil, `trial_template.priority` is a known `Priority` enum value, and
+  `trial_template.executable` passes the same `JobSetExecutable` validation as `CreateWorkUnit`
+  (reported under `experiment.study_config.trial_template.executable...`).
+- Placeholder and parameter-delivery merge rules hold across `trial_template.executable.jobset.jobs`:
+  - **Single-job append mode (no `${trial.*}` placeholders)**: valid only when `jobset.jobs` has
+    1 job; trial dispatch appends `--<parameter_id>=<value>` to the primary container's `args_list`.
+  - **Placeholder substitution mode (`${trial.<parameter_id>}`)**: allowed only in container
+    `args_list` entries (`spec`, `sidecars`, `init_containers`) of any job, and **required** when
+    `len(jobset.jobs) > 1` (multi-job templates without placeholders are rejected; no implicit
+    broadcast). Every `${trial.<id>}` must name a declared parameter, every declared parameter must
+    be referenced at least once, and any referenced `CategoricalValueSpec` must restrict all values
+    to `^[A-Za-z0-9_.:/=+-]+$`.
+  - **Reserved / malformed placeholders**: `${input.*}` is rejected everywhere (reserved),
+    unclosed `${trial.` or empty `${trial.}` is rejected in `args_list`, `${trial.` is rejected in
+    `docker_image`, `command`, deprecated `args`/`env_vars` maps, and structured `env`
+    (`name`/`value`), while other `${...}` expressions (e.g. `${VAR}`, `${HOME}`) pass through
+    unchanged.
+
+When trials are dispatched from `trial_template` (both in single-job `--<parameter_id>=<value>`
+append mode and `${trial.<parameter_id>}` substitution mode), parameter values follow a single
+formatting contract: integral values (including integer-valued `google.protobuf.Struct` numbers)
+format without `.0`, doubles format in shortest round-trip representation, and categorical values
+are emitted verbatim.
 
 A study requires the `hpo` component, which depends on `vizier` and `clickhouse`; `hpo` and `vizier`
 ship, disabled by default, in the [`stable-2026b` profile](../../deploy/profiles/stable-2026b/README.md). `CreateExperiment`
@@ -105,14 +129,17 @@ the experiment, then pins them as `ExperimentComponentSnapshots` at their curren
 "uses experimental components" `WARNING` to the status returned by `GetExperiment` and
 `GetExperimentStatus` while the study is `ACTIVE`; the warning is computed at read time and never stored.
 
-The operator limits study size with the `hpo` component parameter `maxTrialBudget` (default `1000`;
-see the [hpo component README](../../deploy/profiles/stable-2026b/components/hpo/README.md)). In the
-creation transaction, ESS caps a larger `max_trial_budget` at that limit, stores the effective value,
-and appends a warning such as `max_trial_budget 5000 exceeds the hpo component limit; clamped to
-1000` to the initial status message, raising it to `WARNING`. Unlike the drift and experimental
-components warnings, this warning is persisted with the experiment and in its status message
-history. On read, drift detection appends its warnings to the stored message instead of replacing
-it, and skips a warning that is already present.
+The operator limits study size and concurrency with the `hpo` component parameters `maxTrialBudget`
+(default `1000`) and `maxParallelTrials` (default `100`; see the
+[hpo component README](../../deploy/profiles/stable-2026b/components/hpo/README.md)). In the creation
+transaction, ESS caps a larger `max_trial_budget` or `max_parallel_trials` independently at its
+configured limit (allowing `max_parallel_trials > max_trial_budget`), stores the effective values,
+and appends a distinct warning such as `max_trial_budget 5000 exceeds the hpo component limit;
+clamped to 1000` or `max_parallel_trials 250 exceeds the hpo component limit; clamped to 100`
+(joined with `"; "` when both are clamped) to the initial status message, raising it to `WARNING`.
+Unlike the drift and experimental components warnings, these warnings are persisted with the
+experiment and in its status message history. On read, drift detection appends its warnings to the
+stored message instead of replacing it, and skips a warning that is already present.
 
 After a study is committed, `CreateExperiment` publishes one protojson `StudyReconcilePayload`
 naming it to the `xmc-study-reconcile-stream` Redis stream (on `-redis_addr`), which the
@@ -149,6 +176,32 @@ A study's work units are its trials, which only the study controller creates. `C
 `STUDY` experiment returns `FAILED_PRECONDITION` without writing anything
 ([`internal/workunit/createworkunit.go`](../../internal/workunit/createworkunit.go)), and rejects
 `parameters` and `trial_id` with `INVALID_ARGUMENT`.
+
+#### Completing Study Launches & Finalization: `UpdateExperimentLaunchState` and `CompleteStudyFinalization`
+
+Only the study controller may transition a `STUDY` experiment's `launch_state` to `COMPLETED`
+([`server/updateexperimentlaunchstate.go`](server/updateexperimentlaunchstate.go),
+[`internal/experiment/updateexperimentlaunchstate.go`](../../internal/experiment/updateexperimentlaunchstate.go))
+or clear `status.study_finalization_pending`
+([`server/completestudyfinalization.go`](server/completestudyfinalization.go),
+[`internal/experiment/completestudyfinalization.go`](../../internal/experiment/completestudyfinalization.go)):
+
+- **Study controller (`parameters.studyControllerServiceAccount`)**: Bypassing XID `WRITER` ACLs and
+  skipping `GetXidEntry` (returning `acls` unset, matching `GetExperiment`), the study controller may
+  call `UpdateExperimentLaunchState(COMPLETED)` on `STUDY` experiments (atomically setting
+  `status.study_finalization_pending = true`). Retrying `COMPLETED` on an already-`COMPLETED`
+  `STUDY` returns the existing experiment idempotently without mutating storage, while calling
+  `COMPLETED` on a `FAILED` `STUDY` returns `FAILED_PRECONDITION`. Calling
+  `UpdateExperimentLaunchState` with `FAILED` or on a non-`STUDY` (`STANDARD`) experiment returns
+  `PERMISSION_DENIED` even if the study controller also holds XID `WRITER` ACLs.
+  Once `active_state == INACTIVE` and `launch_state == COMPLETED`, the study controller calls
+  `CompleteStudyFinalization` to clear `status.study_finalization_pending` to `false` (idempotent on
+  repeat calls; `FAILED_PRECONDITION` while `ACTIVE` or non-`COMPLETED`, `PERMISSION_DENIED` on
+  non-`STUDY` experiments or for non-controller callers).
+- **Regular `WRITER` callers**: Calling `UpdateExperimentLaunchState(COMPLETED)` on a `STUDY`
+  experiment is rejected with `FAILED_PRECONDITION`. `UpdateExperimentLaunchState(FAILED)` remains
+  allowed so clients can mark a study launch failed if setup exits with an error. `STANDARD`
+  experiments are unchanged.
 
 #### Reading Studies & Deployment Admission: `GetExperiment`
 
@@ -187,22 +240,35 @@ experiment's largest work unit ID. ESS checks, in order
 | The experiment is a `STUDY`; other types are not supported yet. | `UNIMPLEMENTED` |
 | The request holds 1 to 500 requests, each work unit is valid, as for `CreateWorkUnit`, and trial IDs are unique in the batch. | `INVALID_ARGUMENT` |
 | Each work unit has a `trial_id` (at most 128 bytes, printable) and `parameters` with exactly one feasible value per `study_config` parameter: a finite number in range for `DOUBLE`, an integral one for `INTEGER`, one of the values for `DISCRETE`, and one of the category strings for `CATEGORICAL`. | `INVALID_ARGUMENT` |
+| Inside the commit transaction, the study's `launch_state` is `LAUNCHING` (and `study_config` is present). | `FAILED_PRECONDITION` |
+| Inside the commit transaction, `total_trials + len(requests) <= max_trial_budget` and `active_trials + len(requests) <= max_parallel_trials` (computed from the locked experiment's `child_state_counts`, excluding terminal states `STOPPED`, `COMPLETED`, `FAILED` from `active_trials`). | `RESOURCE_EXHAUSTED` |
+| Every `(experiment, trial_id)` is unique across all persisted work units of the study (enforced by the `WorkUnitsByExperimentAndTrialId` unique index on both Cloud Spanner and PostgreSQL). | `ALREADY_EXISTS` |
 
 ESS then writes all work units in one transaction
 ([`internal/workunit/batchcreateworkunits.go`](../../internal/workunit/batchcreateworkunits.go)): it
-checks the caller against the `hpo` component again, reads the experiment once, allocates the IDs with a
-single next-ID read, inserts the work units in one write, and updates the experiment's denormalized
-status and resources once. After the commit it records one creation operation per work unit and
-enqueues all creation tasks in one pipelined Redis round trip. A work unit whose operation or task
-cannot be created gets the `FATAL` status message `CreateWorkUnit` uses on enqueue failure
-(`CreateWorkUnit` does not mark `FATAL` if operation creation fails); ESS writes these messages for
-all such work units in one transaction.
-Then any already-recorded `Operation` for such a work unit is marked `Done` with `INTERNAL`, and the RPC
-returns `INTERNAL` naming those work units; the other work units are scheduled. This cleanup runs
-even if the caller cancels the RPC, bounded by its own timeout. Because the trials are already
-stored, the study controller must not create them again when it retries; ESS does not deduplicate
-`trial_id` across batches. `parameters` and `trial_id` are immutable and returned by `GetWorkUnit`
-and `ListWorkUnits`.
+checks the caller against the `hpo` component again, reads and locks the experiment once, revalidates
+`launch_state == LAUNCHING` and remaining `max_trial_budget` / `max_parallel_trials` capacity,
+allocates the IDs with a single next-ID read, inserts the work units in one write (subject to the
+unique `(experiment, trial_id)` index), and updates the experiment's denormalized status and
+resources once. After the commit it records one creation operation per work unit and enqueues all
+creation tasks in one pipelined Redis round trip. A work unit whose operation or task cannot be
+created gets the `FATAL` status message `CreateWorkUnit` uses on enqueue failure (`CreateWorkUnit`
+does not mark `FATAL` if operation creation fails); ESS writes these messages for all such work
+units in one transaction. Then any already-recorded `Operation` for such a work unit is marked
+`Done` with `INTERNAL`, and the RPC returns `INTERNAL` naming those work units; the other work
+units are scheduled. This cleanup runs even if the caller cancels the RPC, bounded by its own
+timeout. Because `(experiment, trial_id)` uniqueness is enforced at the database layer, duplicate
+submissions across batches, stale concurrent holders, or ambiguous commit retries fail atomically
+with `ALREADY_EXISTS` without duplicating trials or leaking budget. `parameters` and `trial_id` are
+immutable and returned by `GetWorkUnit` and `ListWorkUnits`.
+
+#### Rejecting Manual Study Trial Restarts
+
+`RestartWorkUnit` and `BatchRestartWorkUnits` reject `STUDY` experiments with `FAILED_PRECONDITION`
+(mirroring unary `CreateWorkUnit`), enforced both early in the handler (so `BatchRestartWorkUnits`
+rejects empty studies too) and inside the `restartWorkUnitExecutions` transaction. Study trials are
+managed exclusively by the study controller and cannot be restarted manually; `STANDARD` experiment
+restart behavior is unchanged.
 
 ##### Trust Boundary
 
@@ -211,9 +277,13 @@ every other user, calls with their own identity. The email comes from the Google
 that ESS verifies (the `x-goog-user-email` header is not trusted), so it never matches the
 configured study controller, and `BatchCreateWorkUnits` fails with `PERMISSION_DENIED`. XID ACLs
 grant nothing there. Conversely, the configured `parameters.studyControllerServiceAccount` identity
-bypasses deployment admission and XID ACLs to call `GetExperiment` and `BatchCreateWorkUnits` on all
-`STUDY` experiments (on non-`STUDY` experiments, `GetExperiment` returns `PERMISSION_DENIED` and
-`BatchCreateWorkUnits` returns `UNIMPLEMENTED`).
+bypasses deployment admission and XID ACLs to call `GetExperiment`, `ListWorkUnits`,
+`BatchCreateWorkUnits`, `UpdateExperimentLaunchState(COMPLETED)`, and `CompleteStudyFinalization`
+on all `STUDY` experiments (on non-`STUDY` experiments, `GetExperiment`, `ListWorkUnits`,
+`UpdateExperimentLaunchState`, and `CompleteStudyFinalization` return `PERMISSION_DENIED` and
+`BatchCreateWorkUnits` returns `UNIMPLEMENTED`; on `STUDY` experiments,
+`UpdateExperimentLaunchState(FAILED)` also returns `PERMISSION_DENIED`). Non-controller callers
+calling `CompleteStudyFinalization` always receive `PERMISSION_DENIED` regardless of XID ACLs.
 
 The check is only as strong as control over the configured identity. These principals can pass it:
 

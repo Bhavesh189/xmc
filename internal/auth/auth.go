@@ -21,6 +21,8 @@ import (
 	"time"
 
 	"google.golang.org/api/cloudidentity/v1beta1"
+	"google.golang.org/api/option"
+	"xmanager_cloud/internal/logging"
 	"xmanager_cloud/pkg/auth/jwks"
 
 	xpb "xmanager_cloud/api/protos/xid"
@@ -42,6 +44,19 @@ const (
 
 // DefaultIAPIssuer is the default IAP issuer.
 const DefaultIAPIssuer = "https://cloud.google.com/iap"
+
+// ResolveIAPIssuer returns configured when non-empty, otherwise oidcIssuer when non-empty, and
+// finally DefaultIAPIssuer. Services that derive a JWKS URL from OIDC_ISSUER_URL use this so the
+// expected issuer matches that OIDC provider when IAP_EXPECTED_ISSUER is unset.
+func ResolveIAPIssuer(configured, oidcIssuer string) string {
+	if configured != "" {
+		return configured
+	}
+	if oidcIssuer != "" {
+		return oidcIssuer
+	}
+	return DefaultIAPIssuer
+}
 
 // AuthorizerInterface defines the methods for an authorizer.
 type AuthorizerInterface interface {
@@ -110,6 +125,40 @@ type AuthorizerParams struct {
 // SetJWKSValidator configures a JWKS token validator for OIDC token verification.
 func (a *Authorizer) SetJWKSValidator(v TokenValidator) {
 	a.jwksValidator = v
+}
+
+// ConfigureJWKSValidator installs a JWKS token validator when jwksURL is non-empty and at least
+// one allowed audience is configured. When jwksURL is set without any audiences, it logs a warning
+// and leaves the validator unset so callers avoid unnecessary outbound JWKS fetches while keeping
+// token validation fail-closed.
+func (a *Authorizer) ConfigureJWKSValidator(ctx context.Context, jwksURL, issuer string, audiences []string) {
+	if jwksURL == "" {
+		return
+	}
+	if len(audiences) == 0 {
+		logging.Warn(ctx, "JWKS URL configured without allowed audiences; skipping JWKS validator", "jwks_url", jwksURL)
+		return
+	}
+	a.SetJWKSValidator(jwks.NewValidator(jwks.ValidatorConfig{
+		JWKSURL:          jwksURL,
+		AllowedAudiences: audiences,
+		ExpectedIssuer:   issuer,
+	}))
+}
+
+// NewCloudIdentityService initializes a Cloud Identity client. When optional is true (e.g.,
+// non-production or local auth modes without GCP credentials), initialization failures log a
+// warning and return (nil, nil) so callers can start without group-based ACL resolution.
+func NewCloudIdentityService(ctx context.Context, optional bool, opts ...option.ClientOption) (*cloudidentity.Service, error) {
+	svc, err := cloudidentity.NewService(ctx, opts...)
+	if err != nil {
+		if optional {
+			logging.Warn(ctx, "Cloud Identity service unavailable; group-based ACL checks disabled", "error", err)
+			return nil, nil
+		}
+		return nil, fmt.Errorf("failed to create cloud identity service: %w", err)
+	}
+	return svc, nil
 }
 
 // NewAuthorizer creates a new Authorizer with an initialized group cache.

@@ -184,10 +184,10 @@ python3 tools/dev_env/dev_env.py build-images experiment_state_server ui --clust
 
 ##### Dynamic Service Discovery & OCI Conventions
 `ImageBuilder` relies on dynamic repository discovery rather than hardcoded service dictionaries:
-- **Automatic Discovery**: Scans `cmd/*/BUILD.bazel` for `oci_image_for_service` or `_image_tarball` definitions.
+- **Automatic Discovery**: Scans `cmd/*/BUILD.bazel` for `oci_image_for_service` or `_image_tarball` definitions, and also discovers `postgres_migrator` from `internal/storage/postgres/migrations/BUILD.bazel`.
 - **Convention Derivation**:
-  - **Bazel Package**: `cmd/<service>`
-  - **Bazel Tarball Target**: `//cmd/<service>:<service>_image_tarball`
+  - **Bazel Package**: `cmd/<service>` (or `internal/storage/postgres/migrations` for `postgres_migrator`)
+  - **Bazel Tarball Target**: `//<package>:<service>_image_tarball`
   - **Output Archive**: `<service>_image_tarball.tar` (under `bazel-bin/` or cross-platform fallback `bazel-out/`)
   - **Docker Tag**: `<service>_image:latest`
 - **Extensibility**: Adding a new Go or UI microservice under `cmd/<service>` with an OCI target works immediately with `dev_env.py build-images` without requiring tooling modifications.
@@ -279,7 +279,7 @@ python3 tools/dev_env/dev_env.py gke-deploy \
 - `--allow-preview-profile`: Required with `--profile` to install a preview profile (`status: preview` in its `profile.yaml`, today `stable-2026b`). Without it, the pre-flight checks fail before changing anything.
 
 > [!NOTE]
-> The `compile` step (and the `app` step of `gke-upgrade`) deletes `ctk-out/<deployment_name>/.ghpc/staged/` before running `gcluster create --force`, so Helm templates removed from the repository are not re-deployed from a stale staged copy. It also passes a SHA-256 of `deploy/helm` as the `helm_chart_content_hash` blueprint variable (recorded in the umbrella Helm release description), so template-only chart changes trigger a real Helm upgrade that prunes removed objects.
+> The `compile` step (and the `app` step of `gke-upgrade`) deletes `ctk-out/<deployment_name>/.ghpc/staged/` before running `gcluster create --force`, so Helm templates removed from the repository are not re-deployed from a stale staged copy. It also passes a combined SHA-256 of `deploy/helm`, `internal/storage/postgres/migrations/ess`, and `internal/storage/postgres/migrations/xid` as the `helm_chart_content_hash` blueprint variable (recorded in the umbrella Helm release description), so template-only or migration-SQL-only changes trigger a real Helm upgrade that prunes removed objects and runs the PostgreSQL migration Job.
 
 > [!IMPORTANT]
 > Avoid storing `terraform.tfstate` inside a Git checkout or worktree: configure a remote GCS backend (`terraform_backend_defaults`) or point `ctk-out` to an external directory outside the repository as documented in [Terraform State Storage (`terraform.tfstate`)](../../deploy/ctk_v2/README.md#terraform-state-storage-terraformtfstate).
@@ -322,6 +322,32 @@ python3 tools/dev_env/dev_env.py deploy --target gke --config ... --dns-project 
 # Equivalent to gke-upgrade
 python3 tools/dev_env/dev_env.py upgrade --target gke --config ...
 ```
+
+---
+
+#### 12. `cleanup-gateway` (Dead-Cluster GKE Gateway Load Balancer Recovery)
+Recovers from abrupt GKE cluster teardowns where `gateway/xmc-gateway` did not finish `networking.gke.io/gateway-finalizer` cleanup before the cluster was deleted. Verifies that the target GKE cluster is absent (live-cluster safety guard), walks GCP Load Balancer references from `xmc-gateway-static-ip-<environment>`, `xmc-cert-map-<environment>`, and `xmc-<deployment_name>-net`, and deletes orphaned resources in top-down dependency order (`forwarding-rules` → `target-https-proxies` / `target-http-proxies` → `url-maps` → `backend-services` → `health-checks` → zonal `k8s1-*` / `gkegw1-*` NEGs → `gkegw1-l7-*` firewall rules).
+
+```bash
+# Preview orphaned Gateway LB resources in deletion order without deleting them
+python3 tools/dev_env/dev_env.py cleanup-gateway \
+  --config deploy/ctk_v2/xmanager-cloud-deployment.yaml \
+  --dry-run
+
+# Execute dead-cluster recovery using explicit project/environment/deployment overrides
+python3 tools/dev_env/dev_env.py cleanup-gateway \
+  --project-id <PROJECT_ID> \
+  --environment <ENV_NAME> \
+  --deployment-name <DEPLOYMENT_NAME>
+```
+
+##### Options
+- `--config`, `-c`: Path to deployment YAML configuration file.
+- `--project-id`, `-p`: Google Cloud project ID override.
+- `--environment`, `-e`: Target environment override.
+- `--deployment-name`: Deployment name override (resolves `xmc-<deployment_name>-<environment>` cluster and `xmc-<deployment_name>-net` VPC network).
+- `--cluster-name`: Explicit GKE cluster name override for the live-cluster safety guard.
+- `--dry-run`: Preview orphaned LB resources in deletion order without deleting them.
 
 ---
 
@@ -452,7 +478,7 @@ The `ChangeDetector` module lists modified files with the shared `tools/common/c
 - `cmd/health_service/**` $\rightarrow$ `health_service`
 - `cmd/rod_data_provider/**` $\rightarrow$ `rod_data_provider`
 - **Shared Code** (`internal/**`, `api/**`, `pkg/**`): Rebuilds and reloads all enabled microservices.
-- **Helm Templates / Manifests** (`deploy/helm/**`, `deploy/local/**`, `test/e2e/manifests/**`): Triggers incremental Helm chart upgrade.
+- **Helm Templates / Manifests & PostgreSQL Migrations** (`deploy/helm/**`, `deploy/local/**`, `test/e2e/manifests/**`, `internal/storage/postgres/migrations/**`): Triggers incremental Helm chart upgrade (and changes under `internal/storage/postgres/migrations/**` also rebuild enabled images via the `internal/**` rule).
 
 ### Iteration Speed Benchmarks
 

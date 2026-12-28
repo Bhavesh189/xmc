@@ -24,10 +24,12 @@ import subprocess
 import sys
 import tempfile
 import traceback
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NoReturn, TextIO
+
+from tools.versioning.semver import parse_semver
 
 DEFAULT_BACKEND = "spanner"
 _LOGGER = logging.getLogger(__name__)
@@ -52,7 +54,6 @@ class DeploymentConfig:
     image_tag: str
     namespace: str = "xmc"
     domain_name: str | None = None
-    log_monitor_deployment_enabled: bool = True
     database_backend: str = DEFAULT_BACKEND
     profile_values: str | None = None
     # None keeps the installed xmc-profile release's profile (DEFAULT_COMPONENT_PROFILE on a fresh install).
@@ -216,7 +217,7 @@ CONFIG_VALIDATION_SCHEMAS = {
     "environment": r"^[a-zA-Z0-9_-]+$",
     "region": r"^[a-z0-9-]+$",
     "domain_name": r"^[a-zA-Z0-9.-]+$",
-    "image_registry": r"^[a-zA-Z0-9./:-]+$",
+    "image_registry": r"^[a-z0-9-]+-docker\.pkg\.dev/[^/]+/[^/]+(/.*)?$",
     "image_tag": r"^[a-zA-Z0-9_.-]+$",
 }
 
@@ -231,7 +232,6 @@ ENV_VAR_MAPPING = {
     "IMAGE_REGISTRY": "image_registry",  # Primary, processed second (wins)
     "BUILD_TAG": "image_tag",
     "XMC_BASE_DOMAIN": "domain_name",
-    "LOG_MONITOR_DEPLOYMENT_ENABLED": "log_monitor_deployment_enabled",
     "DB_BACKEND": "database_backend",
 }
 
@@ -326,6 +326,25 @@ def positive_int_arg(value: str) -> int:
     if parsed is None:
         raise argparse.ArgumentTypeError(f"must be an integer >= 1, got {value!r}")
     return parsed
+
+
+def schema_version_label(db_type: str) -> str:
+    """Returns the canonical OCI image label key recording expected DB schema version."""
+    if db_type not in ("ess", "xid"):
+        raise ValueError(f"Unsupported schema database type {db_type!r}; expected 'ess' or 'xid'.")
+    return f"xmc.google.com/{db_type}-schema-version"
+
+
+def extract_migration_version(migration_files: Sequence[str | Path] | None) -> int:
+    """Extracts the highest numeric migration version prefix from SQL file paths."""
+    if not migration_files:
+        return 0
+    versions = (
+        int(prefix)
+        for path in migration_files
+        if (prefix := Path(path).name.partition("_")[0]).isdigit()
+    )
+    return max(versions, default=0)
 
 
 def _parse_yaml_vars_line_fallback(content: str) -> dict[str, Any]:
@@ -430,9 +449,6 @@ def load_and_validate_config(
         image_tag=config["image_tag"],
         domain_name=config.get("domain_name"),
         namespace=config.get("namespace", "xmc"),
-        log_monitor_deployment_enabled=parse_bool_flag(
-            config.get("log_monitor_deployment_enabled", True)
-        ),
         database_backend=_resolve_database_backend(config.get("database_backend", DEFAULT_BACKEND)),
     )
 
@@ -574,6 +590,47 @@ def configure_docker_auth(config: DeploymentConfig) -> None:
         log_info(f"Non-GCP registry detected ({registry_host}). Skipping gcloud credential helper.")
 
 
+@dataclass(frozen=True)
+class ServiceImageSpec:
+    """Metadata for an XMC container image, push target, deployment, and DB schemas."""
+
+    name: str
+    push_target: str
+    image_name: str
+    deployment_name: str | None = None
+    schema_dbs: tuple[str, ...] = ()
+
+
+def _cmd_image_spec(
+    name: str, schema_dbs: tuple[str, ...] = (), deployment: str | None = ""
+) -> ServiceImageSpec:
+    img = name.replace("_", "-")
+    deploy_name = img if deployment == "" else deployment
+    return ServiceImageSpec(name, f"//cmd/{name}:{name}_image_push", img, deploy_name, schema_dbs)
+
+
+# Shared service/image registry driving image pushes, rolling restarts, and schema parity checks.
+XMC_SERVICE_IMAGES: tuple[ServiceImageSpec, ...] = (
+    _cmd_image_spec("xmc_bridge"),
+    _cmd_image_spec("actuator", ("ess",)),
+    _cmd_image_spec("dashboard_service", ("ess",)),
+    _cmd_image_spec("experiment_state_server", ("ess",)),
+    _cmd_image_spec("health_service", ("ess", "xid")),
+    _cmd_image_spec("ingestion_gateway"),
+    _cmd_image_spec("log_monitor", ("ess",)),
+    _cmd_image_spec("reconciler", ("ess",)),
+    _cmd_image_spec("rod_data_provider", ("ess",)),
+    _cmd_image_spec("ui"),
+    _cmd_image_spec("xid_service", ("xid",)),
+    _cmd_image_spec("study_controller", deployment="xmc-study-controller"),
+    ServiceImageSpec(
+        "postgres_migrator",
+        "//internal/storage/postgres/migrations:postgres_migrator_image_push",
+        "postgres-migrator",
+    ),
+)
+
+
 def build_and_push_images(config: DeploymentConfig) -> None:
     """Rebuilds and pushes XMC microservice OCI images to Artifact Registry.
 
@@ -598,53 +655,14 @@ def build_and_push_images(config: DeploymentConfig) -> None:
         "BUILD_TAG": image_tag,
     }
 
-    targets = [
-        ("actuator", "//cmd/actuator:actuator_image_push"),
-        (
-            "experiment_state_server",
-            "//cmd/experiment_state_server:experiment_state_server_image_push",
-        ),
-        ("log_monitor", "//cmd/log_monitor:log_monitor_image_push"),
-        ("reconciler", "//cmd/reconciler:reconciler_image_push"),
-        ("ui", "//cmd/ui:ui_image_push"),
-        ("xid_service", "//cmd/xid_service:xid_service_image_push"),
-        ("health_service", "//cmd/health_service:health_service_image_push"),
-        ("dashboard_service", "//cmd/dashboard_service:dashboard_service_image_push"),
-        ("ingestion_gateway", "//cmd/ingestion_gateway:ingestion_gateway_image_push"),
-        ("study_controller", "//cmd/study_controller:study_controller_image_push"),
-        ("xmc_bridge", "//cmd/xmc_bridge:xmc_bridge_image_push"),
-        ("rod_data_provider", "//cmd/rod_data_provider:rod_data_provider_image_push"),
-    ]
-
-    for name, target in targets:
-        log_info(f"Pushing {name} image...")
-        run_command(["bazel", "run", target], env=env)
+    for spec in XMC_SERVICE_IMAGES:
+        log_info(f"Pushing {spec.name} image...")
+        run_command(["bazel", "run", spec.push_target], env=env)
 
     log_success("All XMC service container images compiled and pushed from current branch state.")
 
 
 MIN_HELM_VERSION = "3.14.0"
-
-
-def parse_semver_prefix(raw: str) -> tuple[int, int, int]:
-    """Extracts a (major, minor, patch) integer tuple from a version string.
-
-    Args:
-        raw: Version string to parse (e.g. 'v3.14.2+g0a1b2c' or 'v3.14').
-
-    Returns:
-        Tuple of (major, minor, patch) integers, zero-padded if fewer than 3 parts.
-
-    Raises:
-        ValueError: If raw contains no numeric version segments.
-    """
-    version_part = raw.split("+")[0].split("-")[0]
-    parts = [int(p) for p in re.findall(r"\d+", version_part)[:3]]
-    if not parts:
-        raise ValueError(f"Could not parse semantic version from '{raw}'.")
-    while len(parts) < 3:
-        parts.append(0)
-    return parts[0], parts[1], parts[2]
 
 
 def verify_helm_min_version(min_version: str = MIN_HELM_VERSION) -> str:
@@ -666,7 +684,9 @@ def verify_helm_min_version(min_version: str = MIN_HELM_VERSION) -> str:
         log_cmd=False,
         log_on_error=False,
     ).stdout.strip()
-    if parse_semver_prefix(out) < parse_semver_prefix(min_version):
+    if parse_semver(out, allow_partial=True, default=None) < parse_semver(
+        min_version, allow_partial=True, default=None
+    ):
         raise RuntimeError(f"Helm version must be >= {min_version} (found: {out}).")
     return out
 
@@ -1034,6 +1054,9 @@ def deploy_component_profile(config: DeploymentConfig) -> None:
             extra_files.extend(["-f", str(prev_path)])
         if config.profile_values:
             extra_files.extend(["-f", config.profile_values])
+        # Profile charts render only Component CRs (reconciled asynchronously by xmc-bridge,
+        # and verified post-restart by verify_xmc.py). Passing --wait breaks under Helm v4's
+        # kstatus watcher on disabled CRs, pre-restart upgrades, and pre-addon 3P wrappers.
         cmd = [
             "helm",
             "upgrade",
@@ -1044,7 +1067,6 @@ def deploy_component_profile(config: DeploymentConfig) -> None:
             *extra_files,
             "-n",
             ns,
-            "--wait",
         ]
         log_info(f"Deploying component profile ({profile}) into namespace '{ns}'...")
         run_command(cmd)

@@ -17,6 +17,7 @@ package main
 import (
 	"testing"
 
+	"xmanager_cloud/internal/auth"
 	"xmanager_cloud/internal/storage/dbconfig"
 )
 
@@ -82,16 +83,7 @@ func TestLoadConfig(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			for _, k := range []string{
-				"DB_BACKEND", "db_backend",
-				"SPANNER_ESS_DATABASE", "spanner_ess_database",
-				"SPANNER_XID_DATABASE", "spanner_xid_database",
-				"SPANNER_QUOTA_PROJECT_ID", "spanner_quota_project_id",
-				"POSTGRES_HOST", "postgres_host",
-				"POSTGRES_PORT", "postgres_port",
-			} {
-				t.Setenv(k, "")
-			}
+			clearDBEnv(t)
 			for k, v := range tc.env {
 				t.Setenv(k, v)
 			}
@@ -108,6 +100,9 @@ func TestLoadConfig(t *testing.T) {
 			}
 			if got.DB != tc.wantDB {
 				t.Errorf("LoadConfig().DB = %+v, want %+v", got.DB, tc.wantDB)
+			}
+			if !got.LogMonitorEnabled {
+				t.Errorf("LoadConfig().LogMonitorEnabled = false, want true")
 			}
 		})
 	}
@@ -129,5 +124,45 @@ func TestGetBuildVersion(t *testing.T) {
 	buildVersion = "v1.2.3"
 	if got := getBuildVersion(); got != "v1.2.3" {
 		t.Errorf("getBuildVersion() = %q, want %q", got, "v1.2.3")
+	}
+}
+
+func clearDBEnv(t *testing.T) {
+	t.Helper()
+	for _, k := range []string{
+		"DB_BACKEND", "db_backend", "SPANNER_ESS_DATABASE", "spanner_ess_database",
+		"SPANNER_XID_DATABASE", "spanner_xid_database", "SPANNER_QUOTA_PROJECT_ID",
+		"spanner_quota_project_id", "POSTGRES_HOST", "postgres_host", "POSTGRES_PORT", "postgres_port",
+	} {
+		t.Setenv(k, "")
+	}
+}
+
+func TestLoadConfig_AuthSettings(t *testing.T) {
+	origIssuer, origJWKS := cfg.IAPIssuer, cfg.JWKSURL
+	t.Cleanup(func() { cfg.JWKSURL = origJWKS })
+	cases := []struct{ name, iap, oidc, jwks, wantIssuer, wantJWKS string }{
+		{"default when unset", "", "", "", auth.DefaultIAPIssuer, ""},
+		{"OIDC fallback", "", "https://oidc.example.com/dex", "https://dex.example.com/keys", "https://oidc.example.com/dex", "https://dex.example.com/keys"},
+		{"IAP overrides OIDC", "https://dex.example.com/dex", "https://oidc.example.com/dex", "", "https://dex.example.com/dex", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			clearDBEnv(t)
+			t.Setenv("IAP_EXPECTED_ISSUER", tc.iap)
+			t.Setenv("OIDC_ISSUER_URL", tc.oidc)
+			t.Setenv("health_jwks_url", tc.jwks)
+			loadJWKSConfig()
+			got, err := LoadConfig()
+			if err != nil {
+				t.Fatalf("LoadConfig() error: %v", err)
+			}
+			if got.IAPIssuer != tc.wantIssuer || got.JWKSURL != tc.wantJWKS {
+				t.Errorf("got (%q, %q), want (%q, %q)", got.IAPIssuer, got.JWKSURL, tc.wantIssuer, tc.wantJWKS)
+			}
+			if cfg.IAPIssuer != origIssuer {
+				t.Errorf("global cfg.IAPIssuer mutated from %q to %q", origIssuer, cfg.IAPIssuer)
+			}
+		})
 	}
 }

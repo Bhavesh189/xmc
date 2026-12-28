@@ -21,19 +21,24 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	componentspb "xmanager_cloud/api/protos/components/v1alpha1"
 	spb "xmanager_cloud/api/protos/health"
 	commonhealth "xmanager_cloud/internal/common/health"
 	"xmanager_cloud/internal/storage/dbconfig"
+	"xmanager_cloud/pkg/components/cms"
+	"xmanager_cloud/pkg/components/store/memory"
 	"xmanager_cloud/pkg/components/summary"
 
-	"google.golang.org/api/option"
-	run "google.golang.org/api/run/v2"
+	"github.com/google/go-cmp/cmp"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/health"
 	"google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/testing/protocmp"
 )
 
 func TestNewHealthChecker_Success(t *testing.T) {
@@ -311,11 +316,12 @@ func (m *mockLazyDB) ComponentsProvider(ctx context.Context) (summary.CustomComp
 func TestRunChecks_SpannerMetadata(t *testing.T) {
 	checker := &HealthChecker{
 		cfg: &Config{
-			EssURL:        "http://invalid",
-			XidAddr:       "invalid:50051",
-			ActuatorURL:   "http://invalid",
-			ReconcilerURL: "http://invalid",
-			LogMonitorURL: "http://invalid",
+			EssURL:            "http://invalid",
+			XidAddr:           "invalid:50051",
+			ActuatorURL:       "http://invalid",
+			ReconcilerURL:     "http://invalid",
+			LogMonitorEnabled: true,
+			LogMonitorURL:     "http://invalid",
 		},
 		httpClient: &http.Client{
 			Timeout: 10 * time.Millisecond,
@@ -443,141 +449,135 @@ func TestCheckRedis(t *testing.T) {
 	}
 }
 
-func TestCheckCloudRunComponent(t *testing.T) {
+func TestRunChecks_LogMonitor(t *testing.T) {
 	tests := []struct {
-		name          string
-		mockState     string
-		mockReason    string
-		mockMessage   string
-		nilClient     bool
-		serviceName   string
-		expectedState spb.HealthState
-		expectedErr   string
+		name               string
+		logMonitorEnabled  bool
+		configureURL       bool
+		httpStatus         int
+		wantComponentCount int
+		wantProbed         bool
+		wantLogMonitorComp *spb.ComponentHealth
 	}{
 		{
-			name:          "Healthy",
-			mockState:     "CONDITION_SUCCEEDED",
-			serviceName:   "projects/test-project/locations/us-central1/services/log-monitor",
-			expectedState: spb.HealthState_HEALTH_STATE_HEALTHY,
+			name:               "disabled with empty URL omits Log Monitor",
+			logMonitorEnabled:  false,
+			configureURL:       false,
+			wantComponentCount: 7,
+			wantProbed:         false,
+			wantLogMonitorComp: nil,
 		},
 		{
-			name:          "Unhealthy",
-			mockState:     "CONDITION_FAILED",
-			mockReason:    "UNHEALTHY",
-			mockMessage:   "test error",
-			serviceName:   "projects/test-project/locations/us-central1/services/log-monitor",
-			expectedState: spb.HealthState_HEALTH_STATE_UNHEALTHY,
-			expectedErr:   "service not ready: CONDITION_FAILED (reason: UNHEALTHY, message: test error)",
+			name:               "disabled with configured URL omits Log Monitor without probing",
+			logMonitorEnabled:  false,
+			configureURL:       true,
+			httpStatus:         http.StatusOK,
+			wantComponentCount: 7,
+			wantProbed:         false,
+			wantLogMonitorComp: nil,
 		},
 		{
-			name:          "Nil Client",
-			nilClient:     true,
-			serviceName:   "projects/test-project/locations/us-central1/services/log-monitor",
-			expectedState: spb.HealthState_HEALTH_STATE_UNSPECIFIED,
-			expectedErr:   "cloud run client not initialized",
+			name:               "enabled with empty URL reports unhealthy misconfiguration",
+			logMonitorEnabled:  true,
+			configureURL:       false,
+			wantComponentCount: 8,
+			wantProbed:         false,
+			wantLogMonitorComp: &spb.ComponentHealth{
+				Name:         "Log Monitor",
+				Type:         spb.ComponentType_COMPONENT_TYPE_CORE_SERVICE,
+				HealthState:  spb.HealthState_HEALTH_STATE_UNHEALTHY,
+				ErrorMessage: "log monitor URL is not configured",
+			},
 		},
 		{
-			name:          "Missing Service Name",
-			serviceName:   "",
-			expectedState: spb.HealthState_HEALTH_STATE_UNSPECIFIED,
-			expectedErr:   "log monitor resource name is not configured",
+			name:               "enabled with healthy URL probes readyz",
+			logMonitorEnabled:  true,
+			configureURL:       true,
+			httpStatus:         http.StatusOK,
+			wantComponentCount: 8,
+			wantProbed:         true,
+			wantLogMonitorComp: &spb.ComponentHealth{
+				Name:        "Log Monitor",
+				Type:        spb.ComponentType_COMPONENT_TYPE_CORE_SERVICE,
+				HealthState: spb.HealthState_HEALTH_STATE_HEALTHY,
+			},
+		},
+		{
+			name:               "enabled with failing URL reports unhealthy",
+			logMonitorEnabled:  true,
+			configureURL:       true,
+			httpStatus:         http.StatusServiceUnavailable,
+			wantComponentCount: 8,
+			wantProbed:         true,
+			wantLogMonitorComp: &spb.ComponentHealth{
+				Name:         "Log Monitor",
+				Type:         spb.ComponentType_COMPONENT_TYPE_CORE_SERVICE,
+				HealthState:  spb.HealthState_HEALTH_STATE_UNHEALTHY,
+				ErrorMessage: "unexpected http status: 503 Service Unavailable",
+			},
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			var cloudRunService *run.Service
-			if !tt.nilClient && tt.serviceName != "" {
-				server := newMockCloudRunServer(t, tt.mockState, tt.mockReason, tt.mockMessage)
-				defer server.Close()
+			var probed atomic.Bool
+			var logMonitorURL string
+			if tt.configureURL {
+				logMonitorServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					probed.Store(true)
+					if r.URL.Path != "/readyz" {
+						w.WriteHeader(http.StatusNotFound)
+						return
+					}
+					w.WriteHeader(tt.httpStatus)
+				}))
+				defer logMonitorServer.Close()
+				logMonitorURL = logMonitorServer.URL
+			}
 
-				var err error
-				cloudRunService, err = run.NewService(context.Background(),
-					option.WithHTTPClient(server.Client()),
-					option.WithEndpoint(server.URL),
-					option.WithoutAuthentication(),
-				)
-				if err != nil {
-					t.Fatalf("failed to create run service: %v", err)
-				}
+			cfg := &Config{
+				EssURL:            "http://invalid",
+				XidAddr:           "invalid:50051",
+				ActuatorURL:       "http://invalid",
+				ReconcilerURL:     "http://invalid",
+				LogMonitorEnabled: tt.logMonitorEnabled,
+				LogMonitorURL:     logMonitorURL,
 			}
 
 			checker := &HealthChecker{
-				cloudRunService: cloudRunService,
+				cfg:        cfg,
+				httpClient: &http.Client{Timeout: 50 * time.Millisecond},
+				lazyDB: &mockLazyDB{
+					essHealthClient:    &mockSpannerHealthClient{version: 6, dirty: false},
+					essExpectedVersion: 6,
+					xidHealthClient:    &mockSpannerHealthClient{version: 1, dirty: false},
+					xidExpectedVersion: 1,
+				},
+				redisClient: &mockRedisClient{},
 			}
 
-			res := checker.checkCloudRunComponent(context.Background(), "Log Monitor", tt.serviceName)
-			if res.HealthState != tt.expectedState {
-				t.Errorf("expected state %v, got %v", tt.expectedState, res.HealthState)
+			res := checker.RunChecks(context.Background())
+
+			if len(res.Components) != tt.wantComponentCount {
+				t.Errorf("len(res.Components) = %d, want %d", len(res.Components), tt.wantComponentCount)
 			}
-			if res.ErrorMessage != tt.expectedErr {
-				t.Errorf("expected error %q, got %q", tt.expectedErr, res.ErrorMessage)
+			if got := probed.Load(); got != tt.wantProbed {
+				t.Errorf("log monitor probed = %v, want %v", got, tt.wantProbed)
+			}
+
+			var lmComp *spb.ComponentHealth
+			for _, comp := range res.Components {
+				if comp.Name == "Log Monitor" {
+					lmComp = comp
+					break
+				}
+			}
+
+			if diff := cmp.Diff(tt.wantLogMonitorComp, lmComp, protocmp.Transform()); diff != "" {
+				t.Errorf("Log Monitor component mismatch (-want +got):\n%s", diff)
 			}
 		})
 	}
-}
-
-func TestRunChecks_LogMonitorMissingConfig(t *testing.T) {
-	checker := &HealthChecker{
-		cfg: &Config{
-			EssURL:                 "http://invalid",
-			XidAddr:                "invalid:50051",
-			ActuatorURL:            "http://invalid",
-			ReconcilerURL:          "http://invalid",
-			LogMonitorResourceName: "",
-		},
-		httpClient: &http.Client{
-			Timeout: 10 * time.Millisecond,
-		},
-		lazyDB: &mockLazyDB{
-			essHealthClient:    &mockSpannerHealthClient{version: 6, dirty: false},
-			essExpectedVersion: 6,
-			xidHealthClient:    &mockSpannerHealthClient{version: 1, dirty: false},
-			xidExpectedVersion: 1,
-		},
-		redisClient: &mockRedisClient{},
-	}
-
-	res := checker.RunChecks(context.Background())
-
-	if len(res.Components) != 8 {
-		t.Errorf("expected 8 components, got %d", len(res.Components))
-	}
-
-	var lmComp *spb.ComponentHealth
-	for _, comp := range res.Components {
-		if comp.Name == "Log Monitor" {
-			lmComp = comp
-			break
-		}
-	}
-
-	if lmComp == nil {
-		t.Fatal("Log Monitor component not found in results")
-	}
-
-	if lmComp.HealthState != spb.HealthState_HEALTH_STATE_UNSPECIFIED {
-		t.Errorf("expected Log Monitor to be unspecified, got %v", lmComp.HealthState)
-	}
-
-	expectedErr := "log monitor resource name is not configured"
-	if lmComp.ErrorMessage != expectedErr {
-		t.Errorf("expected error message %q, got %q", expectedErr, lmComp.ErrorMessage)
-	}
-}
-
-func newMockCloudRunServer(t *testing.T, state, reason, message string) *httptest.Server {
-	t.Helper()
-	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprintf(w, `{
-			"terminalCondition": {
-				"state": "%s",
-				"reason": "%s",
-				"message": "%s"
-			}
-		}`, state, reason, message)
-	}))
 }
 
 func TestRunChecks(t *testing.T) {
@@ -586,9 +586,6 @@ func TestRunChecks(t *testing.T) {
 		backend                dbconfig.Backend
 		httpStatus             int
 		grpcStatus             grpc_health_v1.HealthCheckResponse_ServingStatus
-		crState                string
-		crReason               string
-		crMessage              string
 		essVersion             int64
 		essSpannerErr          error
 		essSpannerDirty        bool
@@ -605,7 +602,6 @@ func TestRunChecks(t *testing.T) {
 			backend:    dbconfig.BackendSpanner,
 			httpStatus: http.StatusOK,
 			grpcStatus: grpc_health_v1.HealthCheckResponse_SERVING,
-			crState:    "CONDITION_SUCCEEDED",
 			essVersion: mockEssExpectedVersion,
 			xidVersion: mockXidExpectedVersion,
 			wantStates: map[string]spb.HealthState{
@@ -626,7 +622,6 @@ func TestRunChecks(t *testing.T) {
 			backend:    dbconfig.BackendPostgres,
 			httpStatus: http.StatusOK,
 			grpcStatus: grpc_health_v1.HealthCheckResponse_SERVING,
-			crState:    "CONDITION_SUCCEEDED",
 			essVersion: mockEssExpectedVersion,
 			xidVersion: mockXidExpectedVersion,
 			wantStates: map[string]spb.HealthState{
@@ -647,9 +642,6 @@ func TestRunChecks(t *testing.T) {
 			backend:       dbconfig.BackendSpanner,
 			httpStatus:    http.StatusInternalServerError,
 			grpcStatus:    grpc_health_v1.HealthCheckResponse_NOT_SERVING,
-			crState:       "CONDITION_FAILED",
-			crReason:      "UNHEALTHY",
-			crMessage:     "test error",
 			essVersion:    mockEssExpectedVersion,
 			essSpannerErr: fmt.Errorf("spanner error"),
 			xidVersion:    mockXidExpectedVersion,
@@ -673,7 +665,6 @@ func TestRunChecks(t *testing.T) {
 			backend:    dbconfig.BackendSpanner,
 			httpStatus: http.StatusOK,
 			grpcStatus: grpc_health_v1.HealthCheckResponse_SERVING,
-			crState:    "CONDITION_SUCCEEDED",
 			essVersion: mockEssExpectedVersion - 1,
 			xidVersion: mockXidExpectedVersion + 1,
 			wantStates: map[string]spb.HealthState{
@@ -711,34 +702,22 @@ func TestRunChecks(t *testing.T) {
 			go grpcServer.Serve(lis)
 			defer grpcServer.Stop()
 
-			// 3. Mock Cloud Run API server
-			runServer := newMockCloudRunServer(t, tc.crState, tc.crReason, tc.crMessage)
-			defer runServer.Close()
-			cloudRunService, err := run.NewService(context.Background(),
-				option.WithHTTPClient(runServer.Client()),
-				option.WithEndpoint(runServer.URL),
-				option.WithoutAuthentication(),
-			)
-			if err != nil {
-				t.Fatalf("failed to create run service: %v", err)
-			}
-
-			// 4. Construct checker using NewHealthChecker
+			// 3. Construct checker using NewHealthChecker
 			checker, err := NewHealthChecker(HealthCheckerParams{
 				Config: &Config{
-					EssURL:                 httpServer.URL,
-					XidAddr:                lis.Addr().String(),
-					ActuatorURL:            httpServer.URL,
-					ReconcilerURL:          httpServer.URL,
-					LogMonitorResourceName: "projects/test-project/locations/us-central1/services/log-monitor",
-					DB:                     dbconfig.Config{Backend: tc.backend},
+					EssURL:            httpServer.URL,
+					XidAddr:           lis.Addr().String(),
+					ActuatorURL:       httpServer.URL,
+					ReconcilerURL:     httpServer.URL,
+					LogMonitorEnabled: true,
+					LogMonitorURL:     httpServer.URL,
+					DB:                dbconfig.Config{Backend: tc.backend},
 				},
 				LazyDB: &mockLazyDB{
 					essHealthClient: &mockSpannerHealthClient{version: tc.essVersion, dirty: tc.essSpannerDirty, err: tc.essSpannerErr},
 					xidHealthClient: &mockSpannerHealthClient{version: tc.xidVersion, dirty: tc.xidSpannerDirty, err: tc.xidSpannerErr},
 				},
-				RedisClient:     &mockRedisClient{err: tc.redisErr},
-				CloudRunService: cloudRunService,
+				RedisClient: &mockRedisClient{err: tc.redisErr},
 			})
 			if err != nil {
 				t.Fatalf("failed to create health checker: %v", err)
@@ -766,35 +745,6 @@ func TestRunChecks(t *testing.T) {
 			}
 		})
 	}
-}
-
-func TestRunChecks_LogMonitorURL(t *testing.T) {
-	httpServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/readyz" {
-			w.WriteHeader(http.StatusNotFound)
-			return
-		}
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer httpServer.Close()
-
-	checker := &HealthChecker{
-		cfg: &Config{
-			LogMonitorURL: httpServer.URL,
-		},
-		httpClient: httpServer.Client(),
-	}
-
-	res := checker.RunChecks(context.Background())
-	for _, comp := range res.Components {
-		if comp.Name == "Log Monitor" {
-			if comp.HealthState != spb.HealthState_HEALTH_STATE_HEALTHY {
-				t.Fatalf("expected Log Monitor to be healthy via HTTP /readyz, got %v (err: %q)", comp.HealthState, comp.ErrorMessage)
-			}
-			return
-		}
-	}
-	t.Fatal("Log Monitor component not found in results")
 }
 
 type mockComponentsInfoProvider struct {
@@ -1099,4 +1049,64 @@ func TestHealthChecker_RunChecks_CustomComponentsRunsAcrossBackends(t *testing.T
 			}
 		}
 	})
+}
+
+func TestHealthChecker_RunChecks_CMSObservationEndToEnd(t *testing.T) {
+	ctx := context.Background()
+	ms := memory.NewMemoryStore()
+	cmsServer := cms.NewServer(ms, cms.WithAuthorizer(cms.NewDisabledAuthorizer()))
+	provider, err := summary.NewStoreComponentsProvider(ms)
+	if err != nil {
+		t.Fatalf("NewStoreComponentsProvider() error = %v", err)
+	}
+
+	observations := []struct {
+		name      string
+		statusMsg string
+		ready     *bool
+		wantState spb.HealthState
+		wantErr   string
+	}{
+		{name: "clickhouse", statusMsg: "Ready=True", ready: proto.Bool(true), wantState: spb.HealthState_HEALTH_STATE_HEALTHY},
+		{name: "redpanda", statusMsg: "Ready=True", wantState: spb.HealthState_HEALTH_STATE_UNHEALTHY, wantErr: "Ready=True"},
+		{name: "ingestion-gateway", statusMsg: "Ready=False", ready: proto.Bool(false), wantState: spb.HealthState_HEALTH_STATE_UNHEALTHY, wantErr: "Ready=False"},
+	}
+	for _, obs := range observations {
+		if _, err := cmsServer.SetComponentIntent(ctx, &componentspb.SetComponentIntentRequest{
+			Name: obs.name,
+			Spec: &componentspb.ComponentSpec{Type: componentspb.ComponentType_COMPONENT_TYPE_CUSTOM_1P_COMPONENT, Version: "1.0.0"},
+		}); err != nil {
+			t.Fatalf("SetComponentIntent(%s) error = %v", obs.name, err)
+		}
+		if _, err := cmsServer.UpdateObservedGeneration(ctx, &componentspb.UpdateObservedGenerationRequest{
+			Name: obs.name, ObservedGeneration: 1, State: componentspb.ComponentState_COMPONENT_STATE_ENABLED,
+			StatusMessage: obs.statusMsg, Ready: obs.ready,
+		}); err != nil {
+			t.Fatalf("UpdateObservedGeneration(%s) error = %v", obs.name, err)
+		}
+	}
+
+	checker, err := NewHealthChecker(HealthCheckerParams{
+		Config: &Config{XidAddr: "localhost:50051"},
+		LazyDB: &mockLazyDB{componentsProvider: provider},
+	})
+	if err != nil {
+		t.Fatalf("NewHealthChecker() error = %v", err)
+	}
+	defer checker.Close()
+
+	healths, err := checker.checkCustomComponents(ctx)
+	if err != nil {
+		t.Fatalf("checkCustomComponents() error = %v", err)
+	}
+	gotByName := make(map[string]*spb.ComponentHealth)
+	for _, comp := range appendCustomComponentHealth(nil, nil, healths) {
+		gotByName[comp.Name] = comp
+	}
+	for _, obs := range observations {
+		got := gotByName[obs.name]
+		if got == nil || got.HealthState != obs.wantState || got.ErrorMessage != obs.wantErr {
+			t.Errorf("%s health = %+v, want (state=%v, err=%q)", obs.name, got, obs.wantState, obs.wantErr)
+		}
+	}
 }

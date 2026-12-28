@@ -864,14 +864,16 @@ image_tag: latest
         )
         mock_compile.assert_called_once_with("my-config.yaml", self.valid_config.deployment_name)
 
+    @patch("tools.dev_env.deploy_dev_env.verify_schema_version_alignment")
     @patch("tools.dev_env.deploy_dev_env._fetch_cluster_credentials")
     @patch("tools.dev_env.deploy_dev_env.step_restart")
     @patch("tools.dev_env.deploy_dev_env.deploy_component_profile")
     @patch("tools.dev_env.deploy_dev_env.run_gcluster_deploy")
     def test_step_app_deploys_component_profile(
-        self, mock_deploy, mock_profile, mock_restart, mock_creds
+        self, mock_deploy, mock_profile, mock_restart, mock_creds, mock_verify_schema
     ):
         manager = MagicMock()
+        manager.attach_mock(mock_verify_schema, "verify_schema")
         manager.attach_mock(mock_deploy, "deploy")
         manager.attach_mock(mock_creds, "creds")
         manager.attach_mock(mock_profile, "profile")
@@ -880,6 +882,10 @@ image_tag: latest
         deploy_dev_env.step_app(self.valid_config, self.dns_project, self.dns_zone)
         manager.assert_has_calls(
             [
+                call.verify_schema(
+                    self.valid_config,
+                    migrate_hint="omit --skip-migrations or run '--only migrate'",
+                ),
                 call.deploy(self.valid_config.deployment_name, "xmc_app"),
                 call.creds(self.valid_config),
                 call.profile(self.valid_config),
@@ -887,6 +893,35 @@ image_tag: latest
             ],
             any_order=False,
         )
+
+    @patch("tools.dev_env.upgrade_dev_env.log_error")
+    @patch("tools.dev_env.upgrade_dev_env.get_migration_status", side_effect=[(1, 2)])
+    @patch("tools.dev_env.deploy_dev_env.run_gcluster_deploy")
+    @patch("tools.dev_env.deploy_dev_env.run_checks")
+    @patch("tools.dev_env.deploy_dev_env.load_and_validate_config")
+    def test_main_skip_migrations_still_blocks_unaligned_app_rollout(
+        self, mock_load_config, _mock_checks, mock_deploy, _mock_status, mock_log_err
+    ):
+        mock_load_config.return_value = self.valid_config
+        with self.assertRaises(SystemExit) as cm:
+            deploy_dev_env.main(
+                [
+                    "--config",
+                    "config.yaml",
+                    "--dns-project",
+                    "p",
+                    "--dns-zone",
+                    "z",
+                    "--skip-migrations",
+                    "--start-from",
+                    "migrate",
+                    "--stop-after",
+                    "app",
+                ]
+            )
+        self.assertEqual(cm.exception.code, 1)
+        mock_deploy.assert_not_called()
+        self.assertIn("omit --skip-migrations", mock_log_err.call_args[0][0])
 
     @patch("tools.dev_env.deploy_dev_env.run_command")
     @patch("tools.dev_env.deploy_dev_env.apply_dns_records")
@@ -959,12 +994,16 @@ image_tag: latest
         self.assertEqual(cm.exception.code, 1)
         mock_apply.assert_not_called()
 
+    @patch("tools.dev_env.deploy_dev_env.verify_schema_version_alignment")
     @patch("tools.dev_env.deploy_dev_env._fetch_cluster_credentials")
     @patch("tools.dev_env.deploy_dev_env.deploy_component_profile")
     @patch("tools.dev_env.deploy_dev_env.run_gcluster_deploy")
     @patch("tools.dev_env.deploy_dev_env.step_restart")
-    def test_step_app_triggers_restart(self, mock_restart, mock_gcluster, mock_profile, mock_creds):
+    def test_step_app_triggers_restart(
+        self, mock_restart, mock_gcluster, mock_profile, mock_creds, mock_verify_schema
+    ):
         manager = MagicMock()
+        manager.attach_mock(mock_verify_schema, "verify_schema")
         manager.attach_mock(mock_gcluster, "gcluster")
         manager.attach_mock(mock_creds, "creds")
         manager.attach_mock(mock_profile, "profile")
@@ -977,6 +1016,10 @@ image_tag: latest
         )
         manager.assert_has_calls(
             [
+                call.verify_schema(
+                    self.valid_config,
+                    migrate_hint="omit --skip-migrations or run '--only migrate'",
+                ),
                 call.gcluster(self.valid_config.deployment_name, "xmc_app"),
                 call.creds(self.valid_config),
                 call.profile(self.valid_config),
@@ -1145,11 +1188,11 @@ image_tag: latest
     def test_step_images_default(self, mock_docker_auth, mock_run):
         bazel_res = MagicMock()
 
-        mock_run.side_effect = [bazel_res] * 12
+        mock_run.side_effect = [bazel_res] * 13
 
         deploy_dev_env.step_images(self.valid_config)
 
-        self.assertEqual(mock_run.call_count, 12)
+        self.assertEqual(mock_run.call_count, 13)
         mock_docker_auth.assert_called_once_with(self.valid_config)
         mock_run.assert_any_call(
             ["bazel", "run", "//cmd/actuator:actuator_image_push"],
@@ -1163,21 +1206,6 @@ image_tag: latest
             ["bazel", "run", "//cmd/xmc_bridge:xmc_bridge_image_push"],
             env=ANY,
         )
-
-    def test_build_verify_env(self):
-        env = deploy_dev_env._build_verify_env(self.valid_config)
-        self.assertEqual(
-            env,
-            {
-                "ENVIRONMENT": "dev",
-                "REGION": "us-central1",
-                "PROJECT_ID": "my-project",
-                "LOG_MONITOR_DEPLOYMENT_ENABLED": "true",
-            },
-        )
-        cfg_without_lm = replace(self.valid_config, log_monitor_deployment_enabled=False)
-        env_lm = deploy_dev_env._build_verify_env(cfg_without_lm)
-        self.assertEqual(env_lm["LOG_MONITOR_DEPLOYMENT_ENABLED"], "false")
 
     @patch("tools.dev_env.deploy_dev_env.wait_for_deployments_ready")
     @patch("tools.dev_env.deploy_dev_env.run_command")
@@ -1221,12 +1249,6 @@ image_tag: latest
                 ),
                 call(
                     [sys.executable, "./deploy/ctk_v2/verify_xmc.py"],
-                    env={
-                        "ENVIRONMENT": "dev",
-                        "REGION": "us-central1",
-                        "PROJECT_ID": "my-project",
-                        "LOG_MONITOR_DEPLOYMENT_ENABLED": "true",
-                    },
                     log_on_error=False,
                 ),
                 call(
@@ -1498,6 +1520,36 @@ image_tag: latest
                 )
             self.assertEqual(cm.exception.code, 2)
             self.assertIn("unrecognized arguments", err_stream.getvalue())
+
+    def test_stop_after_step_resolution_and_validation(self):
+        self.assertEqual(
+            deploy_dev_env._resolve_execution_steps(None, "prereqs", None),
+            deploy_dev_env.STEPS[: deploy_dev_env.STEPS.index("prereqs") + 1],
+        )
+        self.assertEqual(
+            deploy_dev_env._resolve_execution_steps("compute", "prereqs", None),
+            ["compute", "gateway-api", "prereqs"],
+        )
+        with self.assertRaises(ValueError):
+            deploy_dev_env._resolve_execution_steps(None, "prereqs", "app")
+        with self.assertRaises(ValueError):
+            deploy_dev_env._resolve_execution_steps("app", "prereqs", None)
+
+    def test_build_resume_cmd_preserves_stop_after(self):
+        parsed = deploy_dev_env.parse_args(
+            [
+                "--config",
+                "cfg.yaml",
+                "--dns-project",
+                "dns-proj",
+                "--dns-zone",
+                "dns-zone",
+                "--stop-after",
+                "prereqs",
+            ]
+        )
+        cmd = deploy_dev_env._build_resume_cmd(parsed, "compute")
+        self.assertTrue(cmd.endswith("--start-from compute --stop-after prereqs"))
 
 
 if __name__ == "__main__":

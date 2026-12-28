@@ -221,12 +221,57 @@ Returns "true" when dashboardServiceDeployment.enabled is truthy, safely handlin
 {{- end -}}
 
 {{/*
-Kubernetes Secret name holding the ClickHouse password when ClickHouse CSI mode is inactive.
+Trimmed metrics.clickhouse.existingSecret string (empty when unset, null, whitespace, or when
+metrics / metrics.clickhouse is null or non-map). Fails if metrics.clickhouse.existingSecret is a
+non-string, non-null YAML value (e.g. false, 0, {}, []).
+*/}}
+{{- define "xmanager-cloud.clickhouseExistingSecret" -}}
+{{- $metrics := ternary .Values.metrics (dict) (kindIs "map" .Values.metrics) -}}
+{{- $clickhouse := ternary $metrics.clickhouse (dict) (kindIs "map" $metrics.clickhouse) -}}
+{{- if and (hasKey $clickhouse "existingSecret") (not (kindIs "invalid" $clickhouse.existingSecret)) -}}
+{{- if not (kindIs "string" $clickhouse.existingSecret) -}}
+{{- fail (printf "metrics.clickhouse.existingSecret must be a string, got %T (%v)" $clickhouse.existingSecret $clickhouse.existingSecret) -}}
+{{- end -}}
+{{- trim $clickhouse.existingSecret -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Kubernetes Secret name holding the ClickHouse password when ClickHouse CSI mode is inactive:
+metrics.clickhouse.existingSecret when non-empty, otherwise metrics.clickhouse.secretName
+(defaulting to "clickhouse-secret").
 */}}
 {{- define "xmanager-cloud.clickhouseSecretName" -}}
+{{- $existing := include "xmanager-cloud.clickhouseExistingSecret" . -}}
+{{- if ne $existing "" -}}
+{{- $existing -}}
+{{- else -}}
 {{- $metrics := ternary .Values.metrics (dict) (kindIs "map" .Values.metrics) -}}
 {{- $clickhouse := ternary $metrics.clickhouse (dict) (kindIs "map" $metrics.clickhouse) -}}
 {{- (($clickhouse.secretName | default "") | toString | trim) | default "clickhouse-secret" -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Validates ClickHouse secret configuration when ClickHouse CSI mode is inactive:
+- Rejects setting both metrics.clickhouse.existingSecret and a non-empty metrics.clickhouse.password
+  (checked without trimming or Sprig default, so whitespace-only or "0" passwords also fail).
+*/}}
+{{- define "xmanager-cloud.validateClickhouseSecret" -}}
+{{- if ne (include "xmanager-cloud.clickhouseUsesCsi" .) "true" -}}
+{{- $existing := include "xmanager-cloud.clickhouseExistingSecret" . -}}
+{{- if ne $existing "" -}}
+{{- $metrics := ternary .Values.metrics (dict) (kindIs "map" .Values.metrics) -}}
+{{- $clickhouse := ternary $metrics.clickhouse (dict) (kindIs "map" $metrics.clickhouse) -}}
+{{- $password := "" -}}
+{{- if and (hasKey $clickhouse "password") (not (kindIs "invalid" $clickhouse.password)) -}}
+{{- $password = toString $clickhouse.password -}}
+{{- end -}}
+{{- if ne $password "" -}}
+{{- fail "metrics.clickhouse.existingSecret and metrics.clickhouse.password are mutually exclusive; unset one of them" -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
 {{- end -}}
 
 {{/*
@@ -288,17 +333,127 @@ environment.
 {{- end -}}
 
 {{/*
+Trimmed database.postgres.existingSecret value (empty string when unset or whitespace).
+*/}}
+{{- define "xmanager-cloud.postgresExistingSecret" -}}
+{{- $pg := default (dict) (default (dict) .Values.database).postgres -}}
+{{- if and (hasKey $pg "existingSecret") (not (kindIs "invalid" $pg.existingSecret)) -}}
+{{- toString $pg.existingSecret | trim -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Kubernetes Secret name holding the PostgreSQL password: database.postgres.existingSecret when
+non-empty, otherwise the chart-managed "postgres-secret".
+*/}}
+{{- define "xmanager-cloud.postgresSecretName" -}}
+{{- include "xmanager-cloud.postgresExistingSecret" . | default "postgres-secret" -}}
+{{- end -}}
+
+{{/*
+Key within the PostgreSQL password Secret: "postgres-password" for the chart-managed Secret, or
+the trimmed database.postgres.existingSecretPasswordKey when existingSecret is set.
+*/}}
+{{- define "xmanager-cloud.postgresSecretPasswordKey" -}}
+{{- if eq (include "xmanager-cloud.postgresExistingSecret" .) "" -}}
+postgres-password
+{{- else -}}
+{{- $pg := default (dict) (default (dict) .Values.database).postgres -}}
+{{- if and (hasKey $pg "existingSecretPasswordKey") (not (kindIs "invalid" $pg.existingSecretPasswordKey)) -}}
+{{- toString $pg.existingSecretPasswordKey | trim -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Validates PostgreSQL secret configuration when database.backend is "postgres":
+- Rejects setting both database.postgres.existingSecret and a non-empty database.postgres.password.
+- Rejects an empty database.postgres.existingSecretPasswordKey when existingSecret is set.
+*/}}
+{{- define "xmanager-cloud.validatePostgresSecret" -}}
+{{- if eq (include "xmanager-cloud.dbBackend" .) "postgres" -}}
+{{- $existing := include "xmanager-cloud.postgresExistingSecret" . -}}
+{{- if ne $existing "" -}}
+{{- $pg := default (dict) (default (dict) .Values.database).postgres -}}
+{{- $password := "" -}}
+{{- if and (hasKey $pg "password") (not (kindIs "invalid" $pg.password)) -}}
+{{- $password = toString $pg.password -}}
+{{- end -}}
+{{- if ne $password "" -}}
+{{- fail "database.postgres.existingSecret and database.postgres.password are mutually exclusive; unset one of them" -}}
+{{- end -}}
+{{- if eq (include "xmanager-cloud.postgresSecretPasswordKey" .) "" -}}
+{{- fail "database.postgres.existingSecretPasswordKey must be non-empty when database.postgres.existingSecret is set" -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Validates database.postgres.maxConns and returns its decimal string when > 0, or "" when unset/0.
+Accepts exact whole integers in [0, 2147483647] (int32 max) as numbers or numeric strings.
+*/}}
+{{- define "xmanager-cloud.postgresMaxConns" -}}
+{{- $pg := default (dict) (default (dict) .Values.database).postgres -}}
+{{- if and (hasKey $pg "maxConns") (not (kindIs "invalid" $pg.maxConns)) -}}
+{{- $raw := $pg.maxConns -}}
+{{- if kindIs "string" $raw -}}
+{{- $s := trim $raw -}}
+{{- if ne $s "" -}}
+{{- if not (regexMatch "^[0-9]+$" $s) -}}
+{{- fail (printf "database.postgres.maxConns must be a non-negative integer (0..2147483647), got %q" $raw) -}}
+{{- end -}}
+{{- $digits := regexReplaceAll "^0+" $s "" -}}
+{{- if ne $digits "" -}}
+{{- if gt (len $digits) 10 -}}
+{{- fail (printf "database.postgres.maxConns must be a non-negative integer (0..2147483647), got %q" $raw) -}}
+{{- end -}}
+{{- $n := int64 $digits -}}
+{{- if gt $n 2147483647 -}}
+{{- fail (printf "database.postgres.maxConns must be a non-negative integer (0..2147483647), got %q" $raw) -}}
+{{- end -}}
+{{- printf "%d" $n -}}
+{{- end -}}
+{{- end -}}
+{{- else if or (kindIs "int" $raw) (kindIs "int64" $raw) (kindIs "uint64" $raw) (kindIs "float64" $raw) -}}
+{{- $f := float64 $raw -}}
+{{- $n := int64 $raw -}}
+{{- if or (ne $f (float64 $n)) (lt $n 0) (gt $n 2147483647) -}}
+{{- fail (printf "database.postgres.maxConns must be a non-negative integer (0..2147483647), got %v" $raw) -}}
+{{- end -}}
+{{- if gt $n 0 -}}
+{{- printf "%d" $n -}}
+{{- end -}}
+{{- else -}}
+{{- fail (printf "database.postgres.maxConns must be a non-negative integer (0..2147483647), got %v" $raw) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
 PostgreSQL password environment variable for XMC services when database.backend is "postgres".
-Consumed by internal/storage/dbconfig.Load from the postgres-secret Secret rendered by
-templates/postgres-secret.yaml out of a Helm value.
+Consumed by internal/storage/dbconfig.Load from database.postgres.existingSecret when set, or
+from the chart-managed postgres-secret Secret rendered by templates/postgres-secret.yaml.
 */}}
 {{- define "xmanager-cloud.postgresEnv" -}}
 {{- if eq (include "xmanager-cloud.dbBackend" .) "postgres" -}}
+{{- include "xmanager-cloud.validatePostgresSecret" . -}}
 - name: POSTGRES_PASSWORD
   valueFrom:
     secretKeyRef:
-      name: postgres-secret
-      key: postgres-password
+      name: {{ include "xmanager-cloud.postgresSecretName" . | quote }}
+      key: {{ include "xmanager-cloud.postgresSecretPasswordKey" . | quote }}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Pod template checksum annotation for the chart-managed PostgreSQL password Secret.
+Emitted only when database.backend is "postgres" and database.postgres.existingSecret is empty, so
+Spanner and externally managed Secret deployments do not carry an unused annotation.
+*/}}
+{{- define "xmanager-cloud.postgresSecretChecksumAnnotation" -}}
+{{- if and (eq (include "xmanager-cloud.dbBackend" .) "postgres") (eq (include "xmanager-cloud.postgresExistingSecret" .) "") -}}
+checksum/postgres-secret: {{ include (print $.Template.BasePath "/postgres-secret.yaml") . | sha256sum }}
 {{- end -}}
 {{- end -}}
 
@@ -329,4 +484,335 @@ Common GCP Secrets Volume definition.
           path: key.json
     {{- end }}
 {{- end }}
+{{- end -}}
+
+{{/*
+Reports whether the PostgreSQL schema migration Job should be rendered (database.backend is
+"postgres" and database.postgres.runMigrations is true or unset).
+*/}}
+{{- define "xmanager-cloud.postgresRunMigrations" -}}
+{{- $pg := default (dict) (default (dict) .Values.database).postgres -}}
+{{- $raw := true -}}
+{{- if and (hasKey $pg "runMigrations") (not (kindIs "invalid" $pg.runMigrations)) -}}
+{{- $raw = $pg.runMigrations -}}
+{{- end -}}
+{{- if and (eq (include "xmanager-cloud.dbBackend" .) "postgres") (include "xmanager-cloud.authFlagEnabled" $raw) -}}true{{- end -}}
+{{- end -}}
+
+{{/*
+Trimmed database.postgres.caCertConfigMap value (empty string when unset or whitespace).
+*/}}
+{{- define "xmanager-cloud.postgresCaCertConfigMap" -}}
+{{- $pg := default (dict) (default (dict) .Values.database).postgres -}}
+{{- if and (hasKey $pg "caCertConfigMap") (not (kindIs "invalid" $pg.caCertConfigMap)) -}}
+{{- toString $pg.caCertConfigMap | trim -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Trimmed database.postgres.caCertKey value (empty string when unset or whitespace).
+*/}}
+{{- define "xmanager-cloud.postgresCaCertKey" -}}
+{{- $pg := default (dict) (default (dict) .Values.database).postgres -}}
+{{- if and (hasKey $pg "caCertKey") (not (kindIs "invalid" $pg.caCertKey)) -}}
+{{- toString $pg.caCertKey | trim -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Reports whether a custom PostgreSQL CA certificate ConfigMap is enabled (database.backend is
+"postgres" and database.postgres.caCertConfigMap is non-empty).
+*/}}
+{{- define "xmanager-cloud.postgresCaCertEnabled" -}}
+{{- if and (eq (include "xmanager-cloud.dbBackend" .) "postgres") (ne (include "xmanager-cloud.postgresCaCertConfigMap" .) "") -}}true{{- end -}}
+{{- end -}}
+
+{{/*
+Normalized database.postgres.sslMode (trimmed and lowercased), defaulting to "verify-full" when
+unset, null, or whitespace so Helm validation matches the case-sensitive pgx/v5 and lib/pq drivers.
+*/}}
+{{- define "xmanager-cloud.postgresSslMode" -}}
+{{- $pg := default (dict) (default (dict) .Values.database).postgres -}}
+{{- $sslMode := "verify-full" -}}
+{{- if and (hasKey $pg "sslMode") (not (kindIs "invalid" $pg.sslMode)) -}}
+{{- $trimmed := toString $pg.sslMode | trim -}}
+{{- if ne $trimmed "" -}}
+{{- $sslMode = lower $trimmed -}}
+{{- end -}}
+{{- end -}}
+{{- $sslMode -}}
+{{- end -}}
+
+{{/*
+Validates PostgreSQL custom CA certificate configuration when enabled:
+- Rejects an empty database.postgres.caCertKey.
+- Requires database.postgres.sslMode to be "verify-full" or "verify-ca" because pgx/v5 and lib/pq
+  handle PGSSLROOTCERT inconsistently under disable, allow, prefer, and require.
+*/}}
+{{- define "xmanager-cloud.validatePostgresCaCert" -}}
+{{- if include "xmanager-cloud.postgresCaCertEnabled" . -}}
+{{- if eq (include "xmanager-cloud.postgresCaCertKey" .) "" -}}
+{{- fail "database.postgres.caCertKey must be non-empty when database.postgres.caCertConfigMap is set" -}}
+{{- end -}}
+{{- $sslMode := include "xmanager-cloud.postgresSslMode" . -}}
+{{- if not (has $sslMode (list "verify-full" "verify-ca")) -}}
+{{- fail (printf `database.postgres.caCertConfigMap requires database.postgres.sslMode to be "verify-full" or "verify-ca" (got %q); set sslMode accordingly or unset caCertConfigMap` $sslMode) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+ConfigMap volume projecting database.postgres.caCertKey to ca.crt when a custom PostgreSQL CA
+bundle is configured.
+*/}}
+{{- define "xmanager-cloud.postgresCaVolume" -}}
+{{- if include "xmanager-cloud.postgresCaCertEnabled" . -}}
+{{- include "xmanager-cloud.validatePostgresCaCert" . -}}
+- name: postgres-ca
+  configMap:
+    name: {{ include "xmanager-cloud.postgresCaCertConfigMap" . | quote }}
+    items:
+    - key: {{ include "xmanager-cloud.postgresCaCertKey" . | quote }}
+      path: ca.crt
+{{- end -}}
+{{- end -}}
+
+{{/*
+Read-only volumeMount exposing the projected custom PostgreSQL CA bundle at /etc/postgres-ca.
+*/}}
+{{- define "xmanager-cloud.postgresCaVolumeMount" -}}
+{{- if include "xmanager-cloud.postgresCaCertEnabled" . -}}
+- name: postgres-ca
+  mountPath: /etc/postgres-ca
+  readOnly: true
+{{- end -}}
+{{- end -}}
+
+{{/*
+Returns "true" when VerticalPodAutoscaler resources should be rendered (vpa.enabled is true or
+unset/null/non-map), and "false" when explicitly disabled.
+*/}}
+{{- define "xmanager-cloud.vpaEnabled" -}}
+{{- $vpa := ternary .Values.vpa (dict) (kindIs "map" .Values.vpa) -}}
+{{- $raw := true -}}
+{{- if and (hasKey $vpa "enabled") (not (kindIs "invalid" $vpa.enabled)) -}}
+{{- $raw = $vpa.enabled -}}
+{{- end -}}
+{{- if eq (include "xmanager-cloud.authFlagEnabled" $raw) "true" -}}true{{- else -}}false{{- end -}}
+{{- end -}}
+
+{{/*
+Returns "true" when gateway.enabled is true or unset/null/non-map, and "false" when explicitly
+disabled. Safely handles nil or scalar overrides of gateway.
+*/}}
+{{- define "xmanager-cloud.gatewayEnabled" -}}
+{{- $gw := ternary .Values.gateway (dict) (kindIs "map" .Values.gateway) -}}
+{{- $raw := true -}}
+{{- if and (hasKey $gw "enabled") (not (kindIs "invalid" $gw.enabled)) -}}
+{{- $raw = $gw.enabled -}}
+{{- end -}}
+{{- if eq (include "xmanager-cloud.authFlagEnabled" $raw) "true" -}}true{{- else -}}false{{- end -}}
+{{- end -}}
+
+{{/*
+Returns "true" when GKE-specific Gateway resources (such as HealthCheckPolicy) should be rendered
+(gateway.gke.enabled is true or unset/null/non-map), and "false" when explicitly disabled.
+*/}}
+{{- define "xmanager-cloud.gatewayGkeEnabled" -}}
+{{- $gw := ternary .Values.gateway (dict) (kindIs "map" .Values.gateway) -}}
+{{- $gke := ternary $gw.gke (dict) (kindIs "map" $gw.gke) -}}
+{{- $raw := true -}}
+{{- if and (hasKey $gke "enabled") (not (kindIs "invalid" $gke.enabled)) -}}
+{{- $raw = $gke.enabled -}}
+{{- end -}}
+{{- if eq (include "xmanager-cloud.authFlagEnabled" $raw) "true" -}}true{{- else -}}false{{- end -}}
+{{- end -}}
+
+{{/*
+Trimmed certs.type value (empty string when certs or certs.type is unset, null, or non-map).
+*/}}
+{{- define "xmanager-cloud.certsType" -}}
+{{- $certs := ternary .Values.certs (dict) (kindIs "map" .Values.certs) -}}
+{{- if and (hasKey $certs "type") (not (kindIs "invalid" $certs.type)) -}}
+{{- toString $certs.type | trim -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Trimmed certs.validator.existingSecret value (empty string when unset, null, whitespace, or non-map).
+*/}}
+{{- define "xmanager-cloud.validatorExistingSecret" -}}
+{{- $certs := ternary .Values.certs (dict) (kindIs "map" .Values.certs) -}}
+{{- $validator := ternary $certs.validator (dict) (and (hasKey $certs "validator") (kindIs "map" $certs.validator)) -}}
+{{- if and (hasKey $validator "existingSecret") (not (kindIs "invalid" $validator.existingSecret)) -}}
+{{- toString $validator.existingSecret | trim -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Kubernetes Secret name holding the ESS/actuator task signing and verification key pair:
+certs.validator.existingSecret when non-empty, otherwise the chart-managed "validation-secret".
+*/}}
+{{- define "xmanager-cloud.validatorSecretName" -}}
+{{- include "xmanager-cloud.validatorExistingSecret" . | default "validation-secret" -}}
+{{- end -}}
+
+{{/*
+Trimmed gateway.certMap value (empty string when gateway or gateway.certMap is unset, null,
+whitespace-only, or non-map).
+*/}}
+{{- define "xmanager-cloud.gatewayCertMap" -}}
+{{- $gw := ternary .Values.gateway (dict) (kindIs "map" .Values.gateway) -}}
+{{- if and (hasKey $gw "certMap") (not (kindIs "invalid" $gw.certMap)) -}}
+{{- toString $gw.certMap | trim -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Trimmed gateway.sslCertificateName value, defaulting to "xmc-grpc-tls" when unset, null,
+whitespace-only, or when gateway is not a map.
+*/}}
+{{- define "xmanager-cloud.gatewaySslCertificateName" -}}
+{{- $gw := ternary .Values.gateway (dict) (kindIs "map" .Values.gateway) -}}
+{{- $name := "" -}}
+{{- if and (hasKey $gw "sslCertificateName") (not (kindIs "invalid" $gw.sslCertificateName)) -}}
+{{- $name = toString $gw.sslCertificateName | trim -}}
+{{- end -}}
+{{- default "xmc-grpc-tls" $name -}}
+{{- end -}}
+
+{{/*
+Reports whether Gateway-managed TLS certificate templates are active: gateway.enabled is true and
+gateway.certMap is empty. Nil-safe and avoids `default true` so explicit false stays false.
+*/}}
+{{- define "xmanager-cloud.gatewayCertsEnabled" -}}
+{{- if and (eq (include "xmanager-cloud.gatewayEnabled" .) "true") (eq (include "xmanager-cloud.gatewayCertMap" .) "") -}}true{{- end -}}
+{{- end -}}
+
+{{/*
+Validates certs.type when Gateway-managed TLS certificates are active (gateway.enabled is true and
+gateway.certMap is empty). Fails closed unless certs.type is one of "gts", "letsencrypt",
+"self-signed", or "existing". Scoped to gatewayCertsEnabled so clearing certs.type when the Gateway
+is disabled or using Certificate Manager (gateway.certMap) is permitted.
+*/}}
+{{- define "xmanager-cloud.validateCertsConfig" -}}
+{{- if include "xmanager-cloud.gatewayCertsEnabled" . -}}
+{{- $certsType := include "xmanager-cloud.certsType" . -}}
+{{- if not (has $certsType (list "gts" "letsencrypt" "self-signed" "existing")) -}}
+{{- fail (printf `invalid certs.type %q: must be one of "gts", "letsencrypt", "self-signed", or "existing" when gateway.enabled is true and gateway.certMap is empty` $certsType) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Cluster metadata ConfigMap entries (XMC_PROJECT_ID, XMC_CLUSTER_NAME, XMC_CLUSTER_LOCATION) for
+actuator and reconciler.
+- When isDevEnvironment is true, emits all three entries with dev fallbacks.
+- When isDevEnvironment is false, emits XMC_CLUSTER_NAME and XMC_CLUSTER_LOCATION whenever set
+  (trimmed), and emits XMC_PROJECT_ID only when projectId is a non-placeholder value and both
+  clusterName and clusterLocation are set (keeping GKE / CTK v2 ConfigMaps unchanged where CTK v2
+  passes a real projectId without clusterName/clusterLocation, so GCE metadata auto-detection is
+  never shadowed by either the default placeholder or CTK v2's projectId).
+*/}}
+{{- define "xmanager-cloud.clusterMetadataConfigData" -}}
+{{- $clusterName := "" -}}
+{{- if and (hasKey .Values "clusterName") (not (kindIs "invalid" .Values.clusterName)) -}}
+{{- $clusterName = toString .Values.clusterName | trim -}}
+{{- end -}}
+{{- $clusterLocation := "" -}}
+{{- if and (hasKey .Values "clusterLocation") (not (kindIs "invalid" .Values.clusterLocation)) -}}
+{{- $clusterLocation = toString .Values.clusterLocation | trim -}}
+{{- end -}}
+{{- $projectId := "" -}}
+{{- if and (hasKey .Values "projectId") (not (kindIs "invalid" .Values.projectId)) -}}
+{{- $projectId = toString .Values.projectId | trim -}}
+{{- end -}}
+{{- if .Values.isDevEnvironment -}}
+XMC_PROJECT_ID: {{ $projectId | quote }}
+XMC_CLUSTER_NAME: {{ $clusterName | default (printf "xmc-%s" (.Values.environment | default "")) | quote }}
+XMC_CLUSTER_LOCATION: {{ $clusterLocation | default "local" | quote }}
+{{- else -}}
+{{- $lines := list -}}
+{{- if and (ne $projectId "") (ne $projectId "YOUR_GCP_PROJECT_ID") (ne $clusterName "") (ne $clusterLocation "") -}}
+{{- $lines = append $lines (printf "XMC_PROJECT_ID: %s" ($projectId | quote)) -}}
+{{- end -}}
+{{- if ne $clusterName "" -}}
+{{- $lines = append $lines (printf "XMC_CLUSTER_NAME: %s" ($clusterName | quote)) -}}
+{{- end -}}
+{{- if ne $clusterLocation "" -}}
+{{- $lines = append $lines (printf "XMC_CLUSTER_LOCATION: %s" ($clusterLocation | quote)) -}}
+{{- end -}}
+{{- join "\n" $lines -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Reports whether the in-cluster Redis fallback is enabled (redis.inCluster.enabled).
+Renders "true" when enabled and nothing otherwise, so string overrides such as "false"
+are not mistaken for enabled flags.
+*/}}
+{{- define "xmanager-cloud.redisInClusterEnabled" -}}
+{{- $redis := ternary .Values.redis (dict) (kindIs "map" .Values.redis) -}}
+{{- $inCluster := ternary $redis.inCluster (dict) (and (hasKey $redis "inCluster") (kindIs "map" $redis.inCluster)) -}}
+{{- if and (hasKey $inCluster "enabled") (eq (include "xmanager-cloud.authFlagEnabled" $inCluster.enabled) "true") -}}true{{- end -}}
+{{- end -}}
+
+{{/*
+Validates in-cluster Redis configuration when redis.inCluster.enabled is true:
+- Always enforces a safe positive Redis memory size for redis.inCluster.maxmemory so
+  arbitrary strings cannot inject shell or redis.conf directives into init-redis-config.
+- Outside development environments (isDevEnvironment=false), refuses to render with an
+  empty, whitespace-only, short, control-character, or known placeholder/default
+  redisPassword so production deployments cannot silently launch in-cluster Redis with
+  a weak or publicly committed credential.
+*/}}
+{{- define "xmanager-cloud.validateRedisInCluster" -}}
+{{- if eq (include "xmanager-cloud.redisInClusterEnabled" .) "true" -}}
+{{- $redis := ternary .Values.redis (dict) (kindIs "map" .Values.redis) -}}
+{{- $inCluster := ternary $redis.inCluster (dict) (and (hasKey $redis "inCluster") (kindIs "map" $redis.inCluster)) -}}
+{{- if and (hasKey $inCluster "maxmemory") (not (kindIs "invalid" $inCluster.maxmemory)) (ne (toString $inCluster.maxmemory) "") -}}
+{{- $maxmemory := toString $inCluster.maxmemory -}}
+{{- if not (regexMatch "^[1-9][0-9]*([bB]|[kKmMgG][bB]?)?$" $maxmemory) -}}
+{{- fail "redis.inCluster.maxmemory must be a positive Redis memory size (for example 384mb or 1gb)" -}}
+{{- end -}}
+{{- end -}}
+{{- if ne (include "xmanager-cloud.authFlagEnabled" .Values.isDevEnvironment) "true" -}}
+{{- $pw := "" -}}
+{{- if and (hasKey .Values "redisPassword") (not (kindIs "invalid" .Values.redisPassword)) -}}
+{{- $pw = toString .Values.redisPassword -}}
+{{- end -}}
+{{- $trimmed := trim $pw -}}
+{{- $lower := lower $trimmed -}}
+{{- if regexMatch "[\\x00-\\x1f\\x7f]" $pw -}}
+{{- fail "redisPassword must not contain control characters or newlines when redis.inCluster.enabled is true outside development environments (isDevEnvironment=false)" -}}
+{{- end -}}
+{{- if or (eq $trimmed "") (eq $lower "null") (eq $lower "your_redis_password") (eq $lower "default-redis-password-12345") (lt (len $trimmed) 16) -}}
+{{- fail "redisPassword must be a non-default secret of at least 16 characters when redis.inCluster.enabled is true outside development environments (isDevEnvironment=false)" -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Pod template checksum annotation for Secret/redis-secret when in-cluster Redis is enabled.
+Emitted only when redis.inCluster.enabled is true so rotating redisPassword rolls both
+Deployment/redis and core-plane Redis clients without changing Memorystore deployments.
+*/}}
+{{- define "xmanager-cloud.redisSecretChecksumAnnotation" -}}
+{{- if eq (include "xmanager-cloud.redisInClusterEnabled" .) "true" -}}
+checksum/redis-secret: {{ include (print $.Template.BasePath "/ess/redis.yaml") . | sha256sum }}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Resolves the Redis address for XMC services:
+- When redis.inCluster.enabled is true, returns redis-service.<Release.Namespace>.svc.cluster.local:6379.
+- Otherwise returns .Values.redisAddr (defaulting to "" when unset).
+*/}}
+{{- define "xmanager-cloud.redisAddr" -}}
+{{- if eq (include "xmanager-cloud.redisInClusterEnabled" .) "true" -}}
+{{- printf "redis-service.%s.svc.cluster.local:6379" (.Release.Namespace | default "xmc") -}}
+{{- else -}}
+{{- .Values.redisAddr | default "" -}}
+{{- end -}}
 {{- end -}}
