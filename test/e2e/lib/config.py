@@ -239,7 +239,7 @@ def check_preview_profile_opt_in(
         return
     caveat = "it is not released and may change incompatibly before release"
     if not allow_preview_profile:
-        flag = "--hpo-chart" if hpo_chart and not hpo else "--hpo"
+        flag = "--hpo-chart" if hpo_chart else "--hpo"
         raise ValueError(
             f"Refusing to deploy preview profile {HPO_PREVIEW_PROFILE}: {caveat}. "
             f"Pass --allow-preview-profile with {flag} to proceed."
