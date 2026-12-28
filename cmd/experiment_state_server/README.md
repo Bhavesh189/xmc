@@ -262,6 +262,22 @@ submissions across batches, stale concurrent holders, or ambiguous commit retrie
 with `ALREADY_EXISTS` without duplicating trials or leaking budget. `parameters` and `trial_id` are
 immutable and returned by `GetWorkUnit` and `ListWorkUnits`.
 
+#### Recording Study Reconcile Heartbeats: `RecordStudyReconcileHeartbeat`
+
+At the end of every healthy active reconcile tick, the study controller calls
+`RecordStudyReconcileHeartbeat` ([`server/recordstudyreconcileheartbeat.go`](server/recordstudyreconcileheartbeat.go),
+`POST /v1/{name=experiments/*}:recordStudyReconcileHeartbeat`) to record its latest healthy
+reconcile timestamp in the storage-only `Experiments.LastReconcileTime` column:
+
+- **Authorization**: Authorized exclusively via `workunit.AuthorizeStudyController` (fail closed
+  with `PERMISSION_DENIED` for non-controller callers or when the `hpo` component is missing or
+  disabled, regardless of XID ACLs; `INTERNAL` on component-catalog lookup errors).
+- **Study validation**: Returns `NOT_FOUND` if the experiment does not exist and
+  `PERMISSION_DENIED` if `experiment_type != STUDY` (matching `CompleteStudyFinalization`).
+- **Monotonic storage-only write**: Advances `Experiments.LastReconcileTime` strictly monotonically
+  to `time.Now().UTC()` (older timestamps never overwrite newer ones across lease loss) without
+  modifying `Experiments.UpdateTime` or `ExperimentStatus.update_time`.
+
 #### Rejecting Manual Study Trial Restarts
 
 `RestartWorkUnit` and `BatchRestartWorkUnits` reject `STUDY` experiments with `FAILED_PRECONDITION`
@@ -278,12 +294,13 @@ that ESS verifies (the `x-goog-user-email` header is not trusted), so it never m
 configured study controller, and `BatchCreateWorkUnits` fails with `PERMISSION_DENIED`. XID ACLs
 grant nothing there. Conversely, the configured `parameters.studyControllerServiceAccount` identity
 bypasses deployment admission and XID ACLs to call `GetExperiment`, `ListWorkUnits`,
-`BatchCreateWorkUnits`, `UpdateExperimentLaunchState(COMPLETED)`, and `CompleteStudyFinalization`
-on all `STUDY` experiments (on non-`STUDY` experiments, `GetExperiment`, `ListWorkUnits`,
-`UpdateExperimentLaunchState`, and `CompleteStudyFinalization` return `PERMISSION_DENIED` and
-`BatchCreateWorkUnits` returns `UNIMPLEMENTED`; on `STUDY` experiments,
-`UpdateExperimentLaunchState(FAILED)` also returns `PERMISSION_DENIED`). Non-controller callers
-calling `CompleteStudyFinalization` always receive `PERMISSION_DENIED` regardless of XID ACLs.
+`BatchCreateWorkUnits`, `UpdateExperimentLaunchState(COMPLETED)`, `CompleteStudyFinalization`, and
+`RecordStudyReconcileHeartbeat` on all `STUDY` experiments (on non-`STUDY` experiments,
+`GetExperiment`, `ListWorkUnits`, `UpdateExperimentLaunchState`, `CompleteStudyFinalization`, and
+`RecordStudyReconcileHeartbeat` return `PERMISSION_DENIED` and `BatchCreateWorkUnits` returns
+`UNIMPLEMENTED`; on `STUDY` experiments, `UpdateExperimentLaunchState(FAILED)` also returns
+`PERMISSION_DENIED`). Non-controller callers calling `CompleteStudyFinalization` or
+`RecordStudyReconcileHeartbeat` always receive `PERMISSION_DENIED` regardless of XID ACLs.
 
 The check is only as strong as control over the configured identity. These principals can pass it:
 

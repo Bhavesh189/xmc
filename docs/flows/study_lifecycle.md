@@ -84,7 +84,7 @@ flowchart LR
     SC -.->|"ZADD 10s (30s fallback)<br/>& 1s Lua promoter -> XADD"| Delayed
     Delayed -.->|"XADD due tick"| Stream
     SC <-->|"SET NX PX 70s / Lua DEL<br/>& /readyz PING"| Lock
-    SC -->|"GetExperiment, ListWorkUnits, BatchCreateWorkUnits,<br/>UpdateExperimentLaunchState, CompleteStudyFinalization (WI GSA token)"| ESS
+    SC -->|"GetExperiment, ListWorkUnits, BatchCreateWorkUnits,<br/>UpdateExperimentLaunchState, CompleteStudyFinalization,<br/>RecordStudyReconcileHeartbeat (WI GSA token)"| ESS
     ESS -.->|"Enqueue created WorkUnits<br/>(xmc-tasks-stream)"| Tasks
     SC -->|"CreateStudy, ListTrials, CompleteTrial / GetTrial,<br/>SuggestTrials + GetOperation & /readyz Health/Check"| Viz
     SC -.->|"Invalid payload / invalid study /<br/>exhausted retries"| DLQ
@@ -241,7 +241,17 @@ search-space exhaustion, and durably finalizes the study once all work units fin
      (re-listing work units to catch any trial that completed after the first `ListWorkUnits`,
      reporting remaining terminal trials, calling `CompleteStudyFinalization`, and cancelling the
      pending tick).
-8. **Actuator parameter injection (`args_list`)**: When `xmc-actuator` launches a study `WorkUnit`,
+8. **Last-reconcile heartbeat (`RecordStudyReconcileHeartbeat`)**: At the end of every healthy
+   active reconcile tick (`nextTick > 0`, including trial dispatch, full-parallelism `M <= 0`
+   no-op ticks, deduplicated `len(reqs) == 0` ticks, and `ACTIVE` drain ticks), the controller
+   calls ESS `RecordStudyReconcileHeartbeat` with a bounded `5s` timeout derived from the reconcile
+   context to advance the storage-only `Experiments.LastReconcileTime` column monotonically without
+   modifying `UpdateTime` or `Status.update_time`. Heartbeats are skipped on failed ticks,
+   `ErrInvalidStudyConfig`, `NotFound`, non-`STUDY` experiments, and terminal/finalized studies
+   (`nextTick == 0`). If the heartbeat RPC fails after successful reconciliation, the controller
+   logs a `WARN` and still returns the scheduled `nextTick` so an already-completed dispatch is not
+   retried as failed.
+9. **Actuator parameter injection (`args_list`)**: When `xmc-actuator` launches a study `WorkUnit`,
    it injects `work_unit.parameters` into container `args_list`: if `${trial.<id>}` placeholders are
    present, they are substituted in place; otherwise, single-job executables append
    `--<id>=<value>` flags. Integral `NumberValue`s are formatted without a trailing `.0`.

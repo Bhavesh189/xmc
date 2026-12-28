@@ -1082,3 +1082,121 @@ func TestStudyFinalizationPending_RoundTripAndUpdateStatus(t *testing.T) {
 		t.Errorf("StudyFinalizationPending after UpdateExperimentStatus(false) = true, want false")
 	}
 }
+
+func readLastReconcileTime(ctx context.Context, t *testing.T, pool *pgxpool.Pool, xid int64) *time.Time {
+	t.Helper()
+	var got *time.Time
+	if err := pool.QueryRow(ctx, "SELECT LastReconcileTime FROM Experiments WHERE Xid = $1", xid).Scan(&got); err != nil {
+		t.Fatalf("SELECT LastReconcileTime failed: %v", err)
+	}
+	return got
+}
+
+func TestRecordStudyReconcileHeartbeat(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("validation_and_nil_handles", func(t *testing.T) {
+		var nilRepo *Repository
+		if err := nilRepo.RecordStudyReconcileHeartbeat(ctx, 1, baseTime); !errors.Is(err, grpcerr.ErrFailedPrecondition) {
+			t.Errorf("nilRepo.RecordStudyReconcileHeartbeat() error = %v, want %v", err, grpcerr.ErrFailedPrecondition)
+		}
+		emptyRepo := &Repository{}
+		if err := emptyRepo.RecordStudyReconcileHeartbeat(ctx, 1, baseTime); !errors.Is(err, grpcerr.ErrFailedPrecondition) {
+			t.Errorf("emptyRepo.RecordStudyReconcileHeartbeat() error = %v, want %v", err, grpcerr.ErrFailedPrecondition)
+		}
+	})
+
+	_, essPool := postgrestest.Setup(ctx, t)
+	repo := NewRepository(essPool)
+
+	t.Run("invalid_arguments", func(t *testing.T) {
+		tests := []struct {
+			name string
+			xid  int64
+			ts   time.Time
+		}{
+			{name: "zero_xid", xid: 0, ts: baseTime},
+			{name: "negative_xid", xid: -1, ts: baseTime},
+			{name: "zero_time", xid: 1, ts: time.Time{}},
+		}
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				if err := repo.RecordStudyReconcileHeartbeat(ctx, tc.xid, tc.ts); !errors.Is(err, grpcerr.ErrInvalidArgument) {
+					t.Errorf("RecordStudyReconcileHeartbeat(%d, %v) error = %v, want %v", tc.xid, tc.ts, err, grpcerr.ErrInvalidArgument)
+				}
+			})
+		}
+	})
+
+	t.Run("not_found", func(t *testing.T) {
+		if err := repo.RecordStudyReconcileHeartbeat(ctx, 999999, baseTime); !errors.Is(err, grpcerr.ErrNotFound) {
+			t.Errorf("RecordStudyReconcileHeartbeat(missing) error = %v, want %v", err, grpcerr.ErrNotFound)
+		}
+	})
+
+	t.Run("monotonic_and_preserves_update_times", func(t *testing.T) {
+		const xid = int64(502)
+		created := seedExperiment(ctx, t, essPool, prototest.Modify(baseExperiment, func(e *essmsgpb.Experiment) {
+			e.Name = validator.ConstructExperimentName(xid)
+			e.ExperimentType = essmsgpb.Experiment_STUDY
+			e.TypeConfig = &essmsgpb.Experiment_StudyConfig{StudyConfig: experimenttest.StudyConfig()}
+		}))
+		origUpdateTime := created.GetUpdateTime().AsTime()
+		origStatusUpdateTime := created.GetStatus().GetUpdateTime().AsTime()
+
+		if got := readLastReconcileTime(ctx, t, essPool, xid); got != nil {
+			t.Fatalf("initial LastReconcileTime = %v, want nil", *got)
+		}
+
+		t1 := baseTime.Add(10 * time.Minute)
+		t2 := t1.Add(30 * time.Second)
+		t0 := t1.Add(-30 * time.Second)
+
+		if err := repo.RecordStudyReconcileHeartbeat(ctx, xid, t1); err != nil {
+			t.Fatalf("RecordStudyReconcileHeartbeat(t1) failed: %v", err)
+		}
+		if got := readLastReconcileTime(ctx, t, essPool, xid); got == nil || !got.Equal(t1) {
+			t.Fatalf("LastReconcileTime after t1 = %v, want %v", got, t1)
+		}
+
+		if err := repo.RecordStudyReconcileHeartbeat(ctx, xid, t2); err != nil {
+			t.Fatalf("RecordStudyReconcileHeartbeat(t2) failed: %v", err)
+		}
+		if got := readLastReconcileTime(ctx, t, essPool, xid); got == nil || !got.Equal(t2) {
+			t.Fatalf("LastReconcileTime after t2 = %v, want %v", got, t2)
+		}
+
+		// Older and equal timestamps must not regress LastReconcileTime.
+		for _, stale := range []time.Time{t0, t1, t2} {
+			if err := repo.RecordStudyReconcileHeartbeat(ctx, xid, stale); err != nil {
+				t.Fatalf("RecordStudyReconcileHeartbeat(%v) failed: %v", stale, err)
+			}
+			if got := readLastReconcileTime(ctx, t, essPool, xid); got == nil || !got.Equal(t2) {
+				t.Fatalf("LastReconcileTime after stale %v = %v, want %v", stale, got, t2)
+			}
+		}
+
+		after, err := repo.FetchExperiment(ctx, xid)
+		if err != nil {
+			t.Fatalf("FetchExperiment() failed: %v", err)
+		}
+		if !after.GetUpdateTime().AsTime().Equal(origUpdateTime) {
+			t.Errorf("Experiments.UpdateTime changed: got %v, want %v", after.GetUpdateTime().AsTime(), origUpdateTime)
+		}
+		if !after.GetStatus().GetUpdateTime().AsTime().Equal(origStatusUpdateTime) {
+			t.Errorf("Status.update_time changed: got %v, want %v", after.GetStatus().GetUpdateTime().AsTime(), origStatusUpdateTime)
+		}
+
+		// Partial UpdateExperiment must preserve LastReconcileTime.
+		if _, err := repo.UpdateExperiment(ctx, &storage.ExperimentUpdate{
+			XID:        xid,
+			Experiment: &essmsgpb.Experiment{Title: "updated-title"},
+			UpdateMask: &fmpb.FieldMask{Paths: []string{"title"}},
+		}); err != nil {
+			t.Fatalf("UpdateExperiment(title) failed: %v", err)
+		}
+		if got := readLastReconcileTime(ctx, t, essPool, xid); got == nil || !got.Equal(t2) {
+			t.Fatalf("LastReconcileTime after UpdateExperiment(title) = %v, want %v", got, t2)
+		}
+	})
+}
