@@ -58,6 +58,7 @@ vars:
   use_redis_queue: true
   deploy_redis: true
   redis_region:
+  redis_password: ""
   database_backend: "spanner"
   postgres_host: ""
   postgres_port: 5432
@@ -538,7 +539,7 @@ deployment_groups:
         value: $(vars.deploy_redis ? format("%s:%s", redis.redis_host, redis.redis_port) : "")
         type: string
       - name: redisPassword
-        value: $(vars.deploy_redis ? redis.auth_string : "")
+        value: $(vars.deploy_redis ? redis.auth_string : vars.redis_password)
         type: string
       - name: certs.type
         value: "gts"

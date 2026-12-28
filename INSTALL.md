@@ -753,6 +753,7 @@ Supply these parameters in your Cluster Toolkit overrides file (`xmanager-cloud-
 | `use_redis_queue` | No | `true` | Uses Memorystore Redis for internal queues when true |
 | `deploy_redis` | No | `true` | Provisions Memorystore Redis instance when true; when `false`, deploys the in-cluster Redis fallback (`redis.inCluster.enabled: true` -> `redis-service.<namespace>.svc.cluster.local:6379`) for clusters on a VPC without Private Service Access peering (such as `default`) |
 | `redis_region` | No | - | Memorystore Redis region (defaults to region above) |
+| `redis_password` | No | `""` | Password for in-cluster Redis (`Secret/redis-secret`) when `deploy_redis: false` (Helm: `redisPassword`; empty falls back to chart default) |
 | `database_backend` | No | `"spanner"` | Primary database backend (`"spanner"` or `"postgres"`; Helm: `database.backend`) |
 | `postgres_host` | Conditional | `""` | Strictly-BYO PostgreSQL 16+ hostname or IP reachable from GKE (required when `database_backend: "postgres"`; Helm: `database.postgres.host`) |
 | `postgres_port` | No | `5432` | PostgreSQL server port (Helm: `database.postgres.port`) |

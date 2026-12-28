@@ -119,9 +119,11 @@ class BlueprintParsingTest(unittest.TestCase):
             blueprint = blueprint_file.read()
 
         set_values = parse_set_values(extract_module_block(blueprint, "xmc_app_helm"))
+        self.assertRegex(blueprint, re.compile(r'^  redis_password:\s*""', re.MULTILINE))
         self.assertEqual("$(!vars.deploy_redis)", set_values.get("redis.inCluster.enabled"))
         self.assertIn("vars.deploy_redis ?", set_values.get("redisAddr", ""))
         self.assertIn("vars.deploy_redis ?", set_values.get("redisPassword", ""))
+        self.assertIn("vars.redis_password", set_values.get("redisPassword", ""))
 
 
 if __name__ == "__main__":
