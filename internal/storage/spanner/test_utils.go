@@ -110,7 +110,7 @@ func BlankWorkUnitProto(xid int64, wid int64) *essmsgpb.WorkUnit {
 
 func CreateAndStoreWorkUnit(ctx context.Context, t *testing.T, storage *Storage, wu *essmsgpb.WorkUnit) *essmsgpb.WorkUnit {
 	t.Helper()
-	createdWu, err := workunit.CreateWorkUnit(ctx, storage, wu)
+	createdWu, _, err := workunit.CreateWorkUnit(ctx, storage, wu, "test@example.com")
 	if err != nil {
 		t.Fatalf("CreateWorkUnit failed: %v", err)
 	}

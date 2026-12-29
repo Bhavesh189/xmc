@@ -410,3 +410,79 @@ func TestUpdateWorkUnitOperation_ConcurrentUpdatesNoLostUpdate(t *testing.T) {
 		t.Errorf("final operation after concurrent updates mismatch (-want +got); lost update detected:\n%s", diff)
 	}
 }
+
+func TestNewRepository_BindsPoolAndTx(t *testing.T) {
+	ctx := t.Context()
+	repo, pool := newTestRepository(t)
+	if repo.pool != pool || repo.db != pool {
+		t.Errorf("NewRepository() did not bind pool and db")
+	}
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("pool.Begin() failed: %v", err)
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }()
+	if txRepo := repo.WithTx(tx); txRepo.tx != tx {
+		t.Errorf("WithTx() did not bind tx")
+	}
+}
+
+func TestTxRepository_AddWorkUnitOperations(t *testing.T) {
+	ctx := t.Context()
+	repo, pool := newTestRepository(t)
+	postgrestest.SeedWorkUnit(ctx, t, pool, testXID, testWID)
+	postgrestest.SeedWorkUnit(ctx, t, pool, testXID, testWID+1)
+
+	nilTxRepo := repo.WithTx(nil)
+	if ops, err := nilTxRepo.AddWorkUnitOperations(ctx, nil); err != nil || ops != nil {
+		t.Errorf("AddWorkUnitOperations(nil) = (%v, %v), want (nil, nil)", ops, err)
+	}
+	if _, err := nilTxRepo.AddWorkUnitOperation(ctx, testXID, testWID, nil); !errors.Is(err, grpcerr.ErrInvalidArgument) {
+		t.Errorf("AddWorkUnitOperation(nil metadata) = %v, want %v", err, grpcerr.ErrInvalidArgument)
+	}
+	if _, err := nilTxRepo.AddWorkUnitOperation(ctx, testXID, testWID, &essmsgpb.OperationMetadata{}); !errors.Is(err, grpcerr.ErrFailedPrecondition) {
+		t.Errorf("AddWorkUnitOperation(nil tx) = %v, want %v", err, grpcerr.ErrFailedPrecondition)
+	}
+
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("pool.Begin() failed: %v", err)
+	}
+	inputs := []storage.WorkUnitOperationInput{
+		{XID: testXID, WID: testWID, Metadata: &essmsgpb.OperationMetadata{ActionType: essmsgpb.OperationMetadata_CREATE, Target: validator.ConstructWorkUnitName(testXID, testWID)}},
+		{XID: testXID, WID: testWID + 1, Metadata: &essmsgpb.OperationMetadata{ActionType: essmsgpb.OperationMetadata_CREATE, Target: validator.ConstructWorkUnitName(testXID, testWID+1)}},
+	}
+	ops, err := repo.WithTx(tx).AddWorkUnitOperations(ctx, inputs)
+	if err != nil {
+		t.Fatalf("AddWorkUnitOperations() failed: %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("tx.Commit() failed: %v", err)
+	}
+	for i, op := range ops {
+		xid, wid, oid, _ := validator.ValidateOperationName(op.GetName())
+		got, err := repo.FetchWorkUnitOperation(ctx, xid, wid, oid)
+		if err != nil {
+			t.Fatalf("FetchWorkUnitOperation() failed: %v", err)
+		}
+		if diff := cmp.Diff(op, got, protocmp.Transform()); diff != "" {
+			t.Errorf("stored ops[%d] mismatch (-want +got):\n%s", i, diff)
+		}
+	}
+
+	rbTx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("pool.Begin() failed: %v", err)
+	}
+	abortedOp, err := repo.WithTx(rbTx).AddWorkUnitOperation(ctx, testXID, testWID, &essmsgpb.OperationMetadata{ActionType: essmsgpb.OperationMetadata_CREATE, Target: validator.ConstructWorkUnitName(testXID, testWID)})
+	if err != nil {
+		t.Fatalf("AddWorkUnitOperation() failed: %v", err)
+	}
+	if err := rbTx.Rollback(ctx); err != nil {
+		t.Fatalf("rbTx.Rollback() failed: %v", err)
+	}
+	_, _, oid, _ := validator.ValidateOperationName(abortedOp.GetName())
+	if _, err := repo.FetchWorkUnitOperation(ctx, testXID, testWID, oid); !errors.Is(err, grpcerr.ErrNotFound) {
+		t.Errorf("FetchWorkUnitOperation() after rollback = %v, want NotFound", err)
+	}
+}
