@@ -20,12 +20,14 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
@@ -37,15 +39,32 @@ import (
 	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 )
 
-// Event metadata and Kueue kind constants used by the base reconciler.
+// Event metadata, field index, and Kueue constants used by the base reconciler.
 const (
 	EventReasonClusterNominated = "ClusterNominated"
 	EventActionNominate         = "Nominate"
-	multiKueueConfigKind        = "MultiKueueConfig"
+	// WorkloadOwnerUIDIndex is the field index key mapping a Workload to its OwnerReference UIDs.
+	WorkloadOwnerUIDIndex = "metadata.ownerReferences.uid"
+
+	multiKueueConfigKind                  = "MultiKueueConfig"
+	workloadSliceReplacementForAnnotation = "kueue.x-k8s.io/workload-slice-replacement-for"
+	jobOwnerGVKAnnotation                 = "kueue.x-k8s.io/job-owner-gvk"
+	componentWorkloadIndexAnnotation      = "kueue.x-k8s.io/component-workload-index"
 )
 
+// QueueStatus describes the existence, stop policy, and readiness of a worker queue.
+type QueueStatus struct {
+	Exists     bool
+	StopPolicy kueuev1beta2.StopPolicy
+	Active     bool
+}
+
 // WorkerSnapshot holds read-only worker cluster state queried during workload dispatch.
-type WorkerSnapshot struct{ CacheStale bool }
+type WorkerSnapshot struct {
+	CacheStale   bool
+	LocalQueue   QueueStatus
+	ClusterQueue QueueStatus
+}
 
 // WorkloadState holds persisted dispatcher state for a Workload.
 type WorkloadState struct {
@@ -55,9 +74,10 @@ type WorkloadState struct {
 
 // CandidateCluster represents an eligible MultiKueueCluster and its worker snapshot.
 type CandidateCluster struct {
-	Name     string
-	Priority int
-	Snapshot WorkerSnapshot
+	Name      string
+	Priority  int
+	Snapshot  WorkerSnapshot
+	QueueHeld bool
 }
 
 // WorkerSnapshotReader returns a point-in-time read-only snapshot for a worker cluster and queue.
@@ -121,17 +141,40 @@ func NewReconciler(p ReconcilerParams) (*Reconciler, error) {
 	return &Reconciler{p: p}, nil
 }
 
-// SetupWithManager pre-registers secondary informers and wires the Workload reconciler with mgr.
+// ExtractWorkloadOwnerUIDs returns deduplicated non-empty OwnerReference UIDs for a Workload.
+func ExtractWorkloadOwnerUIDs(obj client.Object) []string {
+	wl, ok := obj.(*kueuev1beta2.Workload)
+	if !ok || wl == nil || len(wl.OwnerReferences) == 0 {
+		return nil
+	}
+	var uids []string
+	for _, ref := range wl.OwnerReferences {
+		uid := string(ref.UID)
+		if uid != "" && !slices.Contains(uids, uid) {
+			uids = append(uids, uid)
+		}
+	}
+	return uids
+}
+
+// SetupWithManager pre-registers field indexes, secondary informers, and wires the Workload reconciler with mgr.
 func (r *Reconciler) SetupWithManager(ctx context.Context, mgr manager.Manager) error {
-	if r == nil || mgr == nil || mgr.GetCache() == nil {
-		return errors.New("reconciler, controller manager, and informer cache must not be nil")
+	if r == nil || mgr == nil || mgr.GetCache() == nil || mgr.GetFieldIndexer() == nil {
+		return errors.New("reconciler, controller manager, informer cache, and field indexer must not be nil")
+	}
+	if err := mgr.GetFieldIndexer().IndexField(ctx, &kueuev1beta2.Workload{}, WorkloadOwnerUIDIndex, ExtractWorkloadOwnerUIDs); err != nil {
+		return fmt.Errorf("index workload field %s: %w", WorkloadOwnerUIDIndex, err)
 	}
 	for _, obj := range []client.Object{&kueuev1beta2.AdmissionCheck{}, &kueuev1beta2.MultiKueueConfig{}, &kueuev1beta2.MultiKueueCluster{}} {
 		if _, err := mgr.GetCache().GetInformer(ctx, obj, cache.BlockUntilSynced(false)); err != nil {
 			return fmt.Errorf("register informer for %T: %w", obj, err)
 		}
 	}
-	return builder.ControllerManagedBy(mgr).Named("multikueue-dispatcher").For(&kueuev1beta2.Workload{}).WithOptions(controller.Options{MaxConcurrentReconciles: 1}).Complete(r)
+	return builder.ControllerManagedBy(mgr).
+		Named("multikueue-dispatcher").
+		For(&kueuev1beta2.Workload{}, builder.WithPredicates(workloadPredicate())).
+		WithOptions(controller.Options{MaxConcurrentReconciles: 1}).
+		Complete(r)
 }
 
 // Reconcile enforces core eligibility guards, preserves existing nominations, and nominates a cluster.
@@ -148,12 +191,26 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 		r.p.Ledger.Release(req.NamespacedName)
 		return reconcile.Result{}, nil
 	}
+	mkAC, err := r.resolveMultiKueueCheck(ctx, &wl)
+	if err != nil {
+		return reconcile.Result{}, err
+	}
+	if mkAC == nil {
+		r.p.Ledger.Release(req.NamespacedName)
+		return reconcile.Result{}, nil
+	}
 	if len(wl.Status.NominatedClusterNames) > 0 {
 		return reconcile.Result{}, nil
 	}
-	mkAC, err := r.resolveMultiKueueCheck(ctx, &wl)
-	if err != nil || mkAC == nil {
+	action, err := r.checkMultiComponentOrSlice(ctx, &wl)
+	if err != nil {
 		return reconcile.Result{}, err
+	}
+	if action == componentSkip {
+		return reconcile.Result{}, nil
+	}
+	if action == componentRequeue {
+		return reconcile.Result{RequeueAfter: r.p.Config.WorkloadRetryDelay}, nil
 	}
 	logger := r.p.Logger.With("workload", req.NamespacedName.String(), "reconcileID", string(controller.ReconcileIDFromContext(ctx)))
 	candidates, err := r.resolveCandidates(ctx, logger, &wl, mkAC)
@@ -167,12 +224,85 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	return reconcile.Result{}, r.nominate(ctx, req.NamespacedName, &wl, selected)
 }
 
+func hasAssignedCluster(wl *kueuev1beta2.Workload) bool {
+	return assignedClusterName(wl) != ""
+}
+
 func shouldRelease(wl *kueuev1beta2.Workload) bool {
-	return !wl.DeletionTimestamp.IsZero() || (wl.Spec.Active != nil && !*wl.Spec.Active) ||
-		(wl.Status.ClusterName != nil && *wl.Status.ClusterName != "") ||
+	return !wl.DeletionTimestamp.IsZero() || !workloadActive(wl) ||
+		hasAssignedCluster(wl) ||
 		meta.IsStatusConditionTrue(wl.Status.Conditions, kueuev1beta2.WorkloadFinished) ||
 		!meta.IsStatusConditionTrue(wl.Status.Conditions, kueuev1beta2.WorkloadQuotaReserved) ||
 		meta.IsStatusConditionTrue(wl.Status.Conditions, kueuev1beta2.WorkloadEvicted)
+}
+
+type componentGuardAction uint8
+
+const (
+	componentProceed componentGuardAction = iota
+	componentSkip
+	componentRequeue
+)
+
+func (r *Reconciler) checkMultiComponentOrSlice(ctx context.Context, wl *kueuev1beta2.Workload) (componentGuardAction, error) {
+	if strings.TrimSpace(wl.Annotations[workloadSliceReplacementForAnnotation]) != "" {
+		return componentSkip, nil
+	}
+	ownerUID := matchingOwnerUID(wl)
+	if ownerUID == "" {
+		return componentProceed, nil
+	}
+	wlIdx, hasIdx, validIdx := parseComponentIndex(wl)
+	if hasIdx && !validIdx {
+		return componentSkip, nil
+	}
+	var siblings kueuev1beta2.WorkloadList
+	if err := r.p.Client.List(ctx, &siblings, client.InNamespace(wl.Namespace), client.MatchingFields{WorkloadOwnerUIDIndex: ownerUID}); err != nil {
+		return componentProceed, fmt.Errorf("list sibling workloads for owner %s: %w", ownerUID, err)
+	}
+	for i := range siblings.Items {
+		other := &siblings.Items[i]
+		if !isActiveSibling(other, wl) {
+			continue
+		}
+		if hasAssignedCluster(other) {
+			return componentRequeue, nil
+		}
+		if otherIdx, _, otherValid := parseComponentIndex(other); validIdx && otherValid && otherIdx < wlIdx {
+			return componentRequeue, nil
+		}
+	}
+	return componentProceed, nil
+}
+
+func matchingOwnerUID(wl *kueuev1beta2.Workload) string {
+	ownerGVK := strings.TrimSpace(wl.Annotations[jobOwnerGVKAnnotation])
+	if ownerGVK == "" {
+		return ""
+	}
+	for _, ref := range wl.OwnerReferences {
+		if ref.UID != "" && schema.FromAPIVersionAndKind(ref.APIVersion, ref.Kind).String() == ownerGVK {
+			return string(ref.UID)
+		}
+	}
+	return ""
+}
+
+func parseComponentIndex(wl *kueuev1beta2.Workload) (int, bool, bool) {
+	raw, ok := wl.Annotations[componentWorkloadIndexAnnotation]
+	if !ok {
+		return 0, false, false
+	}
+	idx, err := strconv.Atoi(raw)
+	if err != nil || idx < 0 {
+		return 0, true, false
+	}
+	return idx, true, true
+}
+
+func isActiveSibling(other, wl *kueuev1beta2.Workload) bool {
+	return other.Name != wl.Name && other.DeletionTimestamp.IsZero() &&
+		!meta.IsStatusConditionTrue(other.Status.Conditions, kueuev1beta2.WorkloadFinished)
 }
 
 func (r *Reconciler) resolveMultiKueueCheck(ctx context.Context, wl *kueuev1beta2.Workload) (*kueuev1beta2.AdmissionCheck, error) {
@@ -238,7 +368,34 @@ func (r *Reconciler) evaluateCluster(ctx context.Context, logger *slog.Logger, w
 		logger.Warn("worker snapshot failed; treating worker cache as stale", "cluster", name, "error", err)
 		snap = WorkerSnapshot{CacheStale: true}
 	}
-	return CandidateCluster{Name: name, Priority: parseClusterPriority(logger, name, r.p.Config.AnnotationPrefix+"/priority", mkc.Labels), Snapshot: snap}, true, nil
+	queueHeld, ok := evaluateWorkerQueues(snap)
+	if !ok {
+		return CandidateCluster{}, false, nil
+	}
+	return CandidateCluster{
+		Name:      name,
+		Priority:  parseClusterPriority(logger, name, r.p.Config.AnnotationPrefix+"/priority", mkc.Labels),
+		Snapshot:  snap,
+		QueueHeld: queueHeld,
+	}, true, nil
+}
+
+func evaluateWorkerQueues(snap WorkerSnapshot) (queueHeld, ok bool) {
+	if snap.CacheStale {
+		return false, true
+	}
+	lq, cq := snap.LocalQueue, snap.ClusterQueue
+	if !lq.Exists || !cq.Exists || lq.StopPolicy == kueuev1beta2.HoldAndDrain || cq.StopPolicy == kueuev1beta2.HoldAndDrain {
+		return false, false
+	}
+	// Check StopPolicy before Active: Kueue v0.18.2 sets Active=False (Stopped) on Hold queues too.
+	if lq.StopPolicy == kueuev1beta2.Hold || cq.StopPolicy == kueuev1beta2.Hold {
+		return true, true
+	}
+	if !lq.Active || !cq.Active {
+		return false, false
+	}
+	return false, true
 }
 
 func parseClusterPriority(logger *slog.Logger, cluster, key string, labels map[string]string) int {
@@ -259,7 +416,10 @@ func selectCandidateCluster(candidates []CandidateCluster) (CandidateCluster, bo
 	var best CandidateCluster
 	found := false
 	for _, c := range candidates {
-		if !c.Snapshot.CacheStale && (!found || c.Priority < best.Priority || (c.Priority == best.Priority && c.Name < best.Name)) {
+		if c.Snapshot.CacheStale || c.QueueHeld {
+			continue
+		}
+		if !found || c.Priority < best.Priority || (c.Priority == best.Priority && c.Name < best.Name) {
 			best, found = c, true
 		}
 	}

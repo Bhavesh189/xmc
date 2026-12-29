@@ -57,11 +57,24 @@ func (c *recordingCache) GetInformer(_ context.Context, obj client.Object, opts 
 	return nil, c.informerErr
 }
 
+type recordingFieldIndexer struct {
+	objTypes []string
+	fields   []string
+	indexErr error
+}
+
+func (f *recordingFieldIndexer) IndexField(_ context.Context, obj client.Object, field string, _ client.IndexerFunc) error {
+	f.objTypes = append(f.objTypes, fmt.Sprintf("%T", obj))
+	f.fields = append(f.fields, field)
+	return f.indexErr
+}
+
 type reconcilerTestManager struct {
 	manager.Manager
 	scheme    *runtime.Scheme
 	cl        client.Client
 	cache     *recordingCache
+	indexer   *recordingFieldIndexer
 	recorder  events.EventRecorder
 	runnables []manager.Runnable
 }
@@ -78,7 +91,13 @@ func testScheme(t *testing.T) *runtime.Scheme {
 func newTestManager(t *testing.T) *reconcilerTestManager {
 	t.Helper()
 	s := testScheme(t)
-	return &reconcilerTestManager{scheme: s, cl: fake.NewClientBuilder().WithScheme(s).Build(), cache: &recordingCache{}, recorder: events.NewFakeRecorder(8)}
+	return &reconcilerTestManager{
+		scheme:   s,
+		cl:       fake.NewClientBuilder().WithScheme(s).Build(),
+		cache:    &recordingCache{},
+		indexer:  &recordingFieldIndexer{},
+		recorder: events.NewFakeRecorder(8),
+	}
 }
 
 func (m *reconcilerTestManager) GetScheme() *runtime.Scheme                     { return m.scheme }
@@ -94,6 +113,12 @@ func (m *reconcilerTestManager) GetCache() cache.Cache {
 		return nil
 	}
 	return m.cache
+}
+func (m *reconcilerTestManager) GetFieldIndexer() client.FieldIndexer {
+	if m.indexer == nil {
+		return nil
+	}
+	return m.indexer
 }
 func (m *reconcilerTestManager) GetControllerOptions() config.Controller {
 	skip := true
@@ -116,12 +141,22 @@ type fakeCollaborators struct {
 	patchErr  error
 }
 
+func healthySnapshot() WorkerSnapshot {
+	return WorkerSnapshot{
+		LocalQueue:   QueueStatus{Exists: true, StopPolicy: kueuev1beta2.None, Active: true},
+		ClusterQueue: QueueStatus{Exists: true, StopPolicy: kueuev1beta2.None, Active: true},
+	}
+}
+
 func (f *fakeCollaborators) Snapshot(_ context.Context, cluster, _, _, accKey string) (WorkerSnapshot, error) {
 	f.snapCalls, f.accKeys = append(f.snapCalls, cluster), append(f.accKeys, accKey)
 	if err := f.snapErrs[cluster]; err != nil {
 		return WorkerSnapshot{}, err
 	}
-	return f.byCluster[cluster], nil
+	if snap, ok := f.byCluster[cluster]; ok {
+		return snap, nil
+	}
+	return healthySnapshot(), nil
 }
 
 func (f *fakeCollaborators) PatchNominatedClusters(_ context.Context, _ *kueuev1beta2.Workload, clusters []string) error {
@@ -156,6 +191,7 @@ type errClient struct {
 	client.Client
 	failKey types.NamespacedName
 	err     error
+	listErr error
 }
 
 func (e *errClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
@@ -163,6 +199,13 @@ func (e *errClient) Get(ctx context.Context, key client.ObjectKey, obj client.Ob
 		return e.err
 	}
 	return e.Client.Get(ctx, key, obj, opts...)
+}
+
+func (e *errClient) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	if e.listErr != nil {
+		return e.listErr
+	}
+	return e.Client.List(ctx, list, opts...)
 }
 
 type testHarness struct {
@@ -177,8 +220,12 @@ type testHarness struct {
 func newTestHarness(t *testing.T, objs ...client.Object) *testHarness {
 	t.Helper()
 	return &testHarness{
-		cfg:      defaultTestConfig(t),
-		cl:       fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(objs...).Build(),
+		cfg: defaultTestConfig(t),
+		cl: fake.NewClientBuilder().
+			WithScheme(testScheme(t)).
+			WithIndex(&kueuev1beta2.Workload{}, WorkloadOwnerUIDIndex, ExtractWorkloadOwnerUIDs).
+			WithObjects(objs...).
+			Build(),
 		collab:   &fakeCollaborators{byCluster: map[string]WorkerSnapshot{}, snapErrs: map[string]error{}},
 		recorder: events.NewFakeRecorder(8),
 		now:      time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC),
@@ -271,6 +318,31 @@ func TestNewReconcilerValidation(t *testing.T) {
 	}
 }
 
+func TestExtractWorkloadOwnerUIDs(t *testing.T) {
+	var typedNil *kueuev1beta2.Workload
+	tests := []struct {
+		name string
+		obj  client.Object
+		want []string
+	}{
+		{name: "non-workload", obj: &corev1.Pod{}},
+		{name: "typed nil workload", obj: typedNil},
+		{name: "no owner references", obj: &kueuev1beta2.Workload{}},
+		{name: "deduplicates and ignores empty UIDs", obj: &kueuev1beta2.Workload{
+			ObjectMeta: metav1.ObjectMeta{OwnerReferences: []metav1.OwnerReference{
+				{UID: ""}, {UID: "uid-1"}, {UID: "uid-1"}, {UID: "uid-2"},
+			}},
+		}, want: []string{"uid-1", "uid-2"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if diff := cmp.Diff(tc.want, ExtractWorkloadOwnerUIDs(tc.obj)); diff != "" {
+				t.Errorf("ExtractWorkloadOwnerUIDs() mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
 func TestSetupWithManager(t *testing.T) {
 	rec := newTestHarness(t).reconciler(t)
 	if err := (*Reconciler)(nil).SetupWithManager(context.Background(), newTestManager(t)); err == nil {
@@ -281,6 +353,16 @@ func TestSetupWithManager(t *testing.T) {
 	}
 	if err := rec.SetupWithManager(context.Background(), &reconcilerTestManager{}); err == nil {
 		t.Fatal("nil cache: want error")
+	}
+	noIndexerMgr := newTestManager(t)
+	noIndexerMgr.indexer = nil
+	if err := rec.SetupWithManager(context.Background(), noIndexerMgr); err == nil {
+		t.Fatal("nil field indexer: want error")
+	}
+	indexErrMgr := newTestManager(t)
+	indexErrMgr.indexer.indexErr = errors.New("index failed")
+	if err := rec.SetupWithManager(context.Background(), indexErrMgr); err == nil {
+		t.Fatal("field indexer error: want error")
 	}
 	errMgr := newTestManager(t)
 	errMgr.cache.informerErr = errors.New("rbac denied")
@@ -293,6 +375,12 @@ func TestSetupWithManager(t *testing.T) {
 	}
 	if len(mgr.runnables) != 1 {
 		t.Errorf("runnables = %d, want 1", len(mgr.runnables))
+	}
+	if diff := cmp.Diff([]string{"*v1beta2.Workload"}, mgr.indexer.objTypes); diff != "" {
+		t.Errorf("indexed objTypes mismatch (-want +got):\n%s", diff)
+	}
+	if diff := cmp.Diff([]string{WorkloadOwnerUIDIndex}, mgr.indexer.fields); diff != "" {
+		t.Errorf("indexed fields mismatch (-want +got):\n%s", diff)
 	}
 	wantInformers := []string{"*v1beta2.AdmissionCheck", "*v1beta2.MultiKueueConfig", "*v1beta2.MultiKueueCluster"}
 	if diff := cmp.Diff(wantInformers, mgr.cache.informerTypes); diff != "" {
@@ -332,15 +420,19 @@ func TestReconcileGuards(t *testing.T) {
 		{name: "evicted releases ledger", mutateWL: func(w *kueuev1beta2.Workload) {
 			w.Status.Conditions = append(w.Status.Conditions, metav1.Condition{Type: kueuev1beta2.WorkloadEvicted, Status: metav1.ConditionTrue})
 		}, wantRelease: true},
-		{name: "existing nomination is idempotent no-op", mutateWL: func(w *kueuev1beta2.Workload) { w.Status.NominatedClusterNames = []string{"c1"} }},
-		{name: "guard 4 skips ready multikueue check", mutateWL: func(w *kueuev1beta2.Workload) { w.Status.AdmissionChecks[0].State = kueuev1beta2.CheckStateReady }, extra: []client.Object{mkCheck("mk-ac", "mk-cfg")}},
-		{name: "guard 4 skips missing admission check"},
-		{name: "guard 4 skips pending non-multikueue check", mutateWL: func(w *kueuev1beta2.Workload) {
+		{name: "existing nomination is idempotent no-op", mutateWL: func(w *kueuev1beta2.Workload) { w.Status.NominatedClusterNames = []string{"c1"} }, extra: []client.Object{mkCheck("mk-ac", "mk-cfg")}},
+		{name: "guard 4 releases ledger on rejected multikueue check with existing nomination", mutateWL: func(w *kueuev1beta2.Workload) {
+			w.Status.NominatedClusterNames = []string{"c1"}
+			w.Status.AdmissionChecks[0].State = kueuev1beta2.CheckStateRejected
+		}, extra: []client.Object{mkCheck("mk-ac", "mk-cfg")}, wantRelease: true},
+		{name: "guard 4 releases ledger on ready multikueue check", mutateWL: func(w *kueuev1beta2.Workload) { w.Status.AdmissionChecks[0].State = kueuev1beta2.CheckStateReady }, extra: []client.Object{mkCheck("mk-ac", "mk-cfg")}, wantRelease: true},
+		{name: "guard 4 releases ledger on missing admission check", wantRelease: true},
+		{name: "guard 4 releases ledger on pending non-multikueue check", mutateWL: func(w *kueuev1beta2.Workload) {
 			w.Status.AdmissionChecks = append(w.Status.AdmissionChecks, kueuev1beta2.AdmissionCheckState{Name: "other", State: kueuev1beta2.CheckStatePending})
-		}, extra: []client.Object{mkCheck("mk-ac", "mk-cfg"), otherAC}},
-		{name: "guard 4 skips duplicate multikueue check", mutateWL: func(w *kueuev1beta2.Workload) {
+		}, extra: []client.Object{mkCheck("mk-ac", "mk-cfg"), otherAC}, wantRelease: true},
+		{name: "guard 4 releases ledger on duplicate multikueue check", mutateWL: func(w *kueuev1beta2.Workload) {
 			w.Status.AdmissionChecks = append(w.Status.AdmissionChecks, kueuev1beta2.AdmissionCheckState{Name: "mk-ac-2", State: kueuev1beta2.CheckStatePending})
-		}, extra: []client.Object{mkCheck("mk-ac", "mk-cfg"), mkCheck("mk-ac-2", "mk-cfg")}},
+		}, extra: []client.Object{mkCheck("mk-ac", "mk-cfg"), mkCheck("mk-ac-2", "mk-cfg")}, wantRelease: true},
 		{name: "guard 4 proceeds when non-multikueue check ready", mutateWL: func(w *kueuev1beta2.Workload) {
 			w.Status.AdmissionChecks = append(w.Status.AdmissionChecks, kueuev1beta2.AdmissionCheckState{Name: "other", State: kueuev1beta2.CheckStateReady})
 		}, extra: []client.Object{mkCheck("mk-ac", "mk-cfg"), otherAC, mkConfig("mk-cfg", "c1"), mkCluster("c1", true, nil)}, wantPatch: [][]string{{"c1"}}},
@@ -438,14 +530,316 @@ func TestReconcileSelectionPriorityAndSideEffects(t *testing.T) {
 	}
 }
 
+func TestReconcileGuard5MultiComponentAndSlice(t *testing.T) {
+	cfg := defaultTestConfig(t)
+	requeue := reconcile.Result{RequeueAfter: cfg.WorkloadRetryDelay}
+	const lwsGVK = "leaderworkerset.x-k8s.io/v1, Kind=LeaderWorkerSet"
+	lwsOwner := metav1.OwnerReference{APIVersion: "leaderworkerset.x-k8s.io/v1", Kind: "LeaderWorkerSet", Name: "lws", UID: "lws-uid"}
+	jobOwner := metav1.OwnerReference{APIVersion: "batch/v1", Kind: "Job", Name: "job", UID: "job-uid"}
+	assigned, now := "c1", metav1.Now()
+
+	componentWL := func(name string, owners []metav1.OwnerReference, ann map[string]string) *kueuev1beta2.Workload {
+		w := eligibleWorkload(name)
+		w.OwnerReferences, w.Annotations = owners, ann
+		return w
+	}
+
+	tests := []struct {
+		name      string
+		wl        *kueuev1beta2.Workload
+		siblings  []client.Object
+		wantRes   reconcile.Result
+		wantPatch [][]string
+	}{
+		{
+			name: "non-empty slice replacement skips without requeue",
+			wl:   componentWL("wl", nil, map[string]string{workloadSliceReplacementForAnnotation: "prev-wl"}),
+		},
+		{
+			name:      "empty slice replacement proceeds",
+			wl:        componentWL("wl", nil, map[string]string{workloadSliceReplacementForAnnotation: ""}),
+			wantPatch: [][]string{{"c1"}},
+		},
+		{
+			name:      "whitespace slice replacement proceeds",
+			wl:        componentWL("wl", nil, map[string]string{workloadSliceReplacementForAnnotation: "   "}),
+			wantPatch: [][]string{{"c1"}},
+		},
+		{
+			name:      "invalid index without job-owner-gvk proceeds",
+			wl:        componentWL("wl", []metav1.OwnerReference{lwsOwner}, map[string]string{componentWorkloadIndexAnnotation: "bad"}),
+			wantPatch: [][]string{{"c1"}},
+		},
+		{
+			name:      "invalid index with job-owner-gvk and no matching owner reference proceeds",
+			wl:        componentWL("wl", []metav1.OwnerReference{jobOwner}, map[string]string{jobOwnerGVKAnnotation: lwsGVK, componentWorkloadIndexAnnotation: "bad"}),
+			wantPatch: [][]string{{"c1"}},
+		},
+		{
+			name: "arbitrary owner without job-owner-gvk ignores sibling",
+			wl:   componentWL("wl", []metav1.OwnerReference{jobOwner}, nil),
+			siblings: []client.Object{func() *kueuev1beta2.Workload {
+				s := componentWL("sib", []metav1.OwnerReference{jobOwner}, nil)
+				s.Status.ClusterName = &assigned
+				return s
+			}()},
+			wantPatch: [][]string{{"c1"}},
+		},
+		{
+			name: "multiple owners matches only job-owner-gvk owner",
+			wl:   componentWL("wl", []metav1.OwnerReference{jobOwner, lwsOwner}, map[string]string{jobOwnerGVKAnnotation: lwsGVK, componentWorkloadIndexAnnotation: "0"}),
+			siblings: []client.Object{func() *kueuev1beta2.Workload {
+				s := componentWL("job-sib", []metav1.OwnerReference{jobOwner}, nil)
+				s.Status.ClusterName = &assigned
+				return s
+			}()},
+			wantPatch: [][]string{{"c1"}},
+		},
+		{
+			name: "invalid index inside component set skips without requeue",
+			wl:   componentWL("wl", []metav1.OwnerReference{lwsOwner}, map[string]string{jobOwnerGVKAnnotation: lwsGVK, componentWorkloadIndexAnnotation: "abc"}),
+		},
+		{
+			name: "empty index inside component set skips without requeue",
+			wl:   componentWL("wl", []metav1.OwnerReference{lwsOwner}, map[string]string{jobOwnerGVKAnnotation: lwsGVK, componentWorkloadIndexAnnotation: ""}),
+		},
+		{
+			name: "negative index inside component set skips without requeue",
+			wl:   componentWL("wl", []metav1.OwnerReference{lwsOwner}, map[string]string{jobOwnerGVKAnnotation: lwsGVK, componentWorkloadIndexAnnotation: "-1"}),
+		},
+		{
+			name:      "non-zero lowest active index is primary",
+			wl:        componentWL("wl", []metav1.OwnerReference{lwsOwner}, map[string]string{jobOwnerGVKAnnotation: lwsGVK, componentWorkloadIndexAnnotation: "2"}),
+			siblings:  []client.Object{componentWL("sib-5", []metav1.OwnerReference{lwsOwner}, map[string]string{jobOwnerGVKAnnotation: lwsGVK, componentWorkloadIndexAnnotation: "5"})},
+			wantPatch: [][]string{{"c1"}},
+		},
+		{
+			name:     "lower-index active sibling requeues",
+			wl:       componentWL("wl", []metav1.OwnerReference{lwsOwner}, map[string]string{jobOwnerGVKAnnotation: lwsGVK, componentWorkloadIndexAnnotation: "2"}),
+			siblings: []client.Object{componentWL("sib-1", []metav1.OwnerReference{lwsOwner}, map[string]string{jobOwnerGVKAnnotation: lwsGVK, componentWorkloadIndexAnnotation: "1"})},
+			wantRes:  requeue,
+		},
+		{
+			name:      "active sibling with invalid index does not block primary",
+			wl:        componentWL("wl", []metav1.OwnerReference{lwsOwner}, map[string]string{jobOwnerGVKAnnotation: lwsGVK, componentWorkloadIndexAnnotation: "1"}),
+			siblings:  []client.Object{componentWL("sib-bad", []metav1.OwnerReference{lwsOwner}, map[string]string{jobOwnerGVKAnnotation: lwsGVK, componentWorkloadIndexAnnotation: "bad"})},
+			wantPatch: [][]string{{"c1"}},
+		},
+		{
+			name:      "unindexed component workload proceeds when active sibling unassigned",
+			wl:        componentWL("wl", []metav1.OwnerReference{lwsOwner}, map[string]string{jobOwnerGVKAnnotation: lwsGVK}),
+			siblings:  []client.Object{componentWL("sib", []metav1.OwnerReference{lwsOwner}, map[string]string{jobOwnerGVKAnnotation: lwsGVK})},
+			wantPatch: [][]string{{"c1"}},
+		},
+		{
+			name: "active assigned sibling requeues",
+			wl:   componentWL("wl", []metav1.OwnerReference{lwsOwner}, map[string]string{jobOwnerGVKAnnotation: lwsGVK, componentWorkloadIndexAnnotation: "0"}),
+			siblings: []client.Object{func() *kueuev1beta2.Workload {
+				s := componentWL("sib-assigned", []metav1.OwnerReference{lwsOwner}, map[string]string{jobOwnerGVKAnnotation: lwsGVK, componentWorkloadIndexAnnotation: "1"})
+				s.Status.ClusterName = &assigned
+				return s
+			}()},
+			wantRes: requeue,
+		},
+		{
+			name: "finished sibling with clusterName and lower index is ignored",
+			wl:   componentWL("wl", []metav1.OwnerReference{lwsOwner}, map[string]string{jobOwnerGVKAnnotation: lwsGVK, componentWorkloadIndexAnnotation: "1"}),
+			siblings: []client.Object{func() *kueuev1beta2.Workload {
+				s := componentWL("sib-done", []metav1.OwnerReference{lwsOwner}, map[string]string{jobOwnerGVKAnnotation: lwsGVK, componentWorkloadIndexAnnotation: "0"})
+				s.Status.ClusterName = &assigned
+				s.Status.Conditions = append(s.Status.Conditions, metav1.Condition{Type: kueuev1beta2.WorkloadFinished, Status: metav1.ConditionTrue})
+				return s
+			}()},
+			wantPatch: [][]string{{"c1"}},
+		},
+		{
+			name: "deleting sibling with clusterName and lower index is ignored",
+			wl:   componentWL("wl", []metav1.OwnerReference{lwsOwner}, map[string]string{jobOwnerGVKAnnotation: lwsGVK, componentWorkloadIndexAnnotation: "1"}),
+			siblings: []client.Object{func() *kueuev1beta2.Workload {
+				s := componentWL("sib-del", []metav1.OwnerReference{lwsOwner}, map[string]string{jobOwnerGVKAnnotation: lwsGVK, componentWorkloadIndexAnnotation: "0"})
+				s.Status.ClusterName = &assigned
+				s.DeletionTimestamp, s.Finalizers = &now, []string{"x"}
+				return s
+			}()},
+			wantPatch: [][]string{{"c1"}},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			objs := append([]client.Object{tc.wl, mkCheck("mk-ac", "mk-cfg"), mkConfig("mk-cfg", "c1"), mkCluster("c1", true, nil)}, tc.siblings...)
+			h := newTestHarness(t, objs...)
+			res, err := h.reconciler(t).Reconcile(context.Background(), reconcile.Request{NamespacedName: types.NamespacedName{Namespace: "ns", Name: "wl"}})
+			if err != nil {
+				t.Fatalf("Reconcile() error = %v", err)
+			}
+			if diff := cmp.Diff(tc.wantRes, res); diff != "" {
+				t.Errorf("Result mismatch (-want +got):\n%s", diff)
+			}
+			if diff := cmp.Diff(tc.wantPatch, h.collab.patches); diff != "" {
+				t.Errorf("patches mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestReconcileGuard7WorkerQueues(t *testing.T) {
+	cfg := defaultTestConfig(t)
+	requeue := reconcile.Result{RequeueAfter: cfg.WorkloadRetryDelay}
+	healthyQ := QueueStatus{Exists: true, StopPolicy: kueuev1beta2.None, Active: true}
+
+	tests := []struct {
+		name      string
+		snap      WorkerSnapshot
+		wantCount int
+		wantHeld  bool
+		wantRes   reconcile.Result
+		wantPatch [][]string
+	}{
+		{
+			name:      "cache stale kept not held and requeues",
+			snap:      WorkerSnapshot{CacheStale: true},
+			wantCount: 1,
+			wantRes:   requeue,
+		},
+		{
+			name: "localQueue Hold with Active=False sets QueueHeld",
+			snap: WorkerSnapshot{
+				LocalQueue:   QueueStatus{Exists: true, StopPolicy: kueuev1beta2.Hold, Active: false},
+				ClusterQueue: healthyQ,
+			},
+			wantCount: 1,
+			wantHeld:  true,
+			wantRes:   requeue,
+		},
+		{
+			name: "clusterQueue Hold propagates Active=False to localQueue and sets QueueHeld",
+			snap: WorkerSnapshot{
+				LocalQueue:   QueueStatus{Exists: true, StopPolicy: kueuev1beta2.None, Active: false},
+				ClusterQueue: QueueStatus{Exists: true, StopPolicy: kueuev1beta2.Hold, Active: false},
+			},
+			wantCount: 1,
+			wantHeld:  true,
+			wantRes:   requeue,
+		},
+		{
+			name: "localQueue Hold with clusterQueue HoldAndDrain excludes worker",
+			snap: WorkerSnapshot{
+				LocalQueue:   QueueStatus{Exists: true, StopPolicy: kueuev1beta2.Hold, Active: false},
+				ClusterQueue: QueueStatus{Exists: true, StopPolicy: kueuev1beta2.HoldAndDrain, Active: false},
+			},
+			wantRes: requeue,
+		},
+		{
+			name: "localQueue HoldAndDrain excludes worker",
+			snap: WorkerSnapshot{
+				LocalQueue:   QueueStatus{Exists: true, StopPolicy: kueuev1beta2.HoldAndDrain, Active: false},
+				ClusterQueue: healthyQ,
+			},
+			wantRes: requeue,
+		},
+		{
+			name:    "missing localQueue excludes worker",
+			snap:    WorkerSnapshot{ClusterQueue: healthyQ},
+			wantRes: requeue,
+		},
+		{
+			name:    "missing clusterQueue excludes worker",
+			snap:    WorkerSnapshot{LocalQueue: healthyQ},
+			wantRes: requeue,
+		},
+		{
+			name: "inactive localQueue with StopPolicy None excludes worker",
+			snap: WorkerSnapshot{
+				LocalQueue:   QueueStatus{Exists: true, StopPolicy: kueuev1beta2.None, Active: false},
+				ClusterQueue: healthyQ,
+			},
+			wantRes: requeue,
+		},
+		{
+			name: "inactive clusterQueue with empty StopPolicy excludes worker",
+			snap: WorkerSnapshot{
+				LocalQueue:   QueueStatus{Exists: true, Active: true},
+				ClusterQueue: QueueStatus{Exists: true, Active: false},
+			},
+			wantRes: requeue,
+		},
+		{
+			name: "active queues with empty StopPolicy nominate worker",
+			snap: WorkerSnapshot{
+				LocalQueue:   QueueStatus{Exists: true, Active: true},
+				ClusterQueue: QueueStatus{Exists: true, Active: true},
+			},
+			wantCount: 1,
+			wantPatch: [][]string{{"c1"}},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			wl, ac := eligibleWorkload("wl"), mkCheck("mk-ac", "mk-cfg")
+			h := newTestHarness(t, wl, ac, mkConfig("mk-cfg", "c1"), mkCluster("c1", true, nil))
+			h.collab.byCluster["c1"] = tc.snap
+			rec := h.reconciler(t)
+
+			cands, err := rec.resolveCandidates(context.Background(), rec.p.Logger, wl, ac)
+			if err != nil {
+				t.Fatalf("resolveCandidates() error = %v", err)
+			}
+			if len(cands) != tc.wantCount {
+				t.Fatalf("len(candidates) = %d, want %d", len(cands), tc.wantCount)
+			}
+			if tc.wantCount == 1 && cands[0].QueueHeld != tc.wantHeld {
+				t.Errorf("QueueHeld = %v, want %v", cands[0].QueueHeld, tc.wantHeld)
+			}
+
+			res, err := rec.Reconcile(context.Background(), reconcile.Request{NamespacedName: types.NamespacedName{Namespace: "ns", Name: "wl"}})
+			if err != nil {
+				t.Fatalf("Reconcile() error = %v", err)
+			}
+			if diff := cmp.Diff(tc.wantRes, res); diff != "" {
+				t.Errorf("Result mismatch (-want +got):\n%s", diff)
+			}
+			if diff := cmp.Diff(tc.wantPatch, h.collab.patches); diff != "" {
+				t.Errorf("patches mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+
+	t.Run("selectCandidateCluster skips QueueHeld primary and selects healthy spillover", func(t *testing.T) {
+		prioKey := cfg.AnnotationPrefix + "/priority"
+		h := newTestHarness(t,
+			eligibleWorkload("wl"), mkCheck("mk-ac", "mk-cfg"),
+			mkConfig("mk-cfg", "primary-held", "spillover-ok"),
+			mkCluster("primary-held", true, map[string]string{prioKey: "0"}),
+			mkCluster("spillover-ok", true, map[string]string{prioKey: "1"}),
+		)
+		h.collab.byCluster["primary-held"] = WorkerSnapshot{
+			LocalQueue:   QueueStatus{Exists: true, StopPolicy: kueuev1beta2.Hold, Active: false},
+			ClusterQueue: healthyQ,
+		}
+		res, err := h.reconciler(t).Reconcile(context.Background(), reconcile.Request{NamespacedName: types.NamespacedName{Namespace: "ns", Name: "wl"}})
+		if err != nil {
+			t.Fatalf("Reconcile() error = %v", err)
+		}
+		if diff := cmp.Diff(reconcile.Result{}, res); diff != "" {
+			t.Errorf("Result mismatch (-want +got):\n%s", diff)
+		}
+		if diff := cmp.Diff([][]string{{"spillover-ok"}}, h.collab.patches); diff != "" {
+			t.Errorf("patches mismatch (-want +got):\n%s", diff)
+		}
+	})
+}
+
 func TestReconcileErrors(t *testing.T) {
 	for _, tc := range []struct {
-		name                       string
-		failKey                    types.NamespacedName
-		loadErr, saveErr, patchErr bool
+		name                                string
+		failKey                             types.NamespacedName
+		listErr, loadErr, saveErr, patchErr bool
 	}{
 		{name: "workload get", failKey: types.NamespacedName{Namespace: "ns", Name: "wl"}},
 		{name: "admission check get", failKey: types.NamespacedName{Name: "mk-ac"}},
+		{name: "sibling workload list", listErr: true},
 		{name: "multikueue config get", failKey: types.NamespacedName{Name: "mk-cfg"}},
 		{name: "multikueue cluster get", failKey: types.NamespacedName{Name: "c1"}},
 		{name: "state load", loadErr: true},
@@ -453,9 +847,18 @@ func TestReconcileErrors(t *testing.T) {
 		{name: "patch", patchErr: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			h := newTestHarness(t, eligibleWorkload("wl"), mkCheck("mk-ac", "mk-cfg"), mkConfig("mk-cfg", "c1"), mkCluster("c1", true, nil))
-			if tc.failKey.Name != "" {
-				h.cl = &errClient{Client: h.cl, failKey: tc.failKey, err: errors.New("apiserver")}
+			wl := eligibleWorkload("wl")
+			if tc.listErr {
+				wl.OwnerReferences = []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "StatefulSet", Name: "sts", UID: "sts-uid"}}
+				wl.Annotations = map[string]string{jobOwnerGVKAnnotation: "apps/v1, Kind=StatefulSet"}
+			}
+			h := newTestHarness(t, wl, mkCheck("mk-ac", "mk-cfg"), mkConfig("mk-cfg", "c1"), mkCluster("c1", true, nil))
+			if tc.failKey.Name != "" || tc.listErr {
+				ec := &errClient{Client: h.cl, failKey: tc.failKey, err: errors.New("apiserver")}
+				if tc.listErr {
+					ec.listErr = errors.New("list failed")
+				}
+				h.cl = ec
 			}
 			if tc.loadErr {
 				h.collab.loadErr = errors.New("load")
