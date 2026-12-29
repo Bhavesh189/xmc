@@ -79,6 +79,7 @@ describe('parallel_coordinates_normalizer', () => {
       trajectories: [
         {
           wid: bigWid,
+          trial_id: 'trial-99',
           state: 10,
           create_time: '2026-01-01T00:00:00Z',
           complete_time: '2026-01-01T00:05:00Z',
@@ -88,6 +89,7 @@ describe('parallel_coordinates_normalizer', () => {
         },
         {
           wid: '2',
+          trial_id: '',
           state: 'RUNNING',
         },
       ],
@@ -98,10 +100,12 @@ describe('parallel_coordinates_normalizer', () => {
     expect(normalized?.axes[1].integerRange).toEqual({ minValue: '1', maxValue: bigMax });
     expect(normalized?.objective?.goal).toBe('MINIMIZE');
     expect(normalized?.trajectories[0].wid).toBe(bigWid);
+    expect(normalized?.trajectories[0].trialId).toBe('trial-99');
     expect(normalized?.trajectories[0].state).toBe('COMPLETED');
     expect(normalized?.trajectories[0].categoricalValues['opt']).toBe('');
     expect(normalized?.trajectories[0].numericValues['steps']).toBe(0);
     expect(normalized?.trajectories[0].objectiveValue).toBe(0);
+    expect(normalized?.trajectories[1].trialId).toBeUndefined();
     expect(normalized?.trajectories[1].objectiveValue).toBeUndefined();
   });
 

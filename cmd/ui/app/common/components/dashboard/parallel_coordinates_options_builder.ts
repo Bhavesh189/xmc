@@ -28,18 +28,22 @@ import {
   VIRIDIS_COLOR_STOPS,
   XmcChartThemeConfig,
 } from './echarts_theme';
+import {
+  buildHighlightSeries,
+  buildParallelTooltipOption,
+  ParallelCoordinatesRenderState,
+  ParallelDataItem,
+  ParallelValue,
+  partitionParallelItems,
+} from './parallel_coordinates_interaction';
 
 export { VIRIDIS_COLOR_STOPS } from './echarts_theme';
 
 type ParallelAxisOption = Exclude<NonNullable<EChartsOption['parallelAxis']>, unknown[]>;
-type ParallelValue = string | number | null;
 export interface NumericDomain {
   min: number;
   max: number;
   useReverseLog: boolean;
-}
-export interface ParallelCoordinatesRenderState {
-  readonly matchedWids?: ReadonlySet<string>;
 }
 export const buildParallelAxisId = (dim: number): string => `parallel-axis-${dim}`;
 
@@ -89,13 +93,14 @@ function buildChartConfig(
     backgroundColor: theme.backgroundColor,
     textStyle: { fontFamily: theme.fontFamily },
     title: buildTitleOption(obj, theme),
+    tooltip: buildParallelTooltipOption(data, theme),
     parallel: { left: 48, right: obj ? 96 : 48, top: 84, bottom: 32 },
     parallelAxis: parallelAxes.map((ax, i) => ({ id: buildParallelAxisId(i), ...ax })),
     visualMap:
       obj && objBounds && hasMeasured
         ? buildVisualMap(obj, axes.length, objBounds, theme)
         : undefined,
-    series: buildParallelSeries(data.trajectories ?? [], axes, domains, obj, state?.matchedWids),
+    series: buildParallelSeries(data.trajectories ?? [], axes, domains, obj, state),
   };
 }
 
@@ -242,44 +247,39 @@ function buildVisualMap(
   };
 }
 
+const MEASURED_LINE = { width: 1.5, opacity: 0.75 };
 const UNMEASURED_LINE = { width: 1.2, opacity: 0.45, color: '#9aa0a6', type: 'dashed' as const };
-const isDimmed = (wid: string, matched?: ReadonlySet<string>) => !!matched && !matched.has(wid);
+const parallelSeries = (
+  name: string,
+  lineStyle: ParallelSeriesOption['lineStyle'],
+  data: ParallelDataItem[],
+): ParallelSeriesOption => ({ id: name, name, type: 'parallel', z: 2, lineStyle, data });
 
 function buildParallelSeries(
   trajectories: readonly RunTrajectory[],
   axes: readonly ParallelAxis[],
   domains: ReadonlyArray<NumericDomain | undefined>,
   obj?: ParallelObjective,
-  matchedWids?: ReadonlySet<string>,
+  state?: ParallelCoordinatesRenderState,
 ): ParallelSeriesOption[] {
-  const [measured, unmeasured, dimmed]: ParallelValue[][][] = [[], [], []];
-  for (const t of trajectories) {
-    const row = axes.map((ax, i) => encodeAxisValue(t, ax, domains[i]));
-    const hasObj = hasFiniteObjective(t);
-    if (obj) row.push(hasObj ? t.objectiveValue! : null);
-    (isDimmed(t.wid, matchedWids) ? dimmed : !obj || hasObj ? measured : unmeasured).push(row);
-  }
-  const s: ParallelSeriesOption[] = [
-    {
-      name: obj ? 'Measured trials' : 'Trials',
-      type: 'parallel',
-      z: 2,
-      lineStyle: { width: 1.5, opacity: 0.75 },
-      data: measured,
+  const { measured, unmeasured, dimmed, activeByWid } = partitionParallelItems(
+    trajectories,
+    (t) => {
+      const value = axes.map((ax, i) => encodeAxisValue(t, ax, domains[i]));
+      const hasObj = hasFiniteObjective(t);
+      if (obj) value.push(hasObj ? t.objectiveValue! : null);
+      return { value, hasObj };
     },
-  ];
-  if (unmeasured.length)
-    s.push({
-      name: 'Unmeasured trials',
-      type: 'parallel',
-      z: 2,
-      lineStyle: UNMEASURED_LINE,
-      data: unmeasured,
-    });
+    !!obj,
+    state?.matchedWids,
+  );
+  const s = [parallelSeries(obj ? 'Measured trials' : 'Trials', MEASURED_LINE, measured)];
+  if (unmeasured.length) s.push(parallelSeries('Unmeasured trials', UNMEASURED_LINE, unmeasured));
   if (dimmed.length) s.push(buildDimmedSeries(dimmed));
-  return s;
+  return [...s, ...buildHighlightSeries(activeByWid, state)];
 }
-const buildDimmedSeries = (data: ParallelValue[][]): ParallelSeriesOption => ({
+const buildDimmedSeries = (data: ParallelDataItem[]): ParallelSeriesOption => ({
+  id: 'Filtered-out trials',
   name: 'Filtered-out trials',
   type: 'parallel',
   silent: true,

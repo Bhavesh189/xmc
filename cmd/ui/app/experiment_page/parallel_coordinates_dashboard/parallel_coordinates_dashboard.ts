@@ -34,6 +34,7 @@ import { RouterLink } from '@angular/router';
 import * as echarts from 'echarts';
 import { BehaviorSubject, catchError, combineLatest, of, switchMap, tap } from 'rxjs';
 
+import { formatParameterValue } from 'app/common/components/dashboard/parallel_coordinates_interaction';
 import { buildParallelCoordinatesOption } from 'app/common/components/dashboard/parallel_coordinates_options_builder';
 import { ErrorBannerComponent } from 'app/common/components/error_banner/error_banner';
 import { LoadingBar } from 'app/common/components/loading_bar/loading_bar';
@@ -41,10 +42,8 @@ import { PageSizeSelector } from 'app/common/components/page_size_selector/page_
 import { StatusChip, StatusOption } from 'app/common/components/status_chip/status_chip';
 import {
   ChartData,
-  ParallelAxis,
   ParallelCoordinatesData,
   PlotType,
-  RunTrajectory,
   TrajectoryWorkUnitState,
 } from 'app/service/dashboard_models';
 import { buildStudyChartName } from 'app/service/dashboard_normalizer';
@@ -75,6 +74,7 @@ const TRAJECTORY_STATUS_MAP: Readonly<Record<TrajectoryWorkUnitState, StatusOpti
   selector: 'xmc-parallel-coordinates-dashboard',
   standalone: true,
   templateUrl: './parallel_coordinates_dashboard.ng.html',
+  styleUrl: './parallel_coordinates_dashboard.scss',
   styles: [
     `
       :host {
@@ -174,6 +174,7 @@ export class ParallelCoordinatesDashboard implements OnDestroy {
   protected readonly isLoading = signal<boolean>(false);
   protected readonly fallbackNotice = signal<string | null>(null);
   protected readonly formatBrushLabel = formatBrushSummary;
+  protected readonly formatParamValue = formatParameterValue;
   protected readonly sortDisplay = {
     asc: { icon: 'arrow_upward', aria: 'ascending' },
     desc: { icon: 'arrow_downward', aria: 'descending' },
@@ -190,6 +191,7 @@ export class ParallelCoordinatesDashboard implements OnDestroy {
 
   protected readonly axes = computed(() => this.parallelData()?.axes ?? []);
   protected readonly displayedColumns = computed(() => [
+    'pin',
     'wid',
     'state',
     ...this.axes().map((a) => `param_${a.parameterId}`),
@@ -200,17 +202,17 @@ export class ParallelCoordinatesDashboard implements OnDestroy {
 
   constructor() {
     effect(() => {
-      const xid = this.xid();
+      const [xid, d] = [this.xid(), this.parallelData()];
       untracked(() => {
         if (this.lastXid !== null && this.lastXid !== xid) this.view.reset(this.chartInstance);
+        else this.view.reconcileSelection(xid, d);
         this.lastXid = xid;
       });
     });
     effect(() => {
-      const el = this.chartCanvas()?.nativeElement;
-      const d = this.parallelData();
-      const matched = this.view.view().matchedWids;
-      if (el && d) untracked(() => this.ensureAndRenderChart(el, d, matched));
+      const [el, d] = [this.chartCanvas()?.nativeElement, this.parallelData()];
+      const state = this.view.renderState(this.xid());
+      if (el && d) untracked(() => this.ensureAndRenderChart(el, d, state));
       else this.cleanupChart();
     });
   }
@@ -221,30 +223,12 @@ export class ParallelCoordinatesDashboard implements OnDestroy {
 
   refresh(): void {
     this.fallbackWorkUnitsTable()?.refresh();
-    if (this.isDashboardEnabled) {
-      this.refreshTrigger$.next();
-    }
+    if (this.isDashboardEnabled) this.refreshTrigger$.next();
   }
 
-  protected clearBrush(dim?: number): void {
-    this.view.clear(this.chartInstance, dim);
-  }
-  protected getStatusOption(state: TrajectoryWorkUnitState): StatusOption {
-    return TRAJECTORY_STATUS_MAP[state] ?? StatusOption.UNKNOWN;
-  }
-
-  protected formatParamValue(trajectory: RunTrajectory, axis: ParallelAxis): string | null {
-    if (axis.categoricalValues !== undefined) {
-      const values = trajectory.categoricalValues;
-      if (!values || !Object.prototype.hasOwnProperty.call(values, axis.parameterId)) return null;
-      const val = values[axis.parameterId];
-      return val === '' ? '""' : val;
-    }
-    const values = trajectory.numericValues;
-    return values && Object.prototype.hasOwnProperty.call(values, axis.parameterId)
-      ? String(values[axis.parameterId])
-      : null;
-  }
+  protected clearBrush = (dim?: number): void => this.view.clear(this.chartInstance, dim);
+  protected getStatusOption = (state: TrajectoryWorkUnitState): StatusOption =>
+    TRAJECTORY_STATUS_MAP[state] ?? StatusOption.UNKNOWN;
 
   private fetchStudyChartData(xid: string) {
     if (!this.isDashboardEnabled || !xid) {
@@ -277,16 +261,14 @@ export class ParallelCoordinatesDashboard implements OnDestroy {
   private ensureAndRenderChart(
     canvasEl: HTMLDivElement,
     data: ParallelCoordinatesData,
-    matchedWids?: ReadonlySet<string>,
+    renderState: Parameters<typeof buildParallelCoordinatesOption>[2],
   ): void {
     if (this.chartInstance && this.chartInstance.getDom() !== canvasEl) {
       this.cleanupChart();
     }
     if (!this.chartInstance) {
       this.chartInstance = echarts.init(canvasEl);
-      this.chartInstance.on('axisareaselected', (raw: unknown) =>
-        this.view.onBrushEvent(raw, this.chartInstance),
-      );
+      this.view.bindChartEvents(this.chartInstance, () => this.xid());
       if (typeof ResizeObserver !== 'undefined') {
         this.resizeObserver = new ResizeObserver((entries) => {
           const width = Math.round(entries[0]?.contentRect.width ?? 0);
@@ -298,7 +280,7 @@ export class ParallelCoordinatesDashboard implements OnDestroy {
         this.resizeObserver.observe(canvasEl);
       }
     }
-    const opt = buildParallelCoordinatesOption(data, undefined, { matchedWids });
+    const opt = buildParallelCoordinatesOption(data, undefined, renderState);
     if (this.lastData === data) {
       this.chartInstance.setOption({ series: opt.series }, { replaceMerge: ['series'] });
       return;

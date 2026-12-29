@@ -110,6 +110,8 @@ function normalizeTrajectory(raw: RawRunTrajectory): RunTrajectory {
       ...(pick<Record<string, string>>(raw, 'categoricalValues', 'categorical_values') ?? {}),
     },
   };
+  const trialId = pick<string>(raw, 'trialId', 'trial_id');
+  if (trialId) res.trialId = trialId;
   const createTime = pick<string>(raw, 'createTime', 'create_time');
   if (createTime) res.createTime = createTime;
   const completeTime = pick<string>(raw, 'completeTime', 'complete_time');
