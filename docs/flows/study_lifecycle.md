@@ -76,6 +76,8 @@ flowchart LR
     ESS -->|"CreateXidEntry"| XID
     ESS -->|"1 txn: evaluate deps, clamp budget,<br/>insert STUDY, pin snapshots"| DB
     ESS -.->|"XADD StudyReconcilePayload<br/>(best-effort, 2s timeout)"| Stream
+    ESS -.->|"15s studysweep: EXISTS lock,<br/>ZADD delay=0 dedup:{xid}"| Delayed
+    ESS -.->|"15s studysweep: EXISTS"| Lock
     ESS -.->|"Post-commit CreateXidEntry<br/>(study chart artifact, 10s bound)"| XID
     ESS -.->|"Post-commit background: insert study ChartArtifact (10s bound);<br/>async UpdateArtifact(status, chart)"| DB
     ESS -.->|"Async CreateChart / GetChart read-back<br/>(study-{xid}-parallel-coordinates)"| DS
@@ -267,6 +269,7 @@ search-space exhaustion, and durably finalizes the study once all work units fin
 | Release timeout | `2s` (detached) | Runs `if GET == token then DEL` on `context.WithoutCancel(ctx)` so `SIGTERM` shutdown still frees the lock in Redis rather than leaving a `70s` orphan. |
 | Consumer drain | `10s` (`5s` HTTP first, promoter `Stop`+`Wait` first) | Stops and waits for `DelayedPromoter` before draining `ConsumerClient` (`2s` `XREADGROUP` block or `2s` detached lock release plus `5s` `SettleTimeout`), then closes the shared Redis client. |
 | Abandoned PEL claim | `5m` (`XAUTOCLAIM`) | Reclaims unacknowledged stream entries if a controller pod crashes (`SIGKILL` / OOM) mid-reconcile after its `70s` Redis lease has expired. |
+| ESS liveness sweep | `15s` interval / `30s` stale threshold | Every ESS replica scans `ListStaleStudies` (`ACTIVE` or `study_finalization_pending = true`, `COALESCE(LastReconcileTime, CreateTime) < now - 30s`), skips studies holding `xmc:study-reconcile-lock:{xid}` (`locked`), and enqueues a `delay == 0` tick via `AddDelayedMessage` (first-wins `dedup:{xid}` preserves `75s` postponed retries and deduplicates concurrent ESS replicas). Exported metrics: `xmc_ess_study_liveness_sweeps_total` and `xmc_ess_study_liveness_studies_total`. |
 
 ### Outcomes & Observability
 

@@ -1200,3 +1200,152 @@ func TestRecordStudyReconcileHeartbeat(t *testing.T) {
 		}
 	})
 }
+
+func seedStaleStudyExperiment(
+	ctx context.Context,
+	t *testing.T,
+	pool *pgxpool.Pool,
+	xid int64,
+	expType essmsgpb.Experiment_ExperimentType,
+	activeState essmsgpb.ExperimentStatus_ActiveState,
+	finalizationPending bool,
+	createTime time.Time,
+	lastReconcileTime *time.Time,
+) {
+	t.Helper()
+	exp := prototest.Modify(baseExperiment, func(e *essmsgpb.Experiment) {
+		e.Name = validator.ConstructExperimentName(xid)
+		e.ExperimentType = expType
+		e.CreateTime = timestamppb.New(createTime)
+		e.UpdateTime = timestamppb.New(createTime)
+		e.Status = &essmsgpb.ExperimentStatus{
+			ActiveState:              activeState,
+			LaunchState:              essmsgpb.ExperimentStatus_LAUNCHING,
+			StudyFinalizationPending: finalizationPending,
+			UpdateTime:               timestamppb.New(createTime),
+		}
+		if expType == essmsgpb.Experiment_STUDY {
+			e.TypeConfig = &essmsgpb.Experiment_StudyConfig{StudyConfig: experimenttest.StudyConfig()}
+		} else {
+			e.TypeConfig = nil
+		}
+	})
+	seedExperiment(ctx, t, pool, exp)
+	if lastReconcileTime != nil {
+		if _, err := pool.Exec(ctx, "UPDATE Experiments SET LastReconcileTime = $1 WHERE Xid = $2", lastReconcileTime.UTC(), xid); err != nil {
+			t.Fatalf("UPDATE LastReconcileTime(%d) failed: %v", xid, err)
+		}
+	}
+}
+
+func TestListStaleStudies(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("validation_errors", func(t *testing.T) {
+		var nilRepo *Repository
+		if _, _, err := nilRepo.ListStaleStudies(ctx, baseTime, 10, ""); !errors.Is(err, grpcerr.ErrFailedPrecondition) {
+			t.Errorf("nilRepo.ListStaleStudies() error = %v, want %v", err, grpcerr.ErrFailedPrecondition)
+		}
+		emptyRepo := &Repository{}
+		if _, _, err := emptyRepo.ListStaleStudies(ctx, baseTime, 10, ""); !errors.Is(err, grpcerr.ErrFailedPrecondition) {
+			t.Errorf("emptyRepo.ListStaleStudies() error = %v, want %v", err, grpcerr.ErrFailedPrecondition)
+		}
+	})
+
+	_, essPool := postgrestest.Setup(ctx, t)
+	repo := NewRepository(essPool)
+
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	cutoff := now.Add(-30 * time.Second)
+
+	t.Run("invalid_arguments", func(t *testing.T) {
+		tests := []struct {
+			name      string
+			cutoff    time.Time
+			pageSize  int
+			pageToken string
+			wantErr   error
+		}{
+			{name: "zero_cutoff", cutoff: time.Time{}, pageSize: 10, wantErr: grpcerr.ErrInvalidArgument},
+			{name: "zero_page_size", cutoff: cutoff, pageSize: 0, wantErr: grpcerr.ErrInvalidArgument},
+			{name: "negative_page_size", cutoff: cutoff, pageSize: -1, wantErr: grpcerr.ErrInvalidArgument},
+			{name: "invalid_page_token", cutoff: cutoff, pageSize: 10, pageToken: "not-an-int", wantErr: storage.ErrInvalidPageToken},
+		}
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				if _, _, err := repo.ListStaleStudies(ctx, tc.cutoff, tc.pageSize, tc.pageToken); !errors.Is(err, tc.wantErr) {
+					t.Errorf("ListStaleStudies() error = %v, want %v", err, tc.wantErr)
+				}
+			})
+		}
+	})
+
+	staleTime := cutoff.Add(-1 * time.Second)
+	exactCutoff := cutoff
+	freshTime := cutoff.Add(1 * time.Second)
+	oldCreate := cutoff.Add(-10 * time.Minute)
+
+	// Included studies:
+	// 101: ACTIVE, never ticked, CreateTime < cutoff (> 30s)
+	seedStaleStudyExperiment(ctx, t, essPool, 101, essmsgpb.Experiment_STUDY, essmsgpb.ExperimentStatus_ACTIVE, false, staleTime, nil)
+	// 102: ACTIVE, ticked, LastReconcileTime < cutoff (> 30s)
+	seedStaleStudyExperiment(ctx, t, essPool, 102, essmsgpb.Experiment_STUDY, essmsgpb.ExperimentStatus_ACTIVE, false, oldCreate, &staleTime)
+	// 103: INACTIVE + study_finalization_pending = true, stale heartbeat
+	seedStaleStudyExperiment(ctx, t, essPool, 103, essmsgpb.Experiment_STUDY, essmsgpb.ExperimentStatus_INACTIVE, true, oldCreate, &staleTime)
+	// 104: INACTIVE + study_finalization_pending = true, never ticked, stale CreateTime
+	seedStaleStudyExperiment(ctx, t, essPool, 104, essmsgpb.Experiment_STUDY, essmsgpb.ExperimentStatus_INACTIVE, true, staleTime, nil)
+
+	// Excluded experiments:
+	// 201: ACTIVE, never ticked, CreateTime == cutoff (exact 30s boundary excluded)
+	seedStaleStudyExperiment(ctx, t, essPool, 201, essmsgpb.Experiment_STUDY, essmsgpb.ExperimentStatus_ACTIVE, false, exactCutoff, nil)
+	// 202: ACTIVE, ticked, LastReconcileTime == cutoff (exact 30s boundary excluded)
+	seedStaleStudyExperiment(ctx, t, essPool, 202, essmsgpb.Experiment_STUDY, essmsgpb.ExperimentStatus_ACTIVE, false, oldCreate, &exactCutoff)
+	// 203: ACTIVE, old CreateTime but fresh LastReconcileTime (> cutoff)
+	seedStaleStudyExperiment(ctx, t, essPool, 203, essmsgpb.Experiment_STUDY, essmsgpb.ExperimentStatus_ACTIVE, false, oldCreate, &freshTime)
+	// 204: INACTIVE + study_finalization_pending = false, stale
+	seedStaleStudyExperiment(ctx, t, essPool, 204, essmsgpb.Experiment_STUDY, essmsgpb.ExperimentStatus_INACTIVE, false, oldCreate, &staleTime)
+	// 205: STANDARD experiment, ACTIVE, stale
+	seedStaleStudyExperiment(ctx, t, essPool, 205, essmsgpb.Experiment_STANDARD, essmsgpb.ExperimentStatus_ACTIVE, false, staleTime, nil)
+
+	t.Run("filtering_and_boundary_semantics", func(t *testing.T) {
+		got, nextToken, err := repo.ListStaleStudies(ctx, cutoff, 20, "")
+		if err != nil {
+			t.Fatalf("ListStaleStudies() failed: %v", err)
+		}
+		if nextToken != "" {
+			t.Errorf("nextToken = %q, want empty", nextToken)
+		}
+		want := []int64{101, 102, 103, 104}
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Errorf("ListStaleStudies() mismatch (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("multi_page_pagination", func(t *testing.T) {
+		var collected []int64
+		var pageToken string
+		pages := 0
+		for {
+			page, next, err := repo.ListStaleStudies(ctx, cutoff, 2, pageToken)
+			if err != nil {
+				t.Fatalf("ListStaleStudies(page %d) failed: %v", pages, err)
+			}
+			if len(page) > 2 {
+				t.Fatalf("page %d len = %d, want <= 2", pages, len(page))
+			}
+			collected = append(collected, page...)
+			pages++
+			if next == "" {
+				break
+			}
+			pageToken = next
+		}
+		if pages != 2 {
+			t.Errorf("pages = %d, want 2", pages)
+		}
+		want := []int64{101, 102, 103, 104}
+		if diff := cmp.Diff(want, collected); diff != "" {
+			t.Errorf("paginated ListStaleStudies() mismatch (-want +got):\n%s", diff)
+		}
+	})
+}

@@ -36,7 +36,6 @@ const (
 	releaseFailureTickDelay = defaultLeaseTTL + 5*time.Second
 	defaultReconcileTimeout = 60 * time.Second
 	defaultReleaseTimeout   = 2 * time.Second
-	studyLockKeyPrefix      = "xmc:study-reconcile-lock:"
 	outcomeReconciled       = "reconciled"
 	outcomeContended        = "contended"
 	outcomeRetryError       = "retry_error"
@@ -82,7 +81,9 @@ func (r redisLocker) Acquire(ctx context.Context, key string) (Lease, error) {
 type ReconcileFunc func(ctx context.Context, xid int64) (nextTick time.Duration, err error)
 
 func noopReconcile(context.Context, int64) (time.Duration, error) { return 0, nil }
-func studyLockKey(xid int64) string                               { return fmt.Sprintf("%s%d", studyLockKeyPrefix, xid) }
+func studyLockKey(xid int64) string {
+	return fmt.Sprintf("%s%d", constants.StudyReconcileLockKeyPrefix, xid)
+}
 
 // HandlerParams configures a study reconcile Handler.
 type HandlerParams struct {
