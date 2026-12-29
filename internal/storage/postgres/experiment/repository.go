@@ -51,22 +51,22 @@ var (
 	_ storage.ExperimentStore        = (*Repository)(nil)
 	_ storage.ExperimentTxRepository = (*TxRepository)(nil)
 
-	fetchExperimentSQL               = safesql.New("SELECT " + selectExperimentColumns + " FROM Experiments WHERE Xid = $1")
-	fetchExperimentForUpdateSQL      = safesql.New("SELECT " + selectExperimentColumns + " FROM Experiments WHERE Xid = $1 FOR NO KEY UPDATE")
-	fetchExperimentStatusSQL         = safesql.New("SELECT Status FROM Experiments WHERE Xid = $1")
-	insertExperimentSQL              = safesql.New("INSERT INTO Experiments (Xid, Title, Creator, Priority, Urls, Tags, Notes, Resources, Status, ActiveState, LaunchState, CreateTime, UpdateTime, CompleteTime, ExperimentType, StudyConfig, StudyFinalizationPending) VALUES (@xid, @title, @creator, @priority, @urls, @tags, @notes, @resources, @status, @activestate, @launchstate, @createtime, @updatetime, @completetime, @experimenttype, @studyconfig, @studyfinalizationpending)")
-	updateExperimentSQL              = safesql.New("UPDATE Experiments SET Title = @title, Priority = @priority, Urls = @urls, Tags = @tags, Notes = @notes, UpdateTime = @updatetime WHERE Xid = @xid")
-	updateExperimentStatusSQL        = safesql.New("UPDATE Experiments SET Status = @status, ActiveState = @activestate, LaunchState = @launchstate, UpdateTime = @updatetime, CompleteTime = @completetime, StudyFinalizationPending = @studyfinalizationpending WHERE Xid = @xid")
-	updateExperimentResourcesSQL     = safesql.New("UPDATE Experiments SET Resources = @resources, UpdateTime = @updatetime WHERE Xid = @xid")
-	recordStudyReconcileHeartbeatSQL = safesql.New("UPDATE Experiments SET LastReconcileTime = GREATEST(COALESCE(LastReconcileTime, @lastreconciletime), @lastreconciletime) WHERE Xid = @xid")
-	listStaleStudiesFirstPageSQL     = safesql.New(
+	fetchExperimentSQL                                     = safesql.New("SELECT " + selectExperimentColumns + " FROM Experiments WHERE Xid = $1")
+	fetchExperimentForUpdateSQL                            = safesql.New("SELECT " + selectExperimentColumns + " FROM Experiments WHERE Xid = $1 FOR NO KEY UPDATE")
+	fetchExperimentStatusSQL                               = safesql.New("SELECT Status FROM Experiments WHERE Xid = $1")
+	insertExperimentSQL                                    = safesql.New("INSERT INTO Experiments (Xid, Title, Creator, Priority, Urls, Tags, Notes, Resources, Status, ActiveState, LaunchState, CreateTime, UpdateTime, CompleteTime, ExperimentType, StudyConfig, StudyFinalizationPending) VALUES (@xid, @title, @creator, @priority, @urls, @tags, @notes, @resources, @status, @activestate, @launchstate, @createtime, @updatetime, @completetime, @experimenttype, @studyconfig, @studyfinalizationpending)")
+	updateExperimentSQL                                    = safesql.New("UPDATE Experiments SET Title = @title, Priority = @priority, Urls = @urls, Tags = @tags, Notes = @notes, UpdateTime = @updatetime WHERE Xid = @xid")
+	updateExperimentStatusSQL                              = safesql.New("UPDATE Experiments SET Status = @status, ActiveState = @activestate, LaunchState = @launchstate, UpdateTime = @updatetime, CompleteTime = @completetime, StudyFinalizationPending = @studyfinalizationpending WHERE Xid = @xid")
+	updateExperimentResourcesSQL                           = safesql.New("UPDATE Experiments SET Resources = @resources, UpdateTime = @updatetime WHERE Xid = @xid")
+	recordStudyReconcileHeartbeatSQL                       = safesql.New("UPDATE Experiments SET LastReconcileTime = GREATEST(COALESCE(LastReconcileTime, @lastreconciletime), @lastreconciletime) WHERE Xid = @xid")
+	listExperimentsForTypeAndStateBeforeCutoffFirstPageSQL = safesql.New(
 		"SELECT Xid FROM Experiments " +
 			"WHERE ExperimentType = $1 " +
 			"AND (ActiveState = $2 OR StudyFinalizationPending = TRUE) " +
 			"AND (LastReconcileTime < $3 OR (LastReconcileTime IS NULL AND CreateTime < $3)) " +
 			"ORDER BY Xid ASC LIMIT $4",
 	)
-	listStaleStudiesNextPageSQL = safesql.New(
+	listExperimentsForTypeAndStateBeforeCutoffNextPageSQL = safesql.New(
 		"SELECT Xid FROM Experiments " +
 			"WHERE ExperimentType = $1 " +
 			"AND (ActiveState = $2 OR StudyFinalizationPending = TRUE) " +
@@ -349,13 +349,13 @@ func queryStaleStudyRows(ctx context.Context, db pgdb.DBTX, cutoff time.Time, pa
 	activeState := int64(essmsgpb.ExperimentStatus_ACTIVE)
 	limit := pageSize + 1
 	if pageToken == "" {
-		return pgdb.QueryRows[staleStudyRow](ctx, db, listStaleStudiesFirstPageSQL.String(), entityName, studyType, activeState, cutoff, limit)
+		return pgdb.QueryRows[staleStudyRow](ctx, db, listExperimentsForTypeAndStateBeforeCutoffFirstPageSQL.String(), entityName, studyType, activeState, cutoff, limit)
 	}
 	cursor, err := strconv.ParseInt(pageToken, 10, 64)
 	if err != nil {
 		return nil, fmt.Errorf("parse stale studies page token %q: %w", pageToken, storage.ErrInvalidPageToken)
 	}
-	return pgdb.QueryRows[staleStudyRow](ctx, db, listStaleStudiesNextPageSQL.String(), entityName, studyType, activeState, cutoff, cursor, limit)
+	return pgdb.QueryRows[staleStudyRow](ctx, db, listExperimentsForTypeAndStateBeforeCutoffNextPageSQL.String(), entityName, studyType, activeState, cutoff, cursor, limit)
 }
 
 func toSnapshotComponent(r snapshotComponentRow) (storage.ExperimentSnapshotComponent, error) {

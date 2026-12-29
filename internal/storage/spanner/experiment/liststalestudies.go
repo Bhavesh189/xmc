@@ -27,18 +27,18 @@ import (
 )
 
 const (
-	listStaleStudiesBaseSQL = `
+	listExperimentsForTypeAndStateBeforeCutoffBaseSQL = `
 SELECT Xid, BitReversedXid
 FROM Experiments
 WHERE ExperimentType = @studyType
   AND (ActiveState = @activeState OR IFNULL(StudyFinalizationPending, FALSE) = TRUE)
   AND (LastReconcileTime < @cutoff OR (LastReconcileTime IS NULL AND CreateTime < @cutoff))`
 
-	listStaleStudiesFirstPageSQL = listStaleStudiesBaseSQL + `
+	listExperimentsForTypeAndStateBeforeCutoffFirstPageSQL = listExperimentsForTypeAndStateBeforeCutoffBaseSQL + `
 ORDER BY BitReversedXid ASC
 LIMIT @limit`
 
-	listStaleStudiesNextPageSQL = listStaleStudiesBaseSQL + `
+	listExperimentsForTypeAndStateBeforeCutoffNextPageSQL = listExperimentsForTypeAndStateBeforeCutoffBaseSQL + `
   AND BitReversedXid > @cursor
 ORDER BY BitReversedXid ASC
 LIMIT @limit`
@@ -93,14 +93,14 @@ func buildListStaleStudiesStatement(cutoff time.Time, pageSize int, pageToken st
 		"limit":       int64(pageSize) + 1,
 	}
 	if pageToken == "" {
-		return spanner.Statement{SQL: listStaleStudiesFirstPageSQL, Params: params}, nil
+		return spanner.Statement{SQL: listExperimentsForTypeAndStateBeforeCutoffFirstPageSQL, Params: params}, nil
 	}
 	cursor, err := strconv.ParseInt(pageToken, 10, 64)
 	if err != nil {
 		return spanner.Statement{}, fmt.Errorf("parse stale studies page token %q: %w", pageToken, storage.ErrInvalidPageToken)
 	}
 	params["cursor"] = cursor
-	return spanner.Statement{SQL: listStaleStudiesNextPageSQL, Params: params}, nil
+	return spanner.Statement{SQL: listExperimentsForTypeAndStateBeforeCutoffNextPageSQL, Params: params}, nil
 }
 
 func queryStaleStudyRows(ctx context.Context, client *spanner.Client, stmt spanner.Statement) ([]staleStudyRow, error) {
