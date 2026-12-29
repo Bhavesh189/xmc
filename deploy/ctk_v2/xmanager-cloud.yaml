@@ -58,6 +58,9 @@ vars:
   use_redis_queue: true
   deploy_redis: true
   redis_region:
+  redis_in_cluster: true
+  redis_addr: ""
+  redis_password: ""
   database_backend: "spanner"
   postgres_host: ""
   postgres_port: 5432
@@ -225,6 +228,7 @@ deployment_groups:
       instance_name: $(db_spanner.instance_name)
       database_name: $(db_spanner.database_ids.ess)
       schema_file: $(ghpc_stage("../../internal/storage/spanner/schema/ess-schema.sql"))
+      migrations_dir_path: $(ghpc_stage("../../internal/storage/spanner/migrations/ess"))
       db_type: ess
 
   - id: apply_xid_schema
@@ -236,6 +240,7 @@ deployment_groups:
       instance_name: $(db_spanner.instance_name)
       database_name: $(db_spanner.database_ids.xid)
       schema_file: $(ghpc_stage("../../internal/storage/spanner/schema/xid-schema.sql"))
+      migrations_dir_path: $(ghpc_stage("../../internal/storage/spanner/migrations/xid"))
       db_type: xid
       # Both appliers reach the same Spanner instance, so they run one after the
       # other rather than at once.
@@ -529,10 +534,15 @@ deployment_groups:
       - name: featureFlags.rod_resource_availability_screen
         value: $(vars.rod_resource_availability_screen)
         type: auto
+      - name: redis.inCluster.enabled
+        value: '$(!vars.deploy_redis && vars.redis_in_cluster)'
+        type: auto
       - name: redisAddr
-        value: "$(redis.redis_host):$(redis.redis_port)"
+        value: '$(vars.deploy_redis ? format("%s:%s", redis.redis_host, redis.redis_port) : vars.redis_addr)'
+        type: string
       - name: redisPassword
-        value: $(redis.auth_string)
+        value: '$(vars.deploy_redis ? redis.auth_string : replace(replace(vars.redis_password, "\\", "\\\\"), ",", "\\,"))'
+        type: string
       - name: certs.type
         value: "gts"
       - name: certs.email
@@ -586,9 +596,6 @@ deployment_groups:
         type: auto
       - name: database.backend
         value: $(vars.database_backend)
-      - name: database.experimentalPostgres
-        value: $(vars.database_backend == "postgres")
-        type: auto
       - name: database.postgres.host
         value: $(vars.postgres_host)
       - name: database.postgres.port

@@ -152,6 +152,16 @@ type ExperimentStore interface {
 	// original and updated experiments, so that the caller can choose whether to perform
 	// additional actions based on the original experiment state.
 	UpdateExperiment(ctx context.Context, update *ExperimentUpdate) (UpdatedExperiments, error)
+
+	// RecordStudyReconcileHeartbeat monotonically advances LastReconcileTime for the given
+	// experiment without modifying UpdateTime or Status. It returns NotFound if the experiment
+	// does not exist.
+	RecordStudyReconcileHeartbeat(ctx context.Context, xid int64, reconcileTime time.Time) error
+
+	// ListStaleStudies returns up to pageSize XIDs of STUDY experiments that are ACTIVE or have
+	// study_finalization_pending = true and whose COALESCE(LastReconcileTime, CreateTime) is
+	// strictly before cutoff, along with an opaque nextPageToken for deterministic pagination.
+	ListStaleStudies(ctx context.Context, cutoff time.Time, pageSize int, pageToken string) ([]int64, string, error)
 }
 
 // UpdatedExperiments contains the original and updated experiment protos.
@@ -572,11 +582,28 @@ type StatusHistoryTxRepository interface {
 	SaveWorkUnitStatusHistory(ctx context.Context, xid, wid int64, eid *int64, queueName string, prevState, newState *essmsgpb.WorkUnitStatus_WorkUnitState, resources map[string]int64, timestamp time.Time) error
 }
 
+// WorkUnitOperationInput identifies a work unit and the metadata for a new operation to create on it.
+type WorkUnitOperationInput struct {
+	XID      int64
+	WID      int64
+	Metadata *essmsgpb.OperationMetadata
+}
+
+// OperationTxRepository defines operation writes scoped to a read-write transaction.
+type OperationTxRepository interface {
+	// AddWorkUnitOperation inserts a new pending operation for a work unit within the transaction.
+	AddWorkUnitOperation(ctx context.Context, xid int64, wid int64, operationMetadata *essmsgpb.OperationMetadata) (*longrunningpb.Operation, error)
+	// AddWorkUnitOperations inserts new pending operations for work units within the transaction in
+	// a single write, returning the created operations in the order of inputs.
+	AddWorkUnitOperations(ctx context.Context, inputs []WorkUnitOperationInput) ([]*longrunningpb.Operation, error)
+}
+
 // Transaction holds the domain repositories scoped to a single read-write transaction.
 type Transaction struct {
 	WorkUnits      WorkUnitTxRepository
 	Experiments    ExperimentTxRepository
 	XIDs           XidTxRepository
+	Operations     OperationTxRepository
 	StatusMessages StatusMessageTxRepository
 	StatusHistory  StatusHistoryTxRepository
 	PauseState     PauseStateTxRepository

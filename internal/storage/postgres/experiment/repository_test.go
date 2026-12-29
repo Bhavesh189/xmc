@@ -1021,3 +1021,381 @@ func TestFetchExperimentSnapshotComponents(t *testing.T) {
 		t.Errorf("FetchExperimentSnapshotComponents mismatch (-want +got):\n%s", diff)
 	}
 }
+
+func TestStudyFinalizationPending_RoundTripAndUpdateStatus(t *testing.T) {
+	ctx := context.Background()
+	_, essPool := postgrestest.Setup(ctx, t)
+	repo := NewRepository(essPool)
+
+	// experiments/400 is a legacy/default row (StudyFinalizationPending = FALSE).
+	postgrestest.SeedExperiment(ctx, t, essPool, 400)
+	study := seedExperiment(ctx, t, essPool, prototest.Modify(baseExperiment, func(e *essmsgpb.Experiment) {
+		e.Name = validator.ConstructExperimentName(401)
+		e.ExperimentType = essmsgpb.Experiment_STUDY
+		e.TypeConfig = &essmsgpb.Experiment_StudyConfig{StudyConfig: experimenttest.StudyConfig()}
+		e.Status.StudyFinalizationPending = true
+	}))
+
+	legacy, err := repo.FetchExperiment(ctx, 400)
+	if err != nil {
+		t.Fatalf("FetchExperiment(400) failed: %v", err)
+	}
+	if legacy.GetStatus().GetStudyFinalizationPending() {
+		t.Errorf("FetchExperiment(400).StudyFinalizationPending = true, want false")
+	}
+
+	got, err := repo.FetchExperiment(ctx, 401)
+	if err != nil {
+		t.Fatalf("FetchExperiment(401) failed: %v", err)
+	}
+	if !got.GetStatus().GetStudyFinalizationPending() {
+		t.Errorf("FetchExperiment(401).StudyFinalizationPending = false, want true")
+	}
+
+	pendingList, _, err := repo.ListExperiments(ctx, 10, "", "study_finalization_pending = true", "xid", 0)
+	if err != nil {
+		t.Fatalf("ListExperiments(study_finalization_pending = true) failed: %v", err)
+	}
+	if len(pendingList) != 1 || pendingList[0].GetName() != study.GetName() {
+		t.Errorf("ListExperiments(true) = %v, want [%s]", pendingList, study.GetName())
+	}
+
+	nonPendingList, _, err := repo.ListExperiments(ctx, 10, "", "study_finalization_pending = false", "xid", 0)
+	if err != nil {
+		t.Fatalf("ListExperiments(study_finalization_pending = false) failed: %v", err)
+	}
+	if len(nonPendingList) != 1 || nonPendingList[0].GetName() != "experiments/400" {
+		t.Errorf("ListExperiments(false) = %v, want [experiments/400]", nonPendingList)
+	}
+
+	got.Status.StudyFinalizationPending = false
+	if err := pgdb.RunInTx(ctx, essPool, func(ctx context.Context, tx pgx.Tx) error {
+		return NewTxRepository(tx).UpdateExperimentStatus(ctx, got)
+	}); err != nil {
+		t.Fatalf("UpdateExperimentStatus() failed: %v", err)
+	}
+	cleared, err := repo.FetchExperiment(ctx, 401)
+	if err != nil {
+		t.Fatalf("FetchExperiment(401) after clear failed: %v", err)
+	}
+	if cleared.GetStatus().GetStudyFinalizationPending() {
+		t.Errorf("StudyFinalizationPending after UpdateExperimentStatus(false) = true, want false")
+	}
+}
+
+func readLastReconcileTime(ctx context.Context, t *testing.T, pool *pgxpool.Pool, xid int64) *time.Time {
+	t.Helper()
+	var got *time.Time
+	if err := pool.QueryRow(ctx, "SELECT LastReconcileTime FROM Experiments WHERE Xid = $1", xid).Scan(&got); err != nil {
+		t.Fatalf("SELECT LastReconcileTime failed: %v", err)
+	}
+	return got
+}
+
+func TestRecordStudyReconcileHeartbeat(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("validation_and_nil_handles", func(t *testing.T) {
+		var nilRepo *Repository
+		if err := nilRepo.RecordStudyReconcileHeartbeat(ctx, 1, baseTime); !errors.Is(err, grpcerr.ErrFailedPrecondition) {
+			t.Errorf("nilRepo.RecordStudyReconcileHeartbeat() error = %v, want %v", err, grpcerr.ErrFailedPrecondition)
+		}
+		emptyRepo := &Repository{}
+		if err := emptyRepo.RecordStudyReconcileHeartbeat(ctx, 1, baseTime); !errors.Is(err, grpcerr.ErrFailedPrecondition) {
+			t.Errorf("emptyRepo.RecordStudyReconcileHeartbeat() error = %v, want %v", err, grpcerr.ErrFailedPrecondition)
+		}
+	})
+
+	_, essPool := postgrestest.Setup(ctx, t)
+	repo := NewRepository(essPool)
+
+	t.Run("invalid_arguments", func(t *testing.T) {
+		tests := []struct {
+			name string
+			xid  int64
+			ts   time.Time
+		}{
+			{name: "zero_xid", xid: 0, ts: baseTime},
+			{name: "negative_xid", xid: -1, ts: baseTime},
+			{name: "zero_time", xid: 1, ts: time.Time{}},
+		}
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				if err := repo.RecordStudyReconcileHeartbeat(ctx, tc.xid, tc.ts); !errors.Is(err, grpcerr.ErrInvalidArgument) {
+					t.Errorf("RecordStudyReconcileHeartbeat(%d, %v) error = %v, want %v", tc.xid, tc.ts, err, grpcerr.ErrInvalidArgument)
+				}
+			})
+		}
+	})
+
+	t.Run("not_found", func(t *testing.T) {
+		if err := repo.RecordStudyReconcileHeartbeat(ctx, 999999, baseTime); !errors.Is(err, grpcerr.ErrNotFound) {
+			t.Errorf("RecordStudyReconcileHeartbeat(missing) error = %v, want %v", err, grpcerr.ErrNotFound)
+		}
+	})
+
+	t.Run("monotonic_and_preserves_update_times", func(t *testing.T) {
+		const xid = int64(502)
+		created := seedExperiment(ctx, t, essPool, prototest.Modify(baseExperiment, func(e *essmsgpb.Experiment) {
+			e.Name = validator.ConstructExperimentName(xid)
+			e.ExperimentType = essmsgpb.Experiment_STUDY
+			e.TypeConfig = &essmsgpb.Experiment_StudyConfig{StudyConfig: experimenttest.StudyConfig()}
+		}))
+		origUpdateTime := created.GetUpdateTime().AsTime()
+		origStatusUpdateTime := created.GetStatus().GetUpdateTime().AsTime()
+
+		if got := readLastReconcileTime(ctx, t, essPool, xid); got != nil {
+			t.Fatalf("initial LastReconcileTime = %v, want nil", *got)
+		}
+
+		t1 := baseTime.Add(10 * time.Minute)
+		t2 := t1.Add(30 * time.Second)
+		t0 := t1.Add(-30 * time.Second)
+
+		if err := repo.RecordStudyReconcileHeartbeat(ctx, xid, t1); err != nil {
+			t.Fatalf("RecordStudyReconcileHeartbeat(t1) failed: %v", err)
+		}
+		if got := readLastReconcileTime(ctx, t, essPool, xid); got == nil || !got.Equal(t1) {
+			t.Fatalf("LastReconcileTime after t1 = %v, want %v", got, t1)
+		}
+
+		if err := repo.RecordStudyReconcileHeartbeat(ctx, xid, t2); err != nil {
+			t.Fatalf("RecordStudyReconcileHeartbeat(t2) failed: %v", err)
+		}
+		if got := readLastReconcileTime(ctx, t, essPool, xid); got == nil || !got.Equal(t2) {
+			t.Fatalf("LastReconcileTime after t2 = %v, want %v", got, t2)
+		}
+
+		// Older and equal timestamps must not regress LastReconcileTime.
+		for _, stale := range []time.Time{t0, t1, t2} {
+			if err := repo.RecordStudyReconcileHeartbeat(ctx, xid, stale); err != nil {
+				t.Fatalf("RecordStudyReconcileHeartbeat(%v) failed: %v", stale, err)
+			}
+			if got := readLastReconcileTime(ctx, t, essPool, xid); got == nil || !got.Equal(t2) {
+				t.Fatalf("LastReconcileTime after stale %v = %v, want %v", stale, got, t2)
+			}
+		}
+
+		after, err := repo.FetchExperiment(ctx, xid)
+		if err != nil {
+			t.Fatalf("FetchExperiment() failed: %v", err)
+		}
+		if !after.GetUpdateTime().AsTime().Equal(origUpdateTime) {
+			t.Errorf("Experiments.UpdateTime changed: got %v, want %v", after.GetUpdateTime().AsTime(), origUpdateTime)
+		}
+		if !after.GetStatus().GetUpdateTime().AsTime().Equal(origStatusUpdateTime) {
+			t.Errorf("Status.update_time changed: got %v, want %v", after.GetStatus().GetUpdateTime().AsTime(), origStatusUpdateTime)
+		}
+
+		// Partial UpdateExperiment must preserve LastReconcileTime.
+		if _, err := repo.UpdateExperiment(ctx, &storage.ExperimentUpdate{
+			XID:        xid,
+			Experiment: &essmsgpb.Experiment{Title: "updated-title"},
+			UpdateMask: &fmpb.FieldMask{Paths: []string{"title"}},
+		}); err != nil {
+			t.Fatalf("UpdateExperiment(title) failed: %v", err)
+		}
+		if got := readLastReconcileTime(ctx, t, essPool, xid); got == nil || !got.Equal(t2) {
+			t.Fatalf("LastReconcileTime after UpdateExperiment(title) = %v, want %v", got, t2)
+		}
+	})
+}
+
+func seedStaleStudyExperiment(
+	ctx context.Context,
+	t *testing.T,
+	pool *pgxpool.Pool,
+	xid int64,
+	expType essmsgpb.Experiment_ExperimentType,
+	activeState essmsgpb.ExperimentStatus_ActiveState,
+	finalizationPending bool,
+	createTime time.Time,
+	lastReconcileTime *time.Time,
+) {
+	t.Helper()
+	exp := prototest.Modify(baseExperiment, func(e *essmsgpb.Experiment) {
+		e.Name = validator.ConstructExperimentName(xid)
+		e.ExperimentType = expType
+		e.CreateTime = timestamppb.New(createTime)
+		e.UpdateTime = timestamppb.New(createTime)
+		e.Status = &essmsgpb.ExperimentStatus{
+			ActiveState:              activeState,
+			LaunchState:              essmsgpb.ExperimentStatus_LAUNCHING,
+			StudyFinalizationPending: finalizationPending,
+			UpdateTime:               timestamppb.New(createTime),
+		}
+		if expType == essmsgpb.Experiment_STUDY {
+			e.TypeConfig = &essmsgpb.Experiment_StudyConfig{StudyConfig: experimenttest.StudyConfig()}
+		} else {
+			e.TypeConfig = nil
+		}
+	})
+	seedExperiment(ctx, t, pool, exp)
+	if lastReconcileTime != nil {
+		if _, err := pool.Exec(ctx, "UPDATE Experiments SET LastReconcileTime = $1 WHERE Xid = $2", lastReconcileTime.UTC(), xid); err != nil {
+			t.Fatalf("UPDATE LastReconcileTime(%d) failed: %v", xid, err)
+		}
+	}
+}
+
+func TestListStaleStudies(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("validation_errors", func(t *testing.T) {
+		var nilRepo *Repository
+		if _, _, err := nilRepo.ListStaleStudies(ctx, baseTime, 10, ""); !errors.Is(err, grpcerr.ErrFailedPrecondition) {
+			t.Errorf("nilRepo.ListStaleStudies() error = %v, want %v", err, grpcerr.ErrFailedPrecondition)
+		}
+		emptyRepo := &Repository{}
+		if _, _, err := emptyRepo.ListStaleStudies(ctx, baseTime, 10, ""); !errors.Is(err, grpcerr.ErrFailedPrecondition) {
+			t.Errorf("emptyRepo.ListStaleStudies() error = %v, want %v", err, grpcerr.ErrFailedPrecondition)
+		}
+	})
+
+	_, essPool := postgrestest.Setup(ctx, t)
+	repo := NewRepository(essPool)
+
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	cutoff := now.Add(-30 * time.Second)
+
+	t.Run("invalid_arguments", func(t *testing.T) {
+		tests := []struct {
+			name      string
+			cutoff    time.Time
+			pageSize  int
+			pageToken string
+			wantErr   error
+		}{
+			{name: "zero_cutoff", cutoff: time.Time{}, pageSize: 10, wantErr: grpcerr.ErrInvalidArgument},
+			{name: "zero_page_size", cutoff: cutoff, pageSize: 0, wantErr: grpcerr.ErrInvalidArgument},
+			{name: "negative_page_size", cutoff: cutoff, pageSize: -1, wantErr: grpcerr.ErrInvalidArgument},
+			{name: "invalid_page_token", cutoff: cutoff, pageSize: 10, pageToken: "not-an-int", wantErr: storage.ErrInvalidPageToken},
+		}
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				if _, _, err := repo.ListStaleStudies(ctx, tc.cutoff, tc.pageSize, tc.pageToken); !errors.Is(err, tc.wantErr) {
+					t.Errorf("ListStaleStudies() error = %v, want %v", err, tc.wantErr)
+				}
+			})
+		}
+	})
+
+	staleTime := cutoff.Add(-1 * time.Second)
+	exactCutoff := cutoff
+	freshTime := cutoff.Add(1 * time.Second)
+	oldCreate := cutoff.Add(-10 * time.Minute)
+
+	// Included studies:
+	// 101: ACTIVE, never ticked, CreateTime < cutoff (> 30s)
+	seedStaleStudyExperiment(ctx, t, essPool, 101, essmsgpb.Experiment_STUDY, essmsgpb.ExperimentStatus_ACTIVE, false, staleTime, nil)
+	// 102: ACTIVE, ticked, LastReconcileTime < cutoff (> 30s)
+	seedStaleStudyExperiment(ctx, t, essPool, 102, essmsgpb.Experiment_STUDY, essmsgpb.ExperimentStatus_ACTIVE, false, oldCreate, &staleTime)
+	// 103: INACTIVE + study_finalization_pending = true, stale heartbeat
+	seedStaleStudyExperiment(ctx, t, essPool, 103, essmsgpb.Experiment_STUDY, essmsgpb.ExperimentStatus_INACTIVE, true, oldCreate, &staleTime)
+	// 104: INACTIVE + study_finalization_pending = true, never ticked, stale CreateTime
+	seedStaleStudyExperiment(ctx, t, essPool, 104, essmsgpb.Experiment_STUDY, essmsgpb.ExperimentStatus_INACTIVE, true, staleTime, nil)
+
+	// Excluded experiments:
+	// 201: ACTIVE, never ticked, CreateTime == cutoff (exact 30s boundary excluded)
+	seedStaleStudyExperiment(ctx, t, essPool, 201, essmsgpb.Experiment_STUDY, essmsgpb.ExperimentStatus_ACTIVE, false, exactCutoff, nil)
+	// 202: ACTIVE, ticked, LastReconcileTime == cutoff (exact 30s boundary excluded)
+	seedStaleStudyExperiment(ctx, t, essPool, 202, essmsgpb.Experiment_STUDY, essmsgpb.ExperimentStatus_ACTIVE, false, oldCreate, &exactCutoff)
+	// 203: ACTIVE, old CreateTime but fresh LastReconcileTime (> cutoff)
+	seedStaleStudyExperiment(ctx, t, essPool, 203, essmsgpb.Experiment_STUDY, essmsgpb.ExperimentStatus_ACTIVE, false, oldCreate, &freshTime)
+	// 204: INACTIVE + study_finalization_pending = false, stale
+	seedStaleStudyExperiment(ctx, t, essPool, 204, essmsgpb.Experiment_STUDY, essmsgpb.ExperimentStatus_INACTIVE, false, oldCreate, &staleTime)
+	// 205: STANDARD experiment, ACTIVE, stale
+	seedStaleStudyExperiment(ctx, t, essPool, 205, essmsgpb.Experiment_STANDARD, essmsgpb.ExperimentStatus_ACTIVE, false, staleTime, nil)
+
+	t.Run("filtering_and_boundary_semantics", func(t *testing.T) {
+		got, nextToken, err := repo.ListStaleStudies(ctx, cutoff, 20, "")
+		if err != nil {
+			t.Fatalf("ListStaleStudies() failed: %v", err)
+		}
+		if nextToken != "" {
+			t.Errorf("nextToken = %q, want empty", nextToken)
+		}
+		want := []int64{101, 102, 103, 104}
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Errorf("ListStaleStudies() mismatch (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("multi_page_pagination", func(t *testing.T) {
+		var collected []int64
+		var pageToken string
+		pages := 0
+		for {
+			page, next, err := repo.ListStaleStudies(ctx, cutoff, 2, pageToken)
+			if err != nil {
+				t.Fatalf("ListStaleStudies(page %d) failed: %v", pages, err)
+			}
+			if len(page) > 2 {
+				t.Fatalf("page %d len = %d, want <= 2", pages, len(page))
+			}
+			collected = append(collected, page...)
+			pages++
+			if next == "" {
+				break
+			}
+			pageToken = next
+		}
+		if pages != 2 {
+			t.Errorf("pages = %d, want 2", pages)
+		}
+		want := []int64{101, 102, 103, 104}
+		if diff := cmp.Diff(want, collected); diff != "" {
+			t.Errorf("paginated ListStaleStudies() mismatch (-want +got):\n%s", diff)
+		}
+	})
+}
+
+func TestStudyResult_RoundTrip(t *testing.T) {
+	ctx := context.Background()
+	_, essPool := postgrestest.Setup(ctx, t)
+	repo := NewRepository(essPool)
+
+	exp := prototest.Modify(baseExperiment, func(e *essmsgpb.Experiment) {
+		e.Name = "experiments/501"
+		e.ExperimentType = essmsgpb.Experiment_STUDY
+		e.TypeConfig = &essmsgpb.Experiment_StudyConfig{StudyConfig: experimenttest.StudyConfig()}
+		e.Status.StudyFinalizationPending = true
+	})
+	seedExperiment(ctx, t, essPool, exp)
+
+	fetched, err := repo.FetchExperiment(ctx, 501)
+	if err != nil {
+		t.Fatalf("FetchExperiment(501) failed: %v", err)
+	}
+	if fetched.GetStudyResult() != nil {
+		t.Errorf("initial StudyResult = %v, want nil", fetched.GetStudyResult())
+	}
+
+	wantResult := &essmsgpb.StudyResult{
+		Outcome: essmsgpb.StudyResult_BEST_TRIAL_FOUND,
+		BestTrial: &essmsgpb.StudyResult_BestTrial{
+			WorkUnit: "experiments/501/workUnits/2", TrialId: "2", ObjectiveValue: 0.91, Step: 7,
+		},
+	}
+	fetched.Status.StudyFinalizationPending = false
+	fetched.StudyResult = wantResult
+	if err := pgdb.RunInTx(ctx, essPool, func(ctx context.Context, tx pgx.Tx) error {
+		return repo.WithTx(tx).UpdateExperimentStatus(ctx, fetched)
+	}); err != nil {
+		t.Fatalf("UpdateExperimentStatus() failed: %v", err)
+	}
+	after, err := repo.FetchExperiment(ctx, 501)
+	if err != nil {
+		t.Fatalf("FetchExperiment(501) after update failed: %v", err)
+	}
+	if diff := cmp.Diff(wantResult, after.GetStudyResult(), protocmp.Transform()); diff != "" {
+		t.Errorf("FetchExperiment(501).StudyResult mismatch (-want +got):\n%s", diff)
+	}
+	listed, _, err := repo.ListExperiments(ctx, 10, "", "", "xid", 0)
+	if err != nil || len(listed) != 1 {
+		t.Fatalf("ListExperiments() = (%d items, %v), want 1 item", len(listed), err)
+	}
+	if diff := cmp.Diff(wantResult, listed[0].GetStudyResult(), protocmp.Transform()); diff != "" {
+		t.Errorf("ListExperiments()[0].StudyResult mismatch (-want +got):\n%s", diff)
+	}
+}

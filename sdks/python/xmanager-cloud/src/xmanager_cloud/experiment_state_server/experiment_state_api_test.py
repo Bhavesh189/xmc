@@ -245,10 +245,12 @@ class ExperimentStateGRpcApiTest(unittest.TestCase):
         # them makes adding a wrapper or a new service RPC an explicit change.
         unwrapped = {
             "BatchCreateWorkUnits",
+            "CompleteStudyFinalization",
             "GetArtifact",
             "GetCurrentWorkUnitExecution",
             "GetExperimentStatus",
             "ListWorkUnitExecutions",
+            "RecordStudyReconcileHeartbeat",
             "RestartWorkUnit",
             "StopWorkUnit",
         }

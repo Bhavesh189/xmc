@@ -31,7 +31,6 @@ BLUEPRINT_PATH = os.path.join("deploy", "ctk_v2", "xmanager-cloud.yaml")
 # Shared PostgreSQL Helm test fixtures and custom CA assertions used across chart suites.
 POSTGRES_REQUIRED_VALUES: dict[str, str] = {
     "database.backend": "postgres",
-    "database.experimentalPostgres": "true",
     "database.postgres.host": "pg.internal",
     "database.postgres.user": "xmc_user",
     "database.postgres.essDatabase": "ess_db",
@@ -57,6 +56,9 @@ POSTGRES_CA_MOUNT_RE = re.compile(
     r"(?m)^(?P<indent>[ \t]+)- name: postgres-ca\n"
     r"(?P=indent)  mountPath: /etc/postgres-ca\n"
     r"(?P=indent)  readOnly: true$",
+)
+POD_CONFIG_CHECKSUM_PATTERN = re.compile(
+    r"template:\s*\n\s*metadata:\s*\n\s*annotations:(?:\s*\n\s*\S+:.*)*?\n\s*checksum/config:\s*([0-9a-f]{64})\b"
 )
 _MODULE_HEADER = re.compile(r"^\s*-\s+id:\s*([^\s#]+)", re.MULTILINE)
 _GROUP_HEADER = re.compile(r"^-\s+group:\s*([^\s#]+)", re.MULTILINE)
@@ -135,6 +137,16 @@ def parse_set_values(module_block: str) -> dict[str, str]:
     return res
 
 
+def pod_config_checksum(manifest: str) -> str:
+    """Extracts the pod template metadata.annotations['checksum/config'] SHA-256 digest."""
+    match = POD_CONFIG_CHECKSUM_PATTERN.search(manifest)
+    if match is None:
+        raise AssertionError(
+            "pod template metadata.annotations['checksum/config'] SHA-256 digest not found"
+        )
+    return match.group(1)
+
+
 def probe_settings(manifest: str, probe_name: str) -> dict[str, str]:
     """Returns the settings under one probe block of a rendered deployment.
 
@@ -161,10 +173,16 @@ def probe_settings(manifest: str, probe_name: str) -> dict[str, str]:
     return settings
 
 
-def render_template(show_only: str, values: dict[str, str], *, namespace: str | None = None) -> str:
+def render_template(
+    show_only: str,
+    values: dict[str, str],
+    *,
+    namespace: str | None = None,
+    string_values: dict[str, str] | None = None,
+) -> str:
     """Renders a single chart template and returns the raw manifest text."""
     extra = ("--namespace", namespace) if namespace else ()
-    return _render(values, "--show-only", show_only, *extra)
+    return _render(values, "--show-only", show_only, *extra, string_values=string_values)
 
 
 def render_chart(
@@ -173,6 +191,7 @@ def render_chart(
     chart_dir: str | None = None,
     release_name: str = "xmc",
     namespace: str | None = None,
+    string_values: dict[str, str] | None = None,
 ) -> str:
     """Renders every enabled template and returns the concatenated manifest text.
 
@@ -185,9 +204,16 @@ def render_chart(
             `Chart.yaml`). Defaults to `deploy/helm`.
         release_name: Helm release name passed to `helm template`. Defaults to `"xmc"`.
         namespace: Optional Helm `--namespace` release namespace override.
+        string_values: Optional Helm `--set-string` overrides keyed by dotted value path.
     """
     extra = ("--namespace", namespace) if namespace else ()
-    return _render(values, *extra, chart_dir=chart_dir, release_name=release_name)
+    return _render(
+        values,
+        *extra,
+        chart_dir=chart_dir,
+        release_name=release_name,
+        string_values=string_values,
+    )
 
 
 def _resolve_chart_dir(chart_dir: str | None) -> str:
@@ -204,9 +230,16 @@ def _render(
     *args: str,
     chart_dir: str | None = None,
     release_name: str = "xmc",
+    string_values: dict[str, str] | None = None,
 ) -> str:
     """Shells out to helm and returns what it rendered."""
     overrides = [arg for key, value in values.items() for arg in ("--set", f"{key}={value}")]
+    if string_values:
+        overrides.extend(
+            arg
+            for key, value in string_values.items()
+            for arg in ("--set-string", f"{key}={value}")
+        )
     command = [
         "helm",
         "template",

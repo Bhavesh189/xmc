@@ -13,6 +13,7 @@ The **Experiment State Server (ESS)** is the central control plane service in XM
 - **Preemption Protection Eligibility**: `CreateWorkUnit`, `BatchCreateWorkUnits` and, for the `trial_template` of a `STUDY`, `CreateExperiment` check jobs that set `preemption_protection` against the static eligibility rules in [`internal/validator/preemption_protection.go`](../../internal/validator/preemption_protection.go) before anything is persisted, returning `INVALID_ARGUMENT` for an ineligible spec and `FAILED_PRECONDITION` while `XMC_PREEMPTION_PROTECTION_ENABLED` is off (the default).
 - **Paused Task Resumption (`resumption/`)**: When `XMC_PAUSE_SCHEDULING_ENABLED` is enabled, runs a background consumer on `xmc-scheduling-resume-stream` (`ess-group`) that claims resumption triggers from the Health Service, fences concurrent workers via `PauseSchedulingState.ResumptionWorkerId`, filters obsolete/terminal tasks, and replays buffered `PausedTasks` back to `xmc-tasks-stream` with backlog throttling.
 - **Expired Row Sweeping (`retentionsweep/`)**: Every replica calls `storage.ExpiredRowStore.DeleteExpiredRows` at startup and then every 12 hours to delete expired status messages, status history, processed paused tasks, and CLI login codes. On PostgreSQL an advisory lock lets only one replica sweep at a time; on Cloud Spanner the call is a no-op because `ROW DELETION POLICY` deletes these rows (see [Expired Rows](../../internal/storage/README.md#expired-rows-expiredrowstore)).
+- **Study Liveness Sweeping (`studysweep/`)**: Every replica runs a periodic background sweeper (default every `15s`) that queries `ListStaleStudies` for `STUDY` experiments that are `ACTIVE` or have `study_finalization_pending = true` with `COALESCE(LastReconcileTime, CreateTime) < now - 30s`, skips studies whose `xmc:study-reconcile-lock:{xid}` Redis lease is held, and enqueues a deduplicated `delay == 0` recovery tick onto the Study Controller's delayed reconcile queue (see [Study Liveness Sweeper](#study-liveness-sweeper)).
 - **Authentication & Authorization**: Integrates OAuth2/OIDC token verification and Google Cloud IAM validation (`auth_dev.go` / `auth_prod.go`).
 
 ---
@@ -26,6 +27,7 @@ cmd/experiment_state_server/
 ├── health.go                   # Health check probe handlers (liveness and readiness)
 ├── resumption/                 # Pause scheduling resumption stream consumer, worker, and task filter
 ├── retentionsweep/             # Periodic expired-row sweeper (storage.ExpiredRowStore)
+├── studysweep/                 # Periodic study liveness sweeper for stale STUDY experiments
 ├── server/                     # gRPC API handler implementations
 │   ├── getexperiment.go        # Fetch single experiment handler
 │   ├── getexperimentstatus.go  # Fetch experiment status handler
@@ -89,7 +91,9 @@ fails with `INVALID_ARGUMENT`. It cannot be used in list filters.
 
 - `study_config` is set exactly when `experiment_type` is `STUDY`.
 - There is exactly one metric (a single objective) with a `MAXIMIZE` or `MINIMIZE` goal and a
-  printable `metric_id` of at most 256 bytes without surrounding whitespace.
+  `metric_id` matching `^[a-zA-Z0-9_.\-/]{1,255}$` (1 to 255 ASCII bytes: letters, digits, `_`,
+  `.`, `-`, `/`), matching metrics ingestion. Existing stored studies are not revalidated on read
+  or reconcile.
 - `algorithm` is `RANDOM_SEARCH`, `QUASI_RANDOM_SEARCH`, or `GRID_SEARCH`.
 - There are 1 to 100 parameters with unique IDs matching `^[A-Za-z_][A-Za-z0-9_.-]*$` (at most
   128 characters).
@@ -138,21 +142,25 @@ the experiment, then pins them as `ExperimentComponentSnapshots` at their curren
 "uses experimental components" `WARNING` to the status returned by `GetExperiment` and
 `GetExperimentStatus` while the study is `ACTIVE`; the warning is computed at read time and never stored.
 
-The operator limits study size with the `hpo` component parameter `maxTrialBudget` (default `1000`;
-see the [hpo component README](../../deploy/profiles/stable-2026b/components/hpo/README.md)). In the
-creation transaction, ESS caps a larger `max_trial_budget` at that limit, stores the effective value,
-and appends a warning such as `max_trial_budget 5000 exceeds the hpo component limit; clamped to
-1000` to the initial status message, raising it to `WARNING`. Unlike the drift and experimental
-components warnings, this warning is persisted with the experiment and in its status message
-history. On read, drift detection appends its warnings to the stored message instead of replacing
-it, and skips a warning that is already present.
+The operator limits study size and concurrency with the `hpo` component parameters `maxTrialBudget`
+(default `1000`) and `maxParallelTrials` (default `100`; see the
+[hpo component README](../../deploy/profiles/stable-2026b/components/hpo/README.md)). In the creation
+transaction, ESS caps a larger `max_trial_budget` or `max_parallel_trials` independently at its
+configured limit (allowing `max_parallel_trials > max_trial_budget`), stores the effective values,
+and appends a distinct warning such as `max_trial_budget 5000 exceeds the hpo component limit;
+clamped to 1000` or `max_parallel_trials 250 exceeds the hpo component limit; clamped to 100`
+(joined with `"; "` when both are clamped) to the initial status message, raising it to `WARNING`.
+Unlike the drift and experimental components warnings, these warnings are persisted with the
+experiment and in its status message history. On read, drift detection appends its warnings to the
+stored message instead of replacing it, and skips a warning that is already present.
 
 After a study is committed, `CreateExperiment` publishes one protojson `StudyReconcilePayload`
 naming it to the `xmc-study-reconcile-stream` Redis stream (on `-redis_addr`), which the
 [Study Controller](../../cmd/study_controller) consumes; the tick is delivered at least once. The
 publish is bounded at 2s and survives a client cancelling the RPC. A failed publish does not fail
 the RPC: ESS logs it and increments the `xmc_ess_study_reconcile_enqueue_failures_total` counter,
-and the study stays created without a reconcile tick until a future sweeper recovers it (see
+and the study stays created until the ESS `studysweep` liveness sweeper (`15s` interval / `30s`
+stale threshold) recovers it (see [Study Liveness Sweeper](#study-liveness-sweeper) and
 [Create Experiment](../../docs/flows/experiment_lifecycle.md#1-create-experiment)).
 
 When `ess_dashboard_service_addr` is configured (via environment variable or the `ess-config`
@@ -182,6 +190,50 @@ A study's work units are its trials, which only the study controller creates. `C
 `STUDY` experiment returns `FAILED_PRECONDITION` without writing anything
 ([`internal/workunit/createworkunit.go`](../../internal/workunit/createworkunit.go)), and rejects
 `parameters` and `trial_id` with `INVALID_ARGUMENT`.
+
+#### Completing Study Launches & Finalization: `UpdateExperimentLaunchState` and `CompleteStudyFinalization`
+
+Only the study controller may transition a `STUDY` experiment's `launch_state` to `COMPLETED`
+([`server/updateexperimentlaunchstate.go`](server/updateexperimentlaunchstate.go),
+[`internal/experiment/updateexperimentlaunchstate.go`](../../internal/experiment/updateexperimentlaunchstate.go))
+or clear `status.study_finalization_pending`
+([`server/completestudyfinalization.go`](server/completestudyfinalization.go),
+[`internal/experiment/completestudyfinalization.go`](../../internal/experiment/completestudyfinalization.go)):
+
+- **Study controller (`parameters.studyControllerServiceAccount`)**: Bypassing XID `WRITER` ACLs and
+  skipping `GetXidEntry` (returning `acls` unset, matching `GetExperiment`), the study controller may
+  call `UpdateExperimentLaunchState(COMPLETED)` on `STUDY` experiments (atomically setting
+  `status.study_finalization_pending = true`). Retrying `COMPLETED` on an already-`COMPLETED`
+  `STUDY` returns the existing experiment idempotently without mutating storage, while calling
+  `COMPLETED` on a `FAILED` `STUDY` returns `FAILED_PRECONDITION`. Calling
+  `UpdateExperimentLaunchState` with `FAILED` or on a non-`STUDY` (`STANDARD`) experiment returns
+  `PERMISSION_DENIED` even if the study controller also holds XID `WRITER` ACLs.
+  Once `active_state == INACTIVE` and `launch_state == COMPLETED`, the study controller calls
+  `CompleteStudyFinalization` to clear `status.study_finalization_pending` to `false` and atomically
+  persist the optional `study_result` in the same transaction (idempotent on repeat calls without
+  overwriting an already-stored result; `FAILED_PRECONDITION` while `ACTIVE` or non-`COMPLETED`;
+  `INVALID_ARGUMENT` if `study_result` has an invalid outcome, non-finite objective, or a
+  `best_trial.work_unit` that does not belong to the study or is not `COMPLETED`; `PERMISSION_DENIED`
+  on non-`STUDY` experiments or for non-controller callers). When `BEST_TRIAL_FOUND` is supplied,
+  ESS populates `best_trial.trial_id` from the stored work unit; omitting `study_result` remains
+  valid for rolling-upgrade compatibility.
+- **Regular `WRITER` callers**: Calling `UpdateExperimentLaunchState(COMPLETED)` on a `STUDY`
+  experiment is rejected with `FAILED_PRECONDITION`. `UpdateExperimentLaunchState(FAILED)` remains
+  allowed so clients can mark a study launch failed if setup exits with an error. `CreateExperiment`
+  strips any caller-supplied `study_result`, and `UpdateExperiment` rejects `study_result` in the
+  update mask with `INVALID_ARGUMENT`. `STANDARD` experiments are unchanged.
+
+##### Reading `Experiment.study_result`
+
+Readers of `Experiment.study_result` (an `OUTPUT_ONLY` field on `Experiment`) interpret its state
+jointly with `Experiment.status`:
+
+| Experiment state | `Experiment.study_result` | Meaning |
+| :--- | :--- | :--- |
+| `active_state == ACTIVE` or `status.study_finalization_pending == true` | Unset (`nil`) | **Pending** — trials are still running or finalization has not completed yet. |
+| `active_state == INACTIVE`, `launch_state == COMPLETED`, `study_finalization_pending == false` | Set (`BEST_TRIAL_FOUND` or `NO_ELIGIBLE_TRIAL`) | **Finalized with outcome** — authoritative winning trial (read parameters from the referenced `WorkUnit.parameters`) or no eligible trial. |
+| `active_state == INACTIVE`, `launch_state == COMPLETED`, `study_finalization_pending == false` | Unset (`nil`) | **Not recorded** — the study finished before `study_result` persistence was rolled out. |
+| `launch_state == FAILED` (or non-`STUDY` experiment) | Unset (`nil`) | **No result** — failed studies do not run finalization and never receive a `study_result`. |
 
 #### Reading Studies & Deployment Admission: `GetExperiment`
 
@@ -220,22 +272,72 @@ experiment's largest work unit ID. ESS checks, in order
 | The experiment is a `STUDY`; other types are not supported yet. | `UNIMPLEMENTED` |
 | The request holds 1 to 500 requests, each work unit is valid, as for `CreateWorkUnit`, and trial IDs are unique in the batch. | `INVALID_ARGUMENT` |
 | Each work unit has a `trial_id` (at most 128 bytes, printable) and `parameters` with exactly one feasible value per `study_config` parameter: a finite number in range for `DOUBLE`, an integral one for `INTEGER`, one of the values for `DISCRETE`, and one of the category strings for `CATEGORICAL`. | `INVALID_ARGUMENT` |
+| Inside the commit transaction, the study's `launch_state` is `LAUNCHING` (and `study_config` is present). | `FAILED_PRECONDITION` |
+| Inside the commit transaction, `total_trials + len(requests) <= max_trial_budget` and `active_trials + len(requests) <= max_parallel_trials` (computed from the locked experiment's `child_state_counts`, excluding terminal states `STOPPED`, `COMPLETED`, `FAILED` from `active_trials`). | `RESOURCE_EXHAUSTED` |
+| Every `(experiment, trial_id)` is unique across all persisted work units of the study (enforced by the `WorkUnitsByExperimentAndTrialId` unique index on both Cloud Spanner and PostgreSQL). | `ALREADY_EXISTS` |
 
 ESS then writes all work units in one transaction
 ([`internal/workunit/batchcreateworkunits.go`](../../internal/workunit/batchcreateworkunits.go)): it
-checks the caller against the `hpo` component again, reads the experiment once, allocates the IDs with a
-single next-ID read, inserts the work units in one write, and updates the experiment's denormalized
-status and resources once. After the commit it records one creation operation per work unit and
-enqueues all creation tasks in one pipelined Redis round trip. A work unit whose operation or task
-cannot be created gets the `FATAL` status message `CreateWorkUnit` uses on enqueue failure
-(`CreateWorkUnit` does not mark `FATAL` if operation creation fails); ESS writes these messages for
-all such work units in one transaction.
-Then any already-recorded `Operation` for such a work unit is marked `Done` with `INTERNAL`, and the RPC
-returns `INTERNAL` naming those work units; the other work units are scheduled. This cleanup runs
-even if the caller cancels the RPC, bounded by its own timeout. Because the trials are already
-stored, the study controller must not create them again when it retries; ESS does not deduplicate
-`trial_id` across batches. `parameters` and `trial_id` are immutable and returned by `GetWorkUnit`
-and `ListWorkUnits`.
+checks the caller against the `hpo` component again, reads and locks the experiment once, revalidates
+`launch_state == LAUNCHING` and remaining `max_trial_budget` / `max_parallel_trials` capacity,
+allocates the IDs with a single next-ID read, inserts the work units in one write (subject to the
+unique `(experiment, trial_id)` index), and updates the experiment's denormalized status and
+resources once. After the commit it records one creation operation per work unit and enqueues all
+creation tasks in one pipelined Redis round trip. A work unit whose operation or task cannot be
+created gets the `FATAL` status message `CreateWorkUnit` uses on enqueue failure (`CreateWorkUnit`
+does not mark `FATAL` if operation creation fails); ESS writes these messages for all such work
+units in one transaction. Then any already-recorded `Operation` for such a work unit is marked
+`Done` with `INTERNAL`, and the RPC returns `INTERNAL` naming those work units; the other work
+units are scheduled. This cleanup runs even if the caller cancels the RPC, bounded by its own
+timeout. Because `(experiment, trial_id)` uniqueness is enforced at the database layer, duplicate
+submissions across batches, stale concurrent holders, or ambiguous commit retries fail atomically
+with `ALREADY_EXISTS` without duplicating trials or leaking budget. `parameters` and `trial_id` are
+immutable and returned by `GetWorkUnit` and `ListWorkUnits`.
+
+#### Recording Study Reconcile Heartbeats: `RecordStudyReconcileHeartbeat`
+
+At the end of every healthy active reconcile tick, the study controller calls
+`RecordStudyReconcileHeartbeat` ([`server/recordstudyreconcileheartbeat.go`](server/recordstudyreconcileheartbeat.go),
+`POST /v1/{name=experiments/*}:recordStudyReconcileHeartbeat`) to record its latest healthy
+reconcile timestamp in the storage-only `Experiments.LastReconcileTime` column:
+
+- **Authorization**: Authorized exclusively via `workunit.AuthorizeStudyController` (fail closed
+  with `PERMISSION_DENIED` for non-controller callers or when the `hpo` component is missing or
+  disabled, regardless of XID ACLs; `INTERNAL` on component-catalog lookup errors).
+- **Study validation**: Returns `NOT_FOUND` if the experiment does not exist and
+  `PERMISSION_DENIED` if `experiment_type != STUDY` (matching `CompleteStudyFinalization`).
+- **Monotonic storage-only write**: Advances `Experiments.LastReconcileTime` strictly monotonically
+  to `time.Now().UTC()` (older timestamps never overwrite newer ones across lease loss) without
+  modifying `Experiments.UpdateTime` or `ExperimentStatus.update_time`.
+
+#### Study Liveness Sweeper
+
+Every ESS replica runs a background study liveness sweeper ([`studysweep/sweeper.go`](studysweep/sweeper.go))
+wired in [`server/prod.go`](server/prod.go) reusing `studyReconcilePublisher.Client` (no-op when the
+publisher is `nil`):
+
+- **Stale-study query**: Every `15s`, queries `ExperimentStore.ListStaleStudies` with
+  `cutoff = now - 30s` (strict `<`), matching `STUDY` experiments where
+  `active_state = ACTIVE OR study_finalization_pending = true` and
+  `COALESCE(LastReconcileTime, CreateTime) < cutoff` in deterministic keyset-paginated batches.
+- **Lock-aware skip**: Checks `EXISTS xmc:study-reconcile-lock:{xid}` before enqueueing; if held,
+  records `locked` and skips enqueue so `30s–60s` slow reconciles do not trigger noisy `contended`
+  ticks, while pod crashes recover on the first sweep after the `70s` lease expires.
+- **Deduplicated delayed enqueue**: Enqueues `StudyReconcilePayload{Experiment: "experiments/{xid}"}`
+  via `DelayedPublisherClient.AddDelayedMessage(..., 0, strconv.FormatInt(xid, 10))`. First-wins
+  deduplication on `dedup:{xid}` preserves in-flight `75s` `PostponeDelayedMessage` retries and
+  deduplicates concurrent ESS replicas without leader election; `xmc-study-controller`'s
+  `DelayedPromoter` promotes the `delay == 0` entry within `1s`.
+- **Prometheus metrics**: Exports `xmc_ess_study_liveness_sweeps_total{status="ok"|"error"}` and
+  `xmc_ess_study_liveness_studies_total{outcome="enqueued"|"deduplicated"|"locked"|"error"}`.
+
+#### Rejecting Manual Study Trial Restarts
+
+`RestartWorkUnit` and `BatchRestartWorkUnits` reject `STUDY` experiments with `FAILED_PRECONDITION`
+(mirroring unary `CreateWorkUnit`), enforced both early in the handler (so `BatchRestartWorkUnits`
+rejects empty studies too) and inside the `restartWorkUnitExecutions` transaction. Study trials are
+managed exclusively by the study controller and cannot be restarted manually; `STANDARD` experiment
+restart behavior is unchanged.
 
 ##### Trust Boundary
 
@@ -244,9 +346,14 @@ every other user, calls with their own identity. The email comes from the Google
 that ESS verifies (the `x-goog-user-email` header is not trusted), so it never matches the
 configured study controller, and `BatchCreateWorkUnits` fails with `PERMISSION_DENIED`. XID ACLs
 grant nothing there. Conversely, the configured `parameters.studyControllerServiceAccount` identity
-bypasses deployment admission and XID ACLs to call `GetExperiment`, `ListWorkUnits`, and
-`BatchCreateWorkUnits` on all `STUDY` experiments (on non-`STUDY` experiments, `GetExperiment` and
-`ListWorkUnits` return `PERMISSION_DENIED` and `BatchCreateWorkUnits` returns `UNIMPLEMENTED`).
+bypasses deployment admission and XID ACLs to call `GetExperiment`, `ListWorkUnits`,
+`BatchCreateWorkUnits`, `UpdateExperimentLaunchState(COMPLETED)`, `CompleteStudyFinalization`, and
+`RecordStudyReconcileHeartbeat` on all `STUDY` experiments (on non-`STUDY` experiments,
+`GetExperiment`, `ListWorkUnits`, `UpdateExperimentLaunchState`, `CompleteStudyFinalization`, and
+`RecordStudyReconcileHeartbeat` return `PERMISSION_DENIED` and `BatchCreateWorkUnits` returns
+`UNIMPLEMENTED`; on `STUDY` experiments, `UpdateExperimentLaunchState(FAILED)` also returns
+`PERMISSION_DENIED`). Non-controller callers calling `CompleteStudyFinalization` or
+`RecordStudyReconcileHeartbeat` always receive `PERMISSION_DENIED` regardless of XID ACLs.
 
 The check is only as strong as control over the configured identity. These principals can pass it:
 

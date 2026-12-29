@@ -28,17 +28,22 @@ import (
 	essmsgpb "xmanager_cloud/api/protos/experiment"
 	"xmanager_cloud/internal/grpcerr"
 	"xmanager_cloud/internal/storage"
+	"xmanager_cloud/internal/validator"
 	"xmanager_cloud/internal/workunit"
 )
 
-// newBatchStorage returns a mock storage holding the STUDY experiment batchXID whose next work unit
-// ID is nextWID, and an hpo component naming studyControllerGSA.
+// newBatchStorage returns a mock storage holding the LAUNCHING STUDY experiment batchXID whose
+// next work unit ID is nextWID, and an hpo component naming studyControllerGSA.
 func newBatchStorage(nextWID int64) *storage.MockStorage {
 	return &storage.MockStorage{
 		Experiment: &essmsgpb.Experiment{
 			Name:           fmt.Sprintf("experiments/%d", batchXID),
 			ExperimentType: essmsgpb.Experiment_STUDY,
-			Status:         &essmsgpb.ExperimentStatus{},
+			Status:         &essmsgpb.ExperimentStatus{LaunchState: essmsgpb.ExperimentStatus_LAUNCHING},
+			TypeConfig: &essmsgpb.Experiment_StudyConfig{StudyConfig: &essmsgpb.StudyConfig{
+				MaxTrialBudget:    10,
+				MaxParallelTrials: 5,
+			}},
 		},
 		NextWorkUnitID:            nextWID,
 		ComponentRepository:       hpoCatalog(studyControllerGSA),
@@ -53,9 +58,19 @@ func TestBatchCreateWorkUnits_AssignsContiguousIDsInOneTransaction(t *testing.T)
 	wus := []*essmsgpb.WorkUnit{newTrialRequest("a"), newTrialRequest("b"), newTrialRequest("c")}
 	originals := []*essmsgpb.WorkUnit{proto.Clone(wus[0]).(*essmsgpb.WorkUnit), proto.Clone(wus[1]).(*essmsgpb.WorkUnit), proto.Clone(wus[2]).(*essmsgpb.WorkUnit)}
 
-	created, err := workunit.BatchCreateWorkUnits(t.Context(), st, batchXID, studyControllerGSA, wus)
+	created, ops, err := workunit.BatchCreateWorkUnits(t.Context(), st, batchXID, studyControllerGSA, wus)
 	if err != nil {
 		t.Fatalf("BatchCreateWorkUnits() failed: %v", err)
+	}
+	// Even after a retried transaction attempt, exactly one CREATE operation is returned per WU.
+	if len(ops) != len(created) {
+		t.Fatalf("len(ops) = %d, want %d", len(ops), len(created))
+	}
+	for i, op := range ops {
+		xid, wid, _, err := validator.ValidateOperationName(op.GetName())
+		if err != nil || xid != batchXID || wid != int64(7+i) || op.GetDone() {
+			t.Errorf("ops[%d] = (%q, done=%v, err=%v), want pending op for XID %d WID %d", i, op.GetName(), op.GetDone(), err, batchXID, 7+i)
+		}
 	}
 
 	var gotNames, gotTrials []string
@@ -115,9 +130,9 @@ func TestBatchCreateWorkUnits_InvalidBatchRejectedBeforeTransaction(t *testing.T
 			st := newBatchStorage(1)
 			st.RunInTransactionErr = errTxStarted
 
-			created, err := workunit.BatchCreateWorkUnits(t.Context(), st, batchXID, studyControllerGSA, tt.wus)
-			if created != nil || !errors.Is(err, grpcerr.ErrInvalidArgument) || !strings.Contains(err.Error(), tt.wantMsg) {
-				t.Errorf("BatchCreateWorkUnits() = (%v, %v), want InvalidArgument containing %q", created, err, tt.wantMsg)
+			created, ops, err := workunit.BatchCreateWorkUnits(t.Context(), st, batchXID, studyControllerGSA, tt.wus)
+			if created != nil || ops != nil || !errors.Is(err, grpcerr.ErrInvalidArgument) || !strings.Contains(err.Error(), tt.wantMsg) {
+				t.Errorf("BatchCreateWorkUnits() = (%v, %v, %v), want InvalidArgument containing %q", created, ops, err, tt.wantMsg)
 			}
 			if errors.Is(err, errTxStarted) {
 				t.Errorf("BatchCreateWorkUnits() called RunInTransaction: %v", err)
@@ -141,10 +156,36 @@ func TestBatchCreateWorkUnits_Errors(t *testing.T) {
 		{name: "missing experiment", mutate: func(st *storage.MockStorage) { st.Experiment = nil }, wantCode: codes.Unknown},
 		{name: "ID allocation failure", mutate: func(st *storage.MockStorage) { st.FetchNextWorkUnitIDErr = errStorage }, wantErr: errStorage},
 		{name: "insert failure", mutate: func(st *storage.MockStorage) { st.InsertWorkUnitsErr = errStorage }, wantErr: errStorage},
+		{name: "operation insert failure", mutate: func(st *storage.MockStorage) { st.AddWorkUnitOperationErr = errStorage }, wantErr: errStorage},
 		{name: "history failure", mutate: func(st *storage.MockStorage) {
 			st.StatusHistoryTxRepository = &storage.MockStatusHistoryTxRepository{SaveErr: errStorage}
 		}, wantErr: errStorage},
 		{name: "experiment update failure", mutate: func(st *storage.MockStorage) { st.UpdateExperimentStatusErr = errStorage }, wantErr: errStorage},
+		{name: "completed launch state rejected", mutate: func(st *storage.MockStorage) {
+			st.Experiment.Status.LaunchState = essmsgpb.ExperimentStatus_COMPLETED
+		}, wantCode: codes.FailedPrecondition, wantErr: workunit.ErrStudyNotLaunching},
+		{name: "failed launch state rejected", mutate: func(st *storage.MockStorage) {
+			st.Experiment.Status.LaunchState = essmsgpb.ExperimentStatus_FAILED
+		}, wantCode: codes.FailedPrecondition, wantErr: workunit.ErrStudyNotLaunching},
+		{name: "unspecified launch state rejected", mutate: func(st *storage.MockStorage) {
+			st.Experiment.Status.LaunchState = essmsgpb.ExperimentStatus_LAUNCH_STATE_UNSPECIFIED
+		}, wantCode: codes.FailedPrecondition, wantErr: workunit.ErrStudyNotLaunching},
+		{name: "missing study config rejected", mutate: func(st *storage.MockStorage) {
+			st.Experiment.TypeConfig = nil
+		}, wantCode: codes.FailedPrecondition, wantErr: grpcerr.ErrFailedPrecondition},
+		{name: "trial budget exceeded", mutate: func(st *storage.MockStorage) {
+			st.Experiment.GetStudyConfig().MaxTrialBudget = 3
+			st.Experiment.Status.ChildStateCounts = []*essmsgpb.ExperimentStatus_StateCount{
+				{State: essmsgpb.WorkUnitStatus_COMPLETED, Count: 3},
+			}
+		}, wantCode: codes.ResourceExhausted, wantErr: workunit.ErrStudyTrialBudgetExceeded},
+		{name: "parallel trials exceeded", mutate: func(st *storage.MockStorage) {
+			st.Experiment.GetStudyConfig().MaxParallelTrials = 2
+			st.Experiment.Status.ChildStateCounts = []*essmsgpb.ExperimentStatus_StateCount{
+				{State: essmsgpb.WorkUnitStatus_RUNNING, Count: 1},
+				{State: essmsgpb.WorkUnitStatus_SCHEDULING, Count: 1},
+			}
+		}, wantCode: codes.ResourceExhausted, wantErr: workunit.ErrStudyParallelTrialsExceeded},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -156,9 +197,9 @@ func TestBatchCreateWorkUnits_Errors(t *testing.T) {
 			if caller == "" {
 				caller = studyControllerGSA
 			}
-			created, err := workunit.BatchCreateWorkUnits(t.Context(), st, batchXID, caller, []*essmsgpb.WorkUnit{newTrialRequest("a")})
-			if err == nil || created != nil {
-				t.Fatalf("BatchCreateWorkUnits() = (%v, %v), want an error", created, err)
+			created, ops, err := workunit.BatchCreateWorkUnits(t.Context(), st, batchXID, caller, []*essmsgpb.WorkUnit{newTrialRequest("a")})
+			if err == nil || created != nil || ops != nil {
+				t.Fatalf("BatchCreateWorkUnits() = (%v, %v, %v), want an error", created, ops, err)
 			}
 			if tt.wantErr != nil && !errors.Is(err, tt.wantErr) {
 				t.Errorf("BatchCreateWorkUnits() = %v, want it to wrap %v", err, tt.wantErr)
@@ -167,5 +208,26 @@ func TestBatchCreateWorkUnits_Errors(t *testing.T) {
 				t.Errorf("BatchCreateWorkUnits() code = %v, want %v", status.Code(err), tt.wantCode)
 			}
 		})
+	}
+}
+
+func TestBatchCreateWorkUnits_ExactFitWithTerminalTrialsAccepted(t *testing.T) {
+	st := newBatchStorage(6)
+	st.Experiment.GetStudyConfig().MaxTrialBudget = 7
+	st.Experiment.GetStudyConfig().MaxParallelTrials = 3
+	st.Experiment.Status.ChildStateCounts = []*essmsgpb.ExperimentStatus_StateCount{
+		{State: essmsgpb.WorkUnitStatus_COMPLETED, Count: 2},
+		{State: essmsgpb.WorkUnitStatus_FAILED, Count: 1},
+		{State: essmsgpb.WorkUnitStatus_STOPPED, Count: 1},
+		{State: essmsgpb.WorkUnitStatus_RUNNING, Count: 1},
+	}
+	wus := []*essmsgpb.WorkUnit{newTrialRequest("t6"), newTrialRequest("t7")}
+
+	created, ops, err := workunit.BatchCreateWorkUnits(t.Context(), st, batchXID, studyControllerGSA, wus)
+	if err != nil {
+		t.Fatalf("BatchCreateWorkUnits() exact-fit failed: %v", err)
+	}
+	if len(created) != 2 || len(ops) != 2 {
+		t.Fatalf("BatchCreateWorkUnits() created %d work units and %d ops, want 2 each", len(created), len(ops))
 	}
 }

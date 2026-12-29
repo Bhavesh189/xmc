@@ -33,6 +33,9 @@ spec:
         {{- with (include "xmanager-cloud.postgresSecretChecksumAnnotation" .) }}
         {{ . }}
         {{- end }}
+        {{- with (include "xmanager-cloud.redisSecretChecksumAnnotation" .) }}
+        {{ . }}
+        {{- end }}
       labels:
         app: experiment-state-server
     spec:
@@ -43,7 +46,7 @@ spec:
       volumes:
         - name: validation-private-key-volume
           secret:
-            secretName: validation-secret
+            secretName: {{ include "xmanager-cloud.validatorSecretName" . | quote }}
             items:
             - key: tls.key
               path: tls.key

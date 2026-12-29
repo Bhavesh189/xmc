@@ -47,11 +47,35 @@ on:
           - spanner
           - postgres
 
+concurrency:
+  group: ${{ github.workflow }}-v2-${{ github.event.pull_request.number || github.head_ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
 
 jobs:
+  execute-e2e-pr:
+    name: 'Execute KinD & Playwright Headless E2E (postgres)'
+    if: github.event_name == 'pull_request'
+    runs-on: 'ubuntu-latest'
+    timeout-minutes: 45
+
+    permissions:
+      contents: read
+
+    steps:
+      - name: 'Checkout'
+        uses: 'actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683' # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: 'Run Hermetic Postgres E2E'
+        uses: './.github/actions/run-e2e'
+        with:
+          db-backend: 'postgres'
+          has-gcp-auth: 'false'
+
   execute-e2e:
     name: 'Execute KinD & Playwright Headless E2E (${{ matrix.db_backend }})'
     if: github.event_name != 'pull_request'
@@ -73,12 +97,6 @@ jobs:
         uses: 'actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683' # v4.2.2
         with:
           persist-credentials: false
-
-      - name: 'Reclaim Unused Runner Disk Space'
-        run: |
-          sudo bash -c 'for d in "$@"; do [[ -d "$d" ]] && ionice -c 3 nice -n 19 rm -rf "$d"; done' _ \
-            /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/share/boost </dev/null >/dev/null 2>&1 &
-          df -h /
 
       - name: 'Validate CI Secrets Configuration'
         id: gcp-auth-check
@@ -124,124 +142,19 @@ jobs:
           fi
           gcloud version | head -n 1
 
-      - name: 'Set up Bazel'
-        uses: 'bazelbuild/setup-bazelisk@b39c379c82683a5f25d34f0d062761f62693e0b2' # v3.0.0
-
-      - name: 'Restore Bazel Repository Cache'
-        id: 'cache-bazel-repo-restore'
-        uses: 'actions/cache/restore@d4323d4df104b026a6aa633fdb11d772146be0bf' # v4.2.2
+      - name: 'Run E2E Suite'
+        uses: './.github/actions/run-e2e'
         with:
-          path: ~/.cache/bazel-repo
-          key: bazel-repo-${{ runner.os }}-${{ hashFiles('MODULE.bazel', 'MODULE.bazel.lock', 'go.mod', 'go.sum') }}
-          restore-keys: |
-            bazel-repo-${{ runner.os }}-
-
-      - name: 'Restore Bazel Disk Cache'
-        id: 'cache-bazel-disk-restore'
-        uses: 'actions/cache/restore@d4323d4df104b026a6aa633fdb11d772146be0bf' # v4.2.2
-        with:
-          path: ~/.cache/bazel-disk
-          key: bazel-disk-v4-${{ runner.os }}-${{ github.sha }}
-          restore-keys: |
-            bazel-disk-v4-${{ runner.os }}-
-
-      - name: 'Configure Bazel Cache Settings'
-        run: |
-          mkdir -p ~/.cache/bazel-repo ~/.cache/bazel-disk
-          cat << EOF_BAZEL >> ~/.bazelrc
-          common --config=ci
-          common --disk_cache=${HOME}/.cache/bazel-disk
-          common --repository_cache=${HOME}/.cache/bazel-repo
-          common --experimental_repository_cache_hardlinks
-          EOF_BAZEL
-
-      - name: 'Cache UI Node Modules'
-        id: 'cache-ui-node-modules'
-        uses: 'actions/cache@d4323d4df104b026a6aa633fdb11d772146be0bf' # v4.2.2
-        with:
-          path: cmd/ui/node_modules
-          key: ui-node-modules-${{ runner.os }}-${{ hashFiles('cmd/ui/package-lock.json') }}
-
-      - name: 'Mark UI Node Modules Sentinel on Cache Hit'
-        if: steps.cache-ui-node-modules.outputs.cache-hit == 'true'
-        run: |
-          mkdir -p cmd/ui/node_modules
-          printf 'ok' > cmd/ui/node_modules/.install-success
-
-      - name: 'Set up Python'
-        uses: 'actions/setup-python@42375524e23c412d93fb67b49958b491fce71c38' # v5.4.0
-        with:
-          python-version: '3.13'
-
-      - name: 'Install Kubectl, KinD, and Helm'
-        run: |
-          mkdir -p "${HOME}/.local/bin"
-          echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
-          export PATH="${HOME}/.local/bin:${PATH}"
-
-          if ! command -v kubectl &>/dev/null; then
-            curl -fsSL "https://dl.k8s.io/release/v1.32.2/bin/linux/amd64/kubectl" -o "${HOME}/.local/bin/kubectl"
-            chmod +x "${HOME}/.local/bin/kubectl"
-          fi
-
-          if ! command -v kind &>/dev/null; then
-            curl -fsSL "https://kind.sigs.k8s.io/dl/v0.29.0/kind-linux-amd64" -o "${HOME}/.local/bin/kind"
-            chmod +x "${HOME}/.local/bin/kind"
-          fi
-
-          if ! command -v helm &>/dev/null; then
-            HELM_VERSION="v3.20.1"
-            curl -fsSL "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz" -o /tmp/helm.tar.gz
-            tar -zxvf /tmp/helm.tar.gz -C /tmp linux-amd64/helm
-            mv /tmp/linux-amd64/helm "${HOME}/.local/bin/helm"
-            rm -rf /tmp/helm.tar.gz /tmp/linux-amd64
-          fi
-
-          kubectl version --client
-          kind --version
-          helm version --template '{{.Version}}'
-
-      - name: 'Run E2E Test Suite'
-        env:
-          DB_BACKEND: '${{ matrix.db_backend }}'
-          HAS_GCP_AUTH: '${{ steps.gcp-auth-check.outputs.has_gcp_auth }}'
-          GCP_PROJECT_ID: '${{ secrets.GCP_E2E_PROJECT_ID }}'
-          SPANNER_INSTANCE: '${{ secrets.GCP_E2E_SPANNER_INSTANCE }}'
-          XMC_SCREENSHOTS_DIR: '${{ github.workspace }}/e2e-screenshots'
-          PLAYWRIGHT_HOST_PLATFORM_OVERRIDE: 'ubuntu24.04-x64'
-        run: |
-          mkdir -p "${XMC_SCREENSHOTS_DIR}"
-          if [ "${HAS_GCP_AUTH}" = "true" ] && [ -n "${GCP_PROJECT_ID}" ]; then
-            export XMC_KIND_NODE_IMAGE="us-docker.pkg.dev/${GCP_PROJECT_ID}/xmc/kindest-node:v1.33.1"
-          fi
-          exec python3 test/e2e/runner.py \
-            --db-backend "${DB_BACKEND}" \
-            --screenshots-dir "${XMC_SCREENSHOTS_DIR}"
-
-      - name: 'Save Bazel Repository Cache'
-        uses: 'actions/cache/save@d4323d4df104b026a6aa633fdb11d772146be0bf' # v4.2.2
-        if: matrix.db_backend == 'spanner' && (github.ref == 'refs/heads/main' || github.event_name == 'merge_group' || steps.cache-bazel-repo-restore.outputs.cache-matched-key == '') && steps.cache-bazel-repo-restore.outputs.cache-hit != 'true'
-        with:
-          path: ~/.cache/bazel-repo
-          key: bazel-repo-${{ runner.os }}-${{ hashFiles('MODULE.bazel', 'MODULE.bazel.lock', 'go.mod', 'go.sum') }}
-
-      # Do not save bazel-disk here: run-backend-tests owns bazel-disk-v2 on merge_group/main.
-      # Saving from both E2E matrix jobs raced on the same key and polluted the unit-test cache
-      # with multi-GB OCI image layers, pushing repo cache usage over GitHub's 10 GB cap.
-
-      - name: 'Upload E2E Screenshots & Diagnostic Logs'
-        if: always()
-        uses: 'actions/upload-artifact@4cec3d8aa04e39d1a68397de0c4cd6fb9dce8ec1' # v4.6.1
-        with:
-          name: 'e2e-artifacts-${{ matrix.db_backend }}'
-          path: '${{ github.workspace }}/e2e-screenshots/'
-          if-no-files-found: ignore
-          retention-days: 14
+          db-backend: '${{ matrix.db_backend }}'
+          has-gcp-auth: '${{ steps.gcp-auth-check.outputs.has_gcp_auth }}'
+          gcp-project-id: '${{ secrets.GCP_E2E_PROJECT_ID }}'
+          spanner-instance: '${{ secrets.GCP_E2E_SPANNER_INSTANCE }}'
 
   run-e2e:
     name: 'KinD & Playwright Headless E2E'
     needs:
       - execute-e2e
+      - execute-e2e-pr
     if: always()
     runs-on: 'ubuntu-latest'
     timeout-minutes: 5
@@ -252,9 +165,14 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           EXECUTE_RESULT: ${{ needs.execute-e2e.result }}
+          EXECUTE_PR_RESULT: ${{ needs.execute-e2e-pr.result }}
         run: |
           if [ "${EVENT_NAME}" = "pull_request" ]; then
-            echo "Skipping heavy E2E execution on pull_request; full E2E runs in merge_group."
+            if [ "${EXECUTE_PR_RESULT}" != "success" ]; then
+              echo "::error::Execute KinD & Playwright Headless E2E (postgres) finished with status '${EXECUTE_PR_RESULT}'."
+              exit 1
+            fi
+            echo "Execute KinD & Playwright Headless E2E (postgres) succeeded."
             exit 0
           fi
           if [ "${EXECUTE_RESULT}" != "success" ]; then
@@ -262,4 +180,3 @@ jobs:
             exit 1
           fi
           echo "Execute KinD & Playwright Headless E2E succeeded."
-

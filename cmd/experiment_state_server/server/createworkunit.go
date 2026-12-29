@@ -111,7 +111,7 @@ func (h *WorkUnitHandler) CreateWorkUnit(ctx context.Context, req *msgpb.CreateW
 	}
 	ctx = logging.WithExperimentName(ctx, req.GetParent())
 
-	newWorkUnit, err := workunit.CreateWorkUnit(ctx, h.storage, setup.workUnit)
+	newWorkUnit, operation, err := workunit.CreateWorkUnit(ctx, h.storage, setup.workUnit, setup.email)
 	if errors.Is(err, workunit.ErrStudyWorkUnitCreation) {
 		logging.Warn(ctx, "CreateWorkUnit rejected on a study experiment", "error", err)
 		return nil, fmt.Errorf("CreateWorkUnit rejected: %w", err)
@@ -124,27 +124,17 @@ func (h *WorkUnitHandler) CreateWorkUnit(ctx context.Context, req *msgpb.CreateW
 		return nil, fmt.Errorf("failed to save work unit: %v: %w", err, grpcerr.ErrInternal)
 	}
 
+	defer func() {
+		h.stopOperationOnError(ctx, operation, err)
+	}()
+
 	ctx = logging.WithWorkUnitExecutionName(ctx, newWorkUnit.GetCurrentWorkUnitExecution().GetName())
-	_, wid, err := validator.ValidateWorkUnitName(newWorkUnit.GetName())
+	var wid int64
+	_, wid, err = validator.ValidateWorkUnitName(newWorkUnit.GetName())
 	if err != nil {
 		logging.Error(ctx, "Failed to validate work unit name", "error", err)
 		return nil, fmt.Errorf("failed to validate work unit name: %w (%v)", grpcerr.ErrInternal, err)
 	}
-
-	metadata := &msgpb.OperationMetadata{
-		Target:            newWorkUnit.GetName(),
-		ActionType:        msgpb.OperationMetadata_CREATE,
-		OriginalRequester: setup.email,
-	}
-	operation, err := h.storage.AddWorkUnitOperation(ctx, setup.xid, wid, metadata)
-	if err != nil {
-		logging.Error(ctx, "Failed to add work unit operation", "error", err)
-		return nil, fmt.Errorf("failed to add work unit operation: %w (%v)", grpcerr.ErrInternal, err)
-	}
-
-	defer func() {
-		h.stopOperationOnError(ctx, operation, err)
-	}()
 
 	logging.Debug(ctx, "Enqueuing work unit for scheduling")
 	if err = h.enqueueWorkUnitOnCreation(ctx, setup.xid, wid, newWorkUnit, setup.email, operation); err != nil {

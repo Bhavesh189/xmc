@@ -27,7 +27,7 @@ data:
   {{- if .Values.logMonitorDeployment.enabled }}
   health_log_monitor_url: "http://log-monitor-service:8080"
   {{- end }}
-  health_redis_addr: {{ .Values.redisAddr | quote }}
+  health_redis_addr: {{ include "xmanager-cloud.redisAddr" . | quote }}
   health_observability_url: {{ .Values.healthService.observabilityUrl | quote }}
   health_app_version: {{ .Values.imageTag | quote }}
   health_status_cache_ttl: {{ .Values.healthService.cacheTTL | quote }}
@@ -35,4 +35,5 @@ data:
   health_status_force_refresh_window: {{ .Values.healthService.forceRefreshWindow | quote }}
   health_scheduling_resume_batch_size: {{ .Values.healthService.schedulingResumeBatchSize | default 100 | quote }}
   health_scheduling_resume_max_backlog: {{ .Values.healthService.schedulingResumeMaxBacklog | default 500 | quote }}
+  health_jwks_url: {{ if and .Values.auth .Values.auth.jwksUrl }}{{ .Values.auth.jwksUrl | quote }}{{ else if and .Values.auth .Values.auth.issuerUrl }}{{ printf "%s/keys" (.Values.auth.issuerUrl | trimSuffix "/") | quote }}{{ else }}""{{ end }}
 {{- end }}

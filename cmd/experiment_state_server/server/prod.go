@@ -21,7 +21,6 @@ import (
 	"sync"
 	"time"
 
-	"google.golang.org/api/cloudidentity/v1beta1"
 	"google.golang.org/api/option"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -31,6 +30,7 @@ import (
 	"xmanager_cloud/cmd/experiment_state_server/config"
 	"xmanager_cloud/cmd/experiment_state_server/resumption"
 	"xmanager_cloud/cmd/experiment_state_server/retentionsweep"
+	"xmanager_cloud/cmd/experiment_state_server/studysweep"
 	"xmanager_cloud/cmd/experiment_state_server/toollibs"
 	authz "xmanager_cloud/internal/auth"
 	commonhealth "xmanager_cloud/internal/common/health"
@@ -42,7 +42,6 @@ import (
 	dbfactory "xmanager_cloud/internal/storage/factory"
 	tq "xmanager_cloud/internal/task_queue"
 	"xmanager_cloud/internal/task_queue_redis/redisclient"
-	"xmanager_cloud/pkg/auth/jwks"
 	oauth "xmanager_cloud/pkg/auth/oauth2"
 )
 
@@ -137,30 +136,37 @@ func initDashboardClient(ctx context.Context, cfg *config.Config) (*toollibs.Das
 func NewGRPCAuthorizer(ctx context.Context, cfg *config.Config, oauthCfg *oauth.Config, admission authz.AdmissionChecker) (authz.AuthorizerInterface, error) {
 	// Match the XID service's Cloud Identity client so that group-based ACL grants resolve the same
 	// way when CreateExperiment authorizes the creator locally before provisioning an XID.
-	idService, err := cloudidentity.NewService(ctx, option.WithQuotaProject(cfg.QuotaProjectID))
+	optional := oauthCfg != nil && oauthCfg.IsNonProdAuth()
+	idService, err := authz.NewCloudIdentityService(ctx, optional, option.WithQuotaProject(cfg.QuotaProjectID))
 	if err != nil {
-		return nil, fmt.Errorf("failed to create cloud identity service: %w", err)
+		return nil, err
 	}
-	audiences := []string{cfg.HTTPAudience, cfg.GRPCAudience, oauthCfg.ClientID}
+	var audiences []string
+	for _, aud := range []string{cfg.HTTPAudience, cfg.GRPCAudience} {
+		if aud != "" {
+			audiences = append(audiences, aud)
+		}
+	}
+	var jwtSecret []byte
+	if oauthCfg != nil {
+		if oauthCfg.ClientID != "" {
+			audiences = append(audiences, oauthCfg.ClientID)
+		}
+		jwtSecret = []byte(oauthCfg.JWTSecret)
+	}
 	auth, err := authz.NewAuthorizer(authz.AuthorizerParams{
 		IDService:     idService,
 		CacheTTL:      10 * time.Minute,
 		CacheErrorTTL: time.Minute,
 		IAPAudiences:  audiences,
 		IAPIssuer:     cfg.IAPIssuer,
-		JWTSecret:     []byte(oauthCfg.JWTSecret),
+		JWTSecret:     jwtSecret,
 		Admission:     admission,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to create authorizer: %w", err)
 	}
-	if cfg.JWKSURL != "" {
-		auth.SetJWKSValidator(jwks.NewValidator(jwks.ValidatorConfig{
-			JWKSURL:          cfg.JWKSURL,
-			AllowedAudiences: audiences,
-			ExpectedIssuer:   cfg.IAPIssuer,
-		}))
-	}
+	auth.ConfigureJWKSValidator(ctx, cfg.JWKSURL, cfg.IAPIssuer, audiences)
 	return auth, nil
 }
 
@@ -282,7 +288,7 @@ func NewProd(ctx context.Context, cfg *config.Config, oauthCfg *oauth.Config, ad
 	if err != nil {
 		return nil, fmt.Errorf("failed to create server: %w", err)
 	}
-	workerCleanups, err := startBackgroundWorkers(ctx, cfg, taskQueueClient, st)
+	workerCleanups, err := startBackgroundWorkers(ctx, cfg, taskQueueClient, st, studyReconcilePublisher)
 	if err != nil {
 		return nil, err
 	}
@@ -294,10 +300,10 @@ func NewProd(ctx context.Context, cfg *config.Config, oauthCfg *oauth.Config, ad
 	}, nil
 }
 
-// startBackgroundWorkers starts the resumption consumer (when pause scheduling is enabled) and the
-// expired row sweeper, and returns their cleanups in start order. On error it stops whatever it
-// already started.
-func startBackgroundWorkers(ctx context.Context, cfg *config.Config, taskQueue resumption.TaskQueue, storageClient storage.Storage) ([]func() error, error) {
+// startBackgroundWorkers starts the resumption consumer (when pause scheduling is enabled), the
+// expired row sweeper, and the study liveness sweeper (when studyReconcilePublisher is non-nil),
+// and returns their cleanups in start order. On error it stops whatever it already started.
+func startBackgroundWorkers(ctx context.Context, cfg *config.Config, taskQueue resumption.TaskQueue, storageClient storage.Storage, studyReconcilePublisher *redisclient.PublisherClient) ([]func() error, error) {
 	var cleanups []func() error
 	if cfg.FeatureFlags.PauseSchedulingEnabled {
 		consumer, err := startResumptionConsumer(ctx, cfg, taskQueue, storageClient)
@@ -314,7 +320,19 @@ func startBackgroundWorkers(ctx context.Context, cfg *config.Config, taskQueue r
 		_ = runCleanups(cleanups)
 		return nil, fmt.Errorf("failed to start expired row sweeper: %w", err)
 	}
-	return append(cleanups, sweeper.Close), nil
+	cleanups = append(cleanups, sweeper.Close)
+
+	if studyReconcilePublisher != nil {
+		studySweeper, err := studysweep.StartFromRedisPublisher(ctx, storageClient, studyReconcilePublisher)
+		if err != nil {
+			_ = runCleanups(cleanups)
+			return nil, fmt.Errorf("failed to start study liveness sweeper: %w", err)
+		}
+		if studySweeper != nil {
+			cleanups = append(cleanups, studySweeper.Close)
+		}
+	}
+	return cleanups, nil
 }
 
 // startResumptionConsumer wires the resumption worker to the Redis trigger stream.

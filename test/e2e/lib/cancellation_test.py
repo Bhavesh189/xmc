@@ -84,7 +84,10 @@ class TestStopController(unittest.TestCase):
         self.controller.raise_if_halted()
 
     def test_wait_ends_early_when_attempt_is_aborted_from_another_thread(self):
-        threading.Timer(0.1, self.controller.abort_attempt).start()
+        timer = threading.Timer(0.1, self.controller.abort_attempt)
+        self.addCleanup(timer.join, _WAKE_BOUND_SECONDS)
+        self.addCleanup(timer.cancel)
+        timer.start()
         start = time.monotonic()
 
         with self.assertRaises(HarnessStoppedError):

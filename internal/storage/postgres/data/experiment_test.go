@@ -54,9 +54,10 @@ func TestExperimentProtoAndRowRoundTrip(t *testing.T) {
 			},
 		},
 		Status: &essmsgpb.ExperimentStatus{
-			ActiveState: essmsgpb.ExperimentStatus_ACTIVE,
-			LaunchState: essmsgpb.ExperimentStatus_LAUNCHING,
-			UpdateTime:  timestamppb.New(testExpTime),
+			ActiveState:              essmsgpb.ExperimentStatus_ACTIVE,
+			LaunchState:              essmsgpb.ExperimentStatus_LAUNCHING,
+			UpdateTime:               timestamppb.New(testExpTime),
+			StudyFinalizationPending: true,
 		},
 		CreateTime:     timestamppb.New(testExpTime),
 		UpdateTime:     timestamppb.New(testExpTime),
@@ -92,18 +93,19 @@ func TestExperimentProtoAndRowRoundTrip(t *testing.T) {
 			name: "experiment with all fields",
 			exp:  fullExp,
 			wantRow: ExperimentRow{
-				Xid:            123,
-				Title:          "Test Experiment",
-				Creator:        "test-user",
-				Priority:       100,
-				Tags:           []string{"tag1", "tag2"},
-				Notes:          "Test notes",
-				ActiveState:    int64(essmsgpb.ExperimentStatus_ACTIVE),
-				LaunchState:    int64(essmsgpb.ExperimentStatus_LAUNCHING),
-				CreateTime:     testExpTime,
-				UpdateTime:     testExpTime,
-				CompleteTime:   pgtype.Timestamptz{Time: testExpCompleteTime, Valid: true},
-				ExperimentType: int64(essmsgpb.Experiment_STUDY),
+				Xid:                      123,
+				Title:                    "Test Experiment",
+				Creator:                  "test-user",
+				Priority:                 100,
+				Tags:                     []string{"tag1", "tag2"},
+				Notes:                    "Test notes",
+				ActiveState:              int64(essmsgpb.ExperimentStatus_ACTIVE),
+				LaunchState:              int64(essmsgpb.ExperimentStatus_LAUNCHING),
+				CreateTime:               testExpTime,
+				UpdateTime:               testExpTime,
+				CompleteTime:             pgtype.Timestamptz{Time: testExpCompleteTime, Valid: true},
+				ExperimentType:           int64(essmsgpb.Experiment_STUDY),
+				StudyFinalizationPending: true,
 			},
 			wantProto: fullExp,
 		},
@@ -146,6 +148,42 @@ func TestExperimentProtoAndRowRoundTrip(t *testing.T) {
 				TypeConfig:     &essmsgpb.Experiment_StudyConfig{StudyConfig: &essmsgpb.StudyConfig{}},
 			},
 		},
+		{
+			name: "experiment with study result",
+			exp: &essmsgpb.Experiment{
+				Name:           "experiments/790",
+				Status:         &essmsgpb.ExperimentStatus{},
+				CreateTime:     timestamppb.New(testExpTime),
+				UpdateTime:     timestamppb.New(testExpTime),
+				ExperimentType: essmsgpb.Experiment_STUDY,
+				StudyResult: &essmsgpb.StudyResult{
+					Outcome: essmsgpb.StudyResult_BEST_TRIAL_FOUND,
+					BestTrial: &essmsgpb.StudyResult_BestTrial{
+						WorkUnit: "experiments/790/workUnits/3", TrialId: "3", ObjectiveValue: 0.95, Step: 10,
+					},
+				},
+			},
+			wantRow: ExperimentRow{
+				Xid:            790,
+				Tags:           []string{},
+				CreateTime:     testExpTime,
+				UpdateTime:     testExpTime,
+				ExperimentType: int64(essmsgpb.Experiment_STUDY),
+			},
+			wantProto: &essmsgpb.Experiment{
+				Name:           "experiments/790",
+				Status:         &essmsgpb.ExperimentStatus{},
+				CreateTime:     timestamppb.New(testExpTime),
+				UpdateTime:     timestamppb.New(testExpTime),
+				ExperimentType: essmsgpb.Experiment_STUDY,
+				StudyResult: &essmsgpb.StudyResult{
+					Outcome: essmsgpb.StudyResult_BEST_TRIAL_FOUND,
+					BestTrial: &essmsgpb.StudyResult_BestTrial{
+						WorkUnit: "experiments/790/workUnits/3", TrialId: "3", ObjectiveValue: 0.95, Step: 10,
+					},
+				},
+			},
+		},
 	}
 
 	for _, tc := range tests {
@@ -154,15 +192,18 @@ func TestExperimentProtoAndRowRoundTrip(t *testing.T) {
 			if err != nil {
 				t.Fatalf("ExperimentProtoToRow() failed: %v", err)
 			}
-			if diff := cmp.Diff(tc.wantRow, row, cmpopts.IgnoreFields(ExperimentRow{}, "Urls", "Resources", "Status", "StudyConfig")); diff != "" {
+			if diff := cmp.Diff(tc.wantRow, row, cmpopts.IgnoreFields(ExperimentRow{}, "Urls", "Resources", "Status", "StudyConfig", "StudyResult")); diff != "" {
 				t.Errorf("ExperimentProtoToRow() row diff (-want +got):\n%s", diff)
 			}
 			if row.Urls == nil || row.Resources == nil || row.Tags == nil || row.Status == nil {
 				t.Errorf("ExperimentProtoToRow() produced nil slice for NOT NULL column: Urls=%v Resources=%v Tags=%v Status=%v", row.Urls != nil, row.Resources != nil, row.Tags != nil, row.Status != nil)
 			}
-			// StudyConfig binds SQL NULL exactly when the experiment has no study config.
+			// StudyConfig and StudyResult bind SQL NULL exactly when unset.
 			if gotNull, wantNull := row.StudyConfig == nil, tc.exp.GetStudyConfig() == nil; gotNull != wantNull {
 				t.Errorf("ExperimentProtoToRow() StudyConfig is NULL = %v, want %v", gotNull, wantNull)
+			}
+			if gotNull, wantNull := row.StudyResult == nil, tc.exp.GetStudyResult() == nil; gotNull != wantNull {
+				t.Errorf("ExperimentProtoToRow() StudyResult is NULL = %v, want %v", gotNull, wantNull)
 			}
 			got, err := ExperimentRowToProto(row)
 			if err != nil {
@@ -188,14 +229,14 @@ func TestExperimentRowNamedArgs(t *testing.T) {
 	if !row.UpdateTime.Equal(testExpTime) {
 		t.Errorf("row.UpdateTime = %v, want %v", row.UpdateTime, testExpTime)
 	}
-	if args := row.GetInsertArgs(); len(args) != 16 || args["xid"] != int64(123) {
-		t.Errorf("GetInsertArgs() = %v, want 16 entries with xid=123", args)
+	if args := row.GetInsertArgs(); len(args) != 18 || args["xid"] != int64(123) {
+		t.Errorf("GetInsertArgs() = %v, want 18 entries with xid=123", args)
 	}
 	if args := row.GetUpdateArgs(); len(args) != 7 || args["title"] != "Title" {
 		t.Errorf("GetUpdateArgs() = %v, want 7 entries with title=Title", args)
 	}
-	if args := row.GetStatusUpdateArgs(); len(args) != 6 || args["xid"] != int64(123) {
-		t.Errorf("GetStatusUpdateArgs() = %v, want 6 entries with xid=123", args)
+	if args := row.GetStatusUpdateArgs(); len(args) != 8 || args["xid"] != int64(123) {
+		t.Errorf("GetStatusUpdateArgs() = %v, want 8 entries with xid=123", args)
 	}
 	if args := row.GetResourcesUpdateArgs(); len(args) != 3 || args["xid"] != int64(123) {
 		t.Errorf("GetResourcesUpdateArgs() = %v, want 3 entries with xid=123", args)
@@ -214,6 +255,7 @@ func TestExperimentConversionErrors(t *testing.T) {
 		{Xid: 1, Resources: [][]byte{corrupt}, CreateTime: testExpTime, UpdateTime: testExpTime},
 		{Xid: 1, Status: corrupt, CreateTime: testExpTime, UpdateTime: testExpTime},
 		{Xid: 1, StudyConfig: corrupt, CreateTime: testExpTime, UpdateTime: testExpTime},
+		{Xid: 1, StudyResult: corrupt, CreateTime: testExpTime, UpdateTime: testExpTime},
 	}
 	for i, r := range badRows {
 		if _, err := ExperimentRowToProto(r); err == nil {

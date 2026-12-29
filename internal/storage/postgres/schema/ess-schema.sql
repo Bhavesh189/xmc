@@ -40,6 +40,9 @@ CREATE TABLE Experiments (
   CompleteTime TIMESTAMPTZ,
   ExperimentType BIGINT NOT NULL DEFAULT 1, -- Experiment.ExperimentType; legacy rows default to STANDARD.
   StudyConfig BYTEA, -- Experiment.study_config (cloud.xmanager.v1.StudyConfig). NULL unless the experiment is a STUDY.
+  StudyFinalizationPending BOOLEAN NOT NULL DEFAULT FALSE, -- ExperimentStatus.study_finalization_pending; legacy rows default to FALSE.
+  LastReconcileTime TIMESTAMPTZ, -- Storage-only heartbeat timestamp of the latest healthy reconcile tick for a STUDY experiment.
+  StudyResult BYTEA, -- Experiment.study_result (cloud.xmanager.v1.StudyResult). NULL until study finalization writes an outcome.
   PRIMARY KEY (Xid)
 );
 
@@ -115,6 +118,8 @@ CREATE INDEX WorkUnitsByQueueName ON WorkUnits (QueueName);
 -- Partial index for active work unit queries by position.
 CREATE INDEX WorkUnitsByQueueAndPosition ON WorkUnits (QueueName, SortPhase DESC, PositionInQueue ASC, CreateTime ASC, WorkUnitId ASC, Xid ASC)
   INCLUDE (IsPendingOrRunningJob) WHERE IsPendingOrRunningJob IS NOT NULL;
+-- Enforces per-experiment trial_id uniqueness for STUDY work units while allowing NULL TrialId on STANDARD work units.
+CREATE UNIQUE INDEX WorkUnitsByExperimentAndTrialId ON WorkUnits (Xid, TrialId) WHERE TrialId IS NOT NULL;
 
 -- Table that holds the list of operations.
 CREATE TABLE Operations (

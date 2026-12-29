@@ -18,6 +18,7 @@ package experiment
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -43,21 +44,37 @@ import (
 
 const (
 	entityName              = "experiment"
-	selectExperimentColumns = "Xid, Title, Creator, Priority, Urls, Tags, Notes, Resources, Status, CreateTime, UpdateTime, CompleteTime, ExperimentType, StudyConfig"
+	selectExperimentColumns = "Xid, Title, Creator, Priority, Urls, Tags, Notes, Resources, Status, CreateTime, UpdateTime, CompleteTime, ExperimentType, StudyConfig, StudyFinalizationPending, StudyResult"
 )
 
 var (
 	_ storage.ExperimentStore        = (*Repository)(nil)
 	_ storage.ExperimentTxRepository = (*TxRepository)(nil)
 
-	fetchExperimentSQL           = safesql.New("SELECT " + selectExperimentColumns + " FROM Experiments WHERE Xid = $1")
-	fetchExperimentForUpdateSQL  = safesql.New("SELECT " + selectExperimentColumns + " FROM Experiments WHERE Xid = $1 FOR NO KEY UPDATE")
-	fetchExperimentStatusSQL     = safesql.New("SELECT Status FROM Experiments WHERE Xid = $1")
-	insertExperimentSQL          = safesql.New("INSERT INTO Experiments (Xid, Title, Creator, Priority, Urls, Tags, Notes, Resources, Status, ActiveState, LaunchState, CreateTime, UpdateTime, CompleteTime, ExperimentType, StudyConfig) VALUES (@xid, @title, @creator, @priority, @urls, @tags, @notes, @resources, @status, @activestate, @launchstate, @createtime, @updatetime, @completetime, @experimenttype, @studyconfig)")
-	updateExperimentSQL          = safesql.New("UPDATE Experiments SET Title = @title, Priority = @priority, Urls = @urls, Tags = @tags, Notes = @notes, UpdateTime = @updatetime WHERE Xid = @xid")
-	updateExperimentStatusSQL    = safesql.New("UPDATE Experiments SET Status = @status, ActiveState = @activestate, LaunchState = @launchstate, UpdateTime = @updatetime, CompleteTime = @completetime WHERE Xid = @xid")
-	updateExperimentResourcesSQL = safesql.New("UPDATE Experiments SET Resources = @resources, UpdateTime = @updatetime WHERE Xid = @xid")
-	fetchDriftedComponentsSQL    = safesql.New(
+	fetchExperimentSQL                                     = safesql.New("SELECT " + selectExperimentColumns + " FROM Experiments WHERE Xid = $1")
+	fetchExperimentForUpdateSQL                            = safesql.New("SELECT " + selectExperimentColumns + " FROM Experiments WHERE Xid = $1 FOR NO KEY UPDATE")
+	fetchExperimentStatusSQL                               = safesql.New("SELECT Status FROM Experiments WHERE Xid = $1")
+	insertExperimentSQL                                    = safesql.New("INSERT INTO Experiments (Xid, Title, Creator, Priority, Urls, Tags, Notes, Resources, Status, ActiveState, LaunchState, CreateTime, UpdateTime, CompleteTime, ExperimentType, StudyConfig, StudyFinalizationPending, StudyResult) VALUES (@xid, @title, @creator, @priority, @urls, @tags, @notes, @resources, @status, @activestate, @launchstate, @createtime, @updatetime, @completetime, @experimenttype, @studyconfig, @studyfinalizationpending, @studyresult)")
+	updateExperimentSQL                                    = safesql.New("UPDATE Experiments SET Title = @title, Priority = @priority, Urls = @urls, Tags = @tags, Notes = @notes, UpdateTime = @updatetime WHERE Xid = @xid")
+	updateExperimentStatusSQL                              = safesql.New("UPDATE Experiments SET Status = @status, ActiveState = @activestate, LaunchState = @launchstate, UpdateTime = @updatetime, CompleteTime = @completetime, StudyFinalizationPending = @studyfinalizationpending, StudyResult = @studyresult WHERE Xid = @xid")
+	updateExperimentResourcesSQL                           = safesql.New("UPDATE Experiments SET Resources = @resources, UpdateTime = @updatetime WHERE Xid = @xid")
+	recordStudyReconcileHeartbeatSQL                       = safesql.New("UPDATE Experiments SET LastReconcileTime = GREATEST(COALESCE(LastReconcileTime, @lastreconciletime), @lastreconciletime) WHERE Xid = @xid")
+	listExperimentsForTypeAndStateBeforeCutoffFirstPageSQL = safesql.New(
+		"SELECT Xid FROM Experiments " +
+			"WHERE ExperimentType = $1 " +
+			"AND (ActiveState = $2 OR StudyFinalizationPending = TRUE) " +
+			"AND (LastReconcileTime < $3 OR (LastReconcileTime IS NULL AND CreateTime < $3)) " +
+			"ORDER BY Xid ASC LIMIT $4",
+	)
+	listExperimentsForTypeAndStateBeforeCutoffNextPageSQL = safesql.New(
+		"SELECT Xid FROM Experiments " +
+			"WHERE ExperimentType = $1 " +
+			"AND (ActiveState = $2 OR StudyFinalizationPending = TRUE) " +
+			"AND (LastReconcileTime < $3 OR (LastReconcileTime IS NULL AND CreateTime < $3)) " +
+			"AND Xid > $4 " +
+			"ORDER BY Xid ASC LIMIT $5",
+	)
+	fetchDriftedComponentsSQL = safesql.New(
 		"SELECT c.Name, s.LockedGeneration, c.ObservedGeneration, c.State, s.ComponentId " +
 			"FROM ExperimentConsistencyInfo v " +
 			"JOIN ExperimentComponentSnapshots s ON s.Xid = v.Xid " +
@@ -220,6 +237,25 @@ func (r *Repository) UpdateExperiment(ctx context.Context, update *storage.Exper
 	return res, nil
 }
 
+// RecordStudyReconcileHeartbeat monotonically advances LastReconcileTime for xid without
+// modifying UpdateTime or Status. It returns ErrNotFound if the experiment does not exist.
+func (r *Repository) RecordStudyReconcileHeartbeat(ctx context.Context, xid int64, reconcileTime time.Time) error {
+	if r == nil {
+		return pgdb.WrapStatusError("postgres database handle must not be nil", grpcerr.ErrFailedPrecondition, nil)
+	}
+	if xid <= 0 {
+		return fmt.Errorf("experiment ID must be positive: %w", grpcerr.ErrInvalidArgument)
+	}
+	if reconcileTime.IsZero() {
+		return fmt.Errorf("reconcile time must not be zero: %w", grpcerr.ErrInvalidArgument)
+	}
+	ctx = logging.WithExperimentName(ctx, validator.ConstructExperimentName(xid))
+	return execExperimentStatement(ctx, r.db, recordStudyReconcileHeartbeatSQL, pgx.StrictNamedArgs{
+		"xid":               xid,
+		"lastreconciletime": reconcileTime.UTC(),
+	}, true)
+}
+
 type driftedComponentRow struct {
 	Name               pgtype.Text `db:"name"`
 	LockedGeneration   int64       `db:"lockedgeneration"`
@@ -271,6 +307,55 @@ func (r *Repository) FetchExperimentSnapshotComponents(ctx context.Context, xid 
 		snapshots[i] = snap
 	}
 	return snapshots, nil
+}
+
+type staleStudyRow struct {
+	Xid int64 `db:"xid"`
+}
+
+// ListStaleStudies returns up to pageSize XIDs of STUDY experiments that are ACTIVE or awaiting
+// study finalization and whose COALESCE(LastReconcileTime, CreateTime) is strictly before cutoff.
+// Results are ordered deterministically by Xid ASC with keyset pagination.
+func (r *Repository) ListStaleStudies(ctx context.Context, cutoff time.Time, pageSize int, pageToken string) ([]int64, string, error) {
+	if r == nil || r.db == nil {
+		return nil, "", pgdb.WrapStatusError("postgres database handle must not be nil", grpcerr.ErrFailedPrecondition, nil)
+	}
+	if cutoff.IsZero() {
+		return nil, "", fmt.Errorf("cutoff must not be zero: %w", grpcerr.ErrInvalidArgument)
+	}
+	if pageSize <= 0 {
+		return nil, "", fmt.Errorf("page size must be positive: %w", grpcerr.ErrInvalidArgument)
+	}
+
+	rows, err := queryStaleStudyRows(ctx, r.db, cutoff.UTC(), pageSize, pageToken)
+	if err != nil {
+		return nil, "", err
+	}
+
+	var nextToken string
+	if len(rows) > pageSize {
+		rows = rows[:pageSize]
+		nextToken = strconv.FormatInt(rows[pageSize-1].Xid, 10)
+	}
+	xids := make([]int64, len(rows))
+	for i, row := range rows {
+		xids[i] = row.Xid
+	}
+	return xids, nextToken, nil
+}
+
+func queryStaleStudyRows(ctx context.Context, db pgdb.DBTX, cutoff time.Time, pageSize int, pageToken string) ([]staleStudyRow, error) {
+	studyType := int64(essmsgpb.Experiment_STUDY)
+	activeState := int64(essmsgpb.ExperimentStatus_ACTIVE)
+	limit := pageSize + 1
+	if pageToken == "" {
+		return pgdb.QueryRows[staleStudyRow](ctx, db, listExperimentsForTypeAndStateBeforeCutoffFirstPageSQL.String(), entityName, studyType, activeState, cutoff, limit)
+	}
+	cursor, err := strconv.ParseInt(pageToken, 10, 64)
+	if err != nil {
+		return nil, fmt.Errorf("parse stale studies page token %q: %w", pageToken, storage.ErrInvalidPageToken)
+	}
+	return pgdb.QueryRows[staleStudyRow](ctx, db, listExperimentsForTypeAndStateBeforeCutoffNextPageSQL.String(), entityName, studyType, activeState, cutoff, cursor, limit)
 }
 
 func toSnapshotComponent(r snapshotComponentRow) (storage.ExperimentSnapshotComponent, error) {

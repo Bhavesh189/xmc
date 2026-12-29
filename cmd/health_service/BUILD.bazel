@@ -80,6 +80,10 @@ go_binary(
 oci_image_for_service(
     name = "health_service_image",
     binary = ":health_service",
+    schema_versions = {
+        "ess": "//internal/storage/spanner/migrations/version:ess_version_txt",
+        "xid": "//internal/storage/spanner/migrations/version:xid_version_txt",
+    },
 )
 
 go_test(
@@ -90,6 +94,7 @@ go_test(
         "health_checker_test.go",
         "lazy_db_client_test.go",
         "list_configs_test.go",
+        "main_test.go",
         "pause_scheduling_test.go",
         "server_test.go",
     ],
@@ -106,6 +111,7 @@ go_test(
         "//internal/storage/factory",
         "//internal/storage/testing",
         "//internal/task_queue_redis/redisclient",
+        "//pkg/auth/jwks/jwkstest",
         "//pkg/auth/oauth2",
         "//pkg/components/cms",
         "//pkg/components/store/memory",

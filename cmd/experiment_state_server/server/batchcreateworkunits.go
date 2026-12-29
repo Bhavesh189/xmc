@@ -70,14 +70,14 @@ func (h *WorkUnitHandler) BatchCreateWorkUnits(ctx context.Context, req *msgpb.B
 		return nil, err
 	}
 
-	// 7. Persist all work units in one transaction.
-	created, err := workunit.BatchCreateWorkUnits(ctx, h.storage, xid, email, wus)
+	// 7. Persist all work units and their creation operations in one transaction.
+	created, operations, err := workunit.BatchCreateWorkUnits(ctx, h.storage, xid, email, wus)
 	if err != nil {
 		return nil, batchCreateError(err)
 	}
 
-	// 8. Record an operation per work unit and enqueue their creation tasks.
-	if err := h.actuateCreatedWorkUnits(ctx, xid, exp.GetPriority(), created, email); err != nil {
+	// 8. Enqueue the creation tasks for the committed work units.
+	if err := h.actuateCreatedWorkUnits(ctx, xid, exp.GetPriority(), created, operations, email); err != nil {
 		return nil, err
 	}
 	logging.Info(ctx, "Batch created work units", "count", len(created))
@@ -144,30 +144,39 @@ func (h *WorkUnitHandler) assembleStudyTrials(ctx context.Context, xid int64, cf
 }
 
 // batchCreateError reports err to the client: an authorization failure without the configuration
-// details it was logged with, an unsupported experiment type as is, and every other failure as
+// details it was logged with, unsupported experiment type and commit-safety rejections
+// (AlreadyExists, FailedPrecondition, ResourceExhausted) as is, and every other failure as
 // Internal.
 func batchCreateError(err error) error {
 	if errors.Is(err, workunit.ErrNotStudyController) {
 		return workunit.ErrNotStudyController
 	}
-	if errors.Is(err, workunit.ErrBatchCreateRequiresStudy) {
+	if errors.Is(err, workunit.ErrBatchCreateRequiresStudy) ||
+		errors.Is(err, grpcerr.ErrAlreadyExists) ||
+		errors.Is(err, grpcerr.ErrFailedPrecondition) ||
+		errors.Is(err, grpcerr.ErrResourceExhausted) {
 		return fmt.Errorf("BatchCreateWorkUnits rejected: %w", err)
 	}
 	return fmt.Errorf("failed to batch create work units: %v: %w", err, grpcerr.ErrInternal)
 }
 
-// actuateCreatedWorkUnits records a creation operation for each created work unit and enqueues
-// their creation tasks in one round trip. Work units whose operation or task cannot be created are
-// compensated (see compensateFailedWorkUnits) and named in the returned Internal error.
-func (h *WorkUnitHandler) actuateCreatedWorkUnits(ctx context.Context, xid int64, priority msgpb.Priority, created []*msgpb.WorkUnit, email string) error {
+// actuateCreatedWorkUnits enqueues the creation tasks of created work units (whose operations were
+// already committed in the creation transaction) in one round trip. Work units whose task cannot be
+// enqueued are compensated (see compensateFailedWorkUnits) and named in the returned Internal error.
+func (h *WorkUnitHandler) actuateCreatedWorkUnits(ctx context.Context, xid int64, priority msgpb.Priority, created []*msgpb.WorkUnit, operations []*lropb.Operation, email string) error {
+	if len(operations) != len(created) {
+		return fmt.Errorf("mismatch between created work units (%d) and operations (%d): %w", len(created), len(operations), grpcerr.ErrInternal)
+	}
 	var failed []failedWorkUnit
 	var queued []createdWorkUnit
-	for _, wu := range created {
-		cwu, err := h.addCreateOperation(ctx, xid, wu, email)
+	for i, wu := range created {
+		cwu := createdWorkUnit{wu: wu, operation: operations[i]}
+		_, wid, err := validator.ValidateWorkUnitName(wu.GetName())
 		if err != nil {
-			failed = append(failed, failedWorkUnit{createdWorkUnit: cwu, cause: err})
+			failed = append(failed, failedWorkUnit{createdWorkUnit: cwu, cause: fmt.Errorf("failed to validate work unit name: %w", err)})
 			continue
 		}
+		cwu.wid = wid
 		queued = append(queued, cwu)
 	}
 	tasks := make([]tq.WorkUnitTask, len(queued))
@@ -184,7 +193,7 @@ func (h *WorkUnitHandler) actuateCreatedWorkUnits(ctx context.Context, xid int64
 		return nil
 	}
 	names := h.compensateFailedWorkUnits(ctx, xid, failed)
-	return fmt.Errorf("%d of %d work units were created but could not be scheduled, restart them: %s: %w", len(failed), len(created), strings.Join(names, ", "), grpcerr.ErrInternal)
+	return fmt.Errorf("%d of %d work units were created but could not be scheduled: %s: %w", len(failed), len(created), strings.Join(names, ", "), grpcerr.ErrInternal)
 }
 
 // enqueueResult returns the enqueue error of task i from results. A task without a result fails
@@ -207,26 +216,6 @@ type createdWorkUnit struct {
 type failedWorkUnit struct {
 	createdWorkUnit
 	cause error
-}
-
-// addCreateOperation records the creation operation of wu.
-func (h *WorkUnitHandler) addCreateOperation(ctx context.Context, xid int64, wu *msgpb.WorkUnit, email string) (createdWorkUnit, error) {
-	cwu := createdWorkUnit{wu: wu}
-	_, wid, err := validator.ValidateWorkUnitName(wu.GetName())
-	if err != nil {
-		return cwu, fmt.Errorf("failed to validate work unit name: %w", err)
-	}
-	cwu.wid = wid
-	operation, err := h.storage.AddWorkUnitOperation(ctx, xid, wid, &msgpb.OperationMetadata{
-		Target:            wu.GetName(),
-		ActionType:        msgpb.OperationMetadata_CREATE,
-		OriginalRequester: email,
-	})
-	if err != nil {
-		return cwu, fmt.Errorf("failed to add work unit operation: %w", err)
-	}
-	cwu.operation = operation
-	return cwu, nil
 }
 
 // compensateFailedWorkUnits records a FATAL system message on every failed work unit whose ID and

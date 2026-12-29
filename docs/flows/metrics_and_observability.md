@@ -48,17 +48,20 @@ rest you must supply in the work unit spec:
 
 | Variable                               | Source                       | Purpose                                              |
 | :------------------------------------- | :--------------------------- | :--------------------------------------------------- |
-| `XMC_XID`                              | **you** (work unit `EnvVar`) | Experiment ID. Mandatory.                            |
-| `XMC_GATEWAY_URL`                      | **you** (work unit `EnvVar`) | Ingestion Gateway address. Mandatory.                |
+| `XMC_GATEWAY_URL`                      | **you** (work unit `EnvVar`) | Ingestion Gateway address. Mandatory on work units and study trial templates. |
+| `XMC_XID`                              | Actuator                     | Experiment ID. Injected from `xmc.google.com/experiment-id` (takes precedence over user-supplied entries without duplicates). |
 | `XMC_WORK_UNIT_ID`, `XMC_EXECUTION_ID` | Actuator                     | Mandatory identity.                                  |
 | `XMC_JOB_NAME`, `XMC_JOB_INDEX`        | Actuator                     | Which replicated job, and the rank fallback.         |
 | `XMC_REPLICA_ID`                       | optional override            | Explicit rank, if the automatic resolution is wrong. |
 | `XMC_METRICS_DISABLED`                 | optional                     | Opt-out switch.                                      |
 
 > [!IMPORTANT]
-> The Actuator injects the experiment ID as **`XMC_EXPERIMENT_ID`**, but the Python SDK reads
-> **`XMC_XID`**. The two names are not the same variable, so the SDK does not pick the injected one
-> up. Set `XMC_XID` (and `XMC_GATEWAY_URL`) explicitly on the work unit — see
+> The Actuator injects both **`XMC_EXPERIMENT_ID`** and **`XMC_XID`** from the
+> `xmc.google.com/experiment-id` label, so workloads—including `STUDY` trial templates authored
+> before the experiment ID exists—do not need to hardcode `XMC_XID`. Any user-supplied `XMC_XID`
+> entry in a container spec is stripped before injecting the platform downward-API field reference,
+> preventing duplicates and ensuring emitted metrics always attribute to the experiment's real ID.
+> **`XMC_GATEWAY_URL`** remains user-supplied on work units and study trial templates — see
 > [`examples/metrics_job/launch.py`](../../examples/metrics_job/launch.py).
 
 The SDK's failure posture is worth stating plainly: a pod missing mandatory identity logs an error,
@@ -128,8 +131,9 @@ name, so those lead the key and let ClickHouse prune almost everything before re
 
 `GetChartData` resolves the chart, authorizes the caller against the experiment's XID ACLs — the
 _same_ check the ESS applies, so dashboards cannot leak data the user could not read directly —
-and compiles the plot spec into SQL against `xmc_metrics`. `PARALLEL_COORDINATES` plots are the
-exception: they read the study configuration and work units from the experiment store instead (see
+and compiles the plot spec into SQL against `xmc_metrics`. `PARALLEL_COORDINATES` plots combine
+the study configuration and work unit parameters from the experiment store with a single batched
+goal-best objective query against the metrics store (see
 [Study Lifecycle](study_lifecycle.md#3-study-visualization-parallel-coordinates-chart)).
 
 Charts are downsampled server-side. The client sends its plot width in pixels; the engine divides
@@ -259,9 +263,12 @@ ESS and the Study Controller expose the following Prometheus metrics under `/met
 
 | Metric | Type | Component | Labels | Description |
 | :--- | :--- | :--- | :--- | :--- |
-| `xmc_ess_study_reconcile_enqueue_failures_total` | Counter | ESS | — | Created `STUDY` experiments whose initial reconcile tick could not be enqueued to `xmc-study-reconcile-stream`. Such a study is not reconciled until a future sweeper recovers it, so alert on any increase. |
+| `xmc_ess_study_reconcile_enqueue_failures_total` | Counter | ESS | — | Created `STUDY` experiments whose initial reconcile tick could not be enqueued to `xmc-study-reconcile-stream`. Such a study is recovered by the ESS `studysweep` liveness sweeper (`15s` interval / `30s` stale threshold), so alert on any sustained increase. |
+| `xmc_ess_study_liveness_sweeps_total` | Counter | ESS | `status` | Study liveness sweep cycles executed by ESS `studysweep`, partitioned by `status` (`ok`, `error`). |
+| `xmc_ess_study_liveness_studies_total` | Counter | ESS | `outcome` | Stale studies processed by ESS `studysweep`, partitioned by `outcome` (`enqueued`, `deduplicated`, `locked`, `error`). |
 | `xmc_ess_study_chart_provisioning_failures_total` | Counter | ESS | `stage` | Created `STUDY` experiments whose parallel coordinates chart could not be provisioned, partitioned by `stage` (`artifact` for child XID or artifact insert failure, `chart` for `DashboardService.CreateChart` or status write-back failure). |
 | `xmc_study_controller_reconcile_ticks_total` | Counter | Study Controller | `outcome` | Study reconcile ticks processed, partitioned by `outcome` (`reconciled`, `contended`, `retry_error`, `invalid_payload`, `invalid_study`). |
+| `xmc_study_controller_objective_query_errors_total` | Counter | Study Controller | — | Failed ClickHouse queries for trial objectives. Dispatch and finalization pause while queries fail, so alert on any sustained increase; a missing `xmc_metrics` table is a common cause. |
 
 ---
 

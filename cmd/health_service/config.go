@@ -15,10 +15,12 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"os"
 	"time"
 
+	"xmanager_cloud/internal/auth"
 	"xmanager_cloud/internal/configutil"
 	"xmanager_cloud/internal/featureflags"
 	"xmanager_cloud/internal/storage/dbconfig"
@@ -49,6 +51,8 @@ type Config struct {
 	FeatureFlags               featureflags.Flags
 	SchedulingResumeBatchSize  int
 	SchedulingResumeMaxBacklog int
+	IAPIssuer                  string
+	JWKSURL                    string
 }
 
 var buildVersion string
@@ -80,6 +84,7 @@ func init() {
 	cfg.FeatureFlags = featureflags.Load()
 	configutil.IntEnv(&cfg.SchedulingResumeBatchSize, "health_scheduling_resume_batch_size", 100)
 	configutil.IntEnv(&cfg.SchedulingResumeMaxBacklog, "health_scheduling_resume_max_backlog", 500)
+	loadJWKSConfig()
 	if cfg.SchedulingResumeBatchSize <= 0 {
 		cfg.SchedulingResumeBatchSize = 100
 	}
@@ -99,6 +104,11 @@ func init() {
 	flag.StringVar(&cfg.TLSCertFile, "tls_cert_file", "", "The TLS certificate file path.")
 	flag.StringVar(&cfg.TLSKeyFile, "tls_key_file", "", "The TLS private key file path.")
 	flag.StringVar(&cfg.ConfigDir, "config_dir", "/config", "The directory where ConfigMaps are mounted.")
+	flag.StringVar(&cfg.JWKSURL, "health_jwks_url", cfg.JWKSURL, "The JWKS endpoint URL for verifying OIDC tokens.")
+}
+
+func loadJWKSConfig() {
+	configutil.StringEnv(&cfg.JWKSURL, "health_jwks_url", "")
 }
 
 // LoadConfig loads and returns the configuration.
@@ -107,6 +117,8 @@ func LoadConfig() (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	cfg.DB = dbCfg
-	return &cfg, nil
+	localCfg := cfg
+	localCfg.DB = dbCfg
+	localCfg.IAPIssuer = auth.LoadIAPIssuer(context.Background())
+	return &localCfg, nil
 }
