@@ -18,21 +18,19 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"log/slog"
-	"net/http"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	"github.com/tink-crypto/tink-go/v2/jwt"
-	"google.golang.org/api/googleapi"
 	"google.golang.org/api/idtoken"
 	"google.golang.org/protobuf/encoding/protojson"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	actuatortaskpb "xmanager_cloud/api/protos/task_queue"
+	"xmanager_cloud/cmd/actuator/actuationerrors"
 	"xmanager_cloud/cmd/actuator/pausescheduling"
 	"xmanager_cloud/internal/common/interfaces"
 	"xmanager_cloud/internal/logging"
@@ -264,7 +262,7 @@ func (h *Handler) HandleWorkUnitRedisTask(ctx context.Context, workerID, data st
 	}
 
 	if err := h.validateAuthTokenString(ctx, msg.OidcToken); err != nil {
-		return failTask(ctx, "failed to validate OIDC token", err, isRetryableError(err))
+		return failTask(ctx, "failed to validate OIDC token", err, actuationerrors.IsRetryable(err))
 	}
 
 	var payload actuatortaskpb.ActuatorPayload
@@ -273,66 +271,10 @@ func (h *Handler) HandleWorkUnitRedisTask(ctx context.Context, workerID, data st
 	}
 
 	if err := h.handleActuatorPayload(ctx, &payload); err != nil {
-		return failTask(ctx, "failed to process Redis task", err, isRetryableError(err))
+		return failTask(ctx, "failed to process Redis task", err, actuationerrors.IsRetryable(err))
 	}
 
 	return redisclient.TaskResult{WasRunSuccessful: true, ShouldBeRetried: false, Error: nil}
-}
-
-func isTransientHTTPStatus(code int) bool {
-	switch code {
-	case http.StatusTooManyRequests,
-		http.StatusInternalServerError,
-		http.StatusBadGateway,
-		http.StatusServiceUnavailable,
-		http.StatusGatewayTimeout:
-		return true
-	default:
-		return false
-	}
-}
-
-func isK8sRetryableError(err error) bool {
-	var statusErr *apierrors.StatusError
-	if errors.As(err, &statusErr) {
-		if statusErr == nil {
-			return false
-		}
-		err = statusErr
-	}
-	return apierrors.IsTimeout(err) || apierrors.IsServerTimeout(err) ||
-		apierrors.IsTooManyRequests(err) || apierrors.IsServiceUnavailable(err) ||
-		apierrors.IsInternalError(err) || apierrors.IsConflict(err)
-}
-
-func isRetryableError(err error) bool {
-	if err == nil {
-		return false
-	}
-	if errors.Is(err, context.DeadlineExceeded) {
-		return true
-	}
-	var timeoutErr interface{ Timeout() bool }
-	if errors.As(err, &timeoutErr) && timeoutErr.Timeout() {
-		return true
-	}
-	var tempErr interface{ Temporary() bool }
-	if errors.As(err, &tempErr) && tempErr.Temporary() {
-		return true
-	}
-	var gErr *googleapi.Error
-	if errors.As(err, &gErr) && isTransientHTTPStatus(gErr.Code) {
-		return true
-	}
-	var statusCodeErr interface{ StatusCode() int }
-	if errors.As(err, &statusCodeErr) && isTransientHTTPStatus(statusCodeErr.StatusCode()) {
-		return true
-	}
-	var httpStatusErr interface{ HTTPStatusCode() int }
-	if errors.As(err, &httpStatusErr) && isTransientHTTPStatus(httpStatusErr.HTTPStatusCode()) {
-		return true
-	}
-	return isK8sRetryableError(err)
 }
 
 // validateAuthTokenString validates the auth token string using the configured TokenValidator.

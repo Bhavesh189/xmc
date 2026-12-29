@@ -125,6 +125,7 @@ func TestValidateCreateExperimentRequest_StudyConfig(t *testing.T) {
 		wantErr error
 	}{
 		{name: "valid", req: studyConfigCase(nil)},
+		{name: "default_algorithm", req: studyConfigCase(func(cfg *essmsgpb.StudyConfig) { cfg.Algorithm = "DEFAULT" })},
 		{name: "quasi_random_search", req: studyConfigCase(func(cfg *essmsgpb.StudyConfig) { cfg.Algorithm = "QUASI_RANDOM_SEARCH" })},
 		{name: "grid_search", req: studyConfigCase(func(cfg *essmsgpb.StudyConfig) { cfg.Algorithm = "GRID_SEARCH" })},
 		{
@@ -143,7 +144,8 @@ func TestValidateCreateExperimentRequest_StudyConfig(t *testing.T) {
 			}),
 		},
 		{name: "algorithm_empty", req: studyConfigCase(func(cfg *essmsgpb.StudyConfig) { cfg.Algorithm = "" }), wantErr: grpcerr.ErrInvalidArgument},
-		{name: "algorithm_default", req: studyConfigCase(func(cfg *essmsgpb.StudyConfig) { cfg.Algorithm = "DEFAULT" }), wantErr: grpcerr.ErrInvalidArgument},
+		{name: "algorithm_unspecified", req: studyConfigCase(func(cfg *essmsgpb.StudyConfig) { cfg.Algorithm = "ALGORITHM_UNSPECIFIED" }), wantErr: grpcerr.ErrInvalidArgument},
+		{name: "algorithm_gaussian_process_bandit", req: studyConfigCase(func(cfg *essmsgpb.StudyConfig) { cfg.Algorithm = "GAUSSIAN_PROCESS_BANDIT" }), wantErr: grpcerr.ErrInvalidArgument},
 		{name: "algorithm_lowercase", req: studyConfigCase(func(cfg *essmsgpb.StudyConfig) { cfg.Algorithm = "random_search" }), wantErr: grpcerr.ErrInvalidArgument},
 		{name: "algorithm_padded", req: studyConfigCase(func(cfg *essmsgpb.StudyConfig) { cfg.Algorithm = " RANDOM_SEARCH" }), wantErr: grpcerr.ErrInvalidArgument},
 		{name: "budget_zero", req: studyConfigCase(func(cfg *essmsgpb.StudyConfig) { cfg.MaxTrialBudget = 0 }), wantErr: grpcerr.ErrInvalidArgument},
