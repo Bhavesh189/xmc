@@ -44,6 +44,12 @@ The following fields are structural constants of the HPO blueprint defined in [`
 
 ## 3. Actuation Lifecycle
 
+> [!IMPORTANT]
+> Before running studies, set up the metrics path that trial objectives travel through. `Component/clickhouse` being `Ready` does not prove that either of these is in place:
+>
+> - **Metrics tables**: apply [`deploy/clickhouse/schema.sql`](../../../../clickhouse/schema.sql) to your ClickHouse server (see [Initialize Metrics Schema](../../../../addons/metrics/clickhouse/README.md#6-initialize-metrics-schema)). If `xmc_metrics` is missing, a study stops dispatching trials and never finalizes once its first trial completes.
+> - **Ingestion**: trials log their objective through the ingestion gateway; see [Report the objective from every trial](../../../../../sdks/python/xmanager-cloud/README.md#report-the-objective-from-every-trial). Trials that log no objective are marked `INFEASIBLE` after 5 minutes.
+
 1. **Declare intent**: install the [`stable-2026b` profile](../../README.md) with `components.vizier.enabled=true`, `components.vizier.acknowledgeExperimental=true`, `components.clickhouse.enabled=true`, `components.hpo.enabled=true`, and `components.hpo.acknowledgeExperimental=true`.
 2. **Actuate**: once `vizier` and `clickhouse` report `Ready=True`, `xmc-bridge` installs the `xmc-cmp-hpo` release from the embedded chart ([`deploy/profiles/stable-2026b/charts.go`](../../charts.go)). [`templates/component.yaml`](templates/component.yaml) is guarded by `{{- if not (hasPrefix "xmc-cmp-" .Release.Name) -}}` so the `xmc-cmp-hpo` release never re-renders the `Component` CR, and the workload templates are guarded by `{{- if hasPrefix "xmc-cmp-" .Release.Name }}` so the profile release never renders them. While a dependency is not Ready, `hpo` reports `Ready=False` with reason `DependenciesNotReady` and no `xmc-cmp-hpo` release exists.
 3. **Deactivate**: setting `components.hpo.enabled=false` makes `xmc-bridge` uninstall `xmc-cmp-hpo`.
@@ -116,7 +122,8 @@ The Experiment State Server publishes one tick when it creates a `STUDY` experim
 
 - **Metrics**: `GET /metrics` exposes `xmc_study_controller_reconcile_ticks_total{outcome="reconciled|contended|retry_error|invalid_payload|invalid_study"}` and `xmc_study_controller_objective_query_errors_total` (ClickHouse trial objective query failures).
 - **ClickHouse Connection**: resolved lazily on the first settled `COMPLETED` trial via `Component/clickhouse` and `Secret/clickhouse-secret` in `-components_namespace` (same credential as Dashboard Service; CSI-mounted passwords or custom Secret names are not yet supported, and studies pause once a trial completes in those clusters). Each query is bounded by a `10s` timeout; query failures invalidate the cached client so the next `10s` tick re-resolves options without marking trials infeasible or failing `/readyz`.
-- **Troubleshooting**: to inspect dead-lettered ticks and the reason each was rejected, run `XRANGE xmc-study-reconcile-dlq-stream - +` in `redis-cli`.
+- **Troubleshooting a paused study**: if a study stops dispatching after a trial completes, check whether `xmc_study_controller_objective_query_errors_total` is increasing and look for `Failed to query trial objective metrics` in the controller logs. A missing `xmc_metrics` table is a common cause; the study resumes on the next tick after you apply the schema, and trials older than 5 minutes whose metrics were never stored are marked `INFEASIBLE`.
+- **Troubleshooting dead letters**: to inspect dead-lettered ticks and the reason each was rejected, run `XRANGE xmc-study-reconcile-dlq-stream - +` in `redis-cli`.
 - **Shutdown**: on SIGTERM the controller stops its HTTP server (up to 5s), stops and waits for `DelayedPromoter` (`Stop` + `Wait`), and then drains the consumer (up to 10s) so an in-flight tick releases its per-study lock (2s detached timeout) and settles on the stream (5s detached timeout) before closing the shared Redis pool. Ticks it has not started stay pending and are reclaimed later. If you set the Component's `lifecycleControl.drainTimeoutSeconds`, set it to at least 10: the pod's termination grace period is that value plus 5s.
 
 ### Image Resolution
