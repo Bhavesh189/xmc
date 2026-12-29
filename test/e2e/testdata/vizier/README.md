@@ -15,8 +15,9 @@ environments have an endpoint for the experimental `vizier` wrapper component of
 | :--- | :--- |
 | [`Dockerfile`](Dockerfile) | Fixture image: Python 3.11 slim (pinned by digest), non-root, port 7077. |
 | [`requirements.txt`](requirements.txt) | Exactly pinned direct dependencies. |
-| [`vizier_server.py`](vizier_server.py) | Launcher: `DefaultVizierServer` with the algorithm guard, stops gracefully on SIGTERM. |
+| [`vizier_server.py`](vizier_server.py) | Launcher: `DefaultVizierServer` with algorithm guard and post-suggestion JAX cache clearing; stops gracefully on SIGTERM. |
 | [`server_env.py`](server_env.py) | Reads `VIZIER_PORT` (default `7077`) and `VIZIER_DATABASE_URL` (default `sqlite:////data/vizier.db`). |
+| [`suggest_cache.py`](suggest_cache.py) | Wraps `SuggestTrials` to call `jax.clear_caches()` after every suggestion. |
 | [`supported_algorithms.py`](supported_algorithms.py) | Algorithm guard rules. |
 | [`vizier.yaml`](vizier.yaml) | Deployment `vizier` and ClusterIP Service `vizier-service:7077`. |
 
@@ -63,9 +64,18 @@ components:
 
 ## Supported Algorithms
 
-The image ships only the dependencies of `RANDOM_SEARCH`, `QUASI_RANDOM_SEARCH` and
-`GRID_SEARCH`. `CreateStudy` rejects every other algorithm, including an unset one
-(`ALGORITHM_UNSPECIFIED`) and `DEFAULT`, with `INVALID_ARGUMENT`.
+The image ships the dependencies of `DEFAULT` (Bayesian search via OSS Vizier's Gaussian-process
+bandit designer, requiring `tensorflow-probability`, `jaxopt`, and `typeguard` in
+[`requirements.txt`](requirements.txt)), `RANDOM_SEARCH`, `QUASI_RANDOM_SEARCH`, and
+`GRID_SEARCH`. `CreateStudy` rejects every other algorithm — including an unset one
+(`ALGORITHM_UNSPECIFIED`), empty string, and `GAUSSIAN_PROCESS_BANDIT` — with `INVALID_ARGUMENT`.
+
+## Memory & CPU Sizing
+
+`DEFAULT` grows JAX compilation caches by roughly 100 MB per suggestion, so `vizier_server.py`
+calls `jax.clear_caches()` after each `SuggestTrials` call via
+[`suggest_cache.py`](suggest_cache.py). [`vizier.yaml`](vizier.yaml) sets a `2Gi` memory limit and
+intentionally omits a CPU limit because CPU quotas make Bayesian suggestions several times slower.
 
 ## Storage
 
