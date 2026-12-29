@@ -51,7 +51,9 @@ class VisualFilesTest(unittest.TestCase):
             "cmd/ui/index.html",
             "cmd/ui/logo.svg",
             "cmd/ui/main.ts",
+            "cmd/ui/static/demo.gif",
             "cmd/ui/static/empty_star.svg",
+            "cmd/ui/static/photo.jpeg",
             "cmd/ui/styles.scss",
         ]
         other = [

@@ -239,6 +239,8 @@ def read_body(body_file: str) -> str:
     """
     try:
         if body_file == "-":
+            if sys.stdin is None:  # Python sets this when the process starts without stdin.
+                raise OSError("stdin is closed")
             text = sys.stdin.read(MAX_BODY_CHARS + 1)
         else:
             with Path(body_file).open(encoding="utf-8") as body:

@@ -236,9 +236,14 @@ class CliTest(unittest.TestCase):
             for body_file in (str(path), "nul\0byte.md"):
                 with self.subTest(body_file), self.assertRaisesRegex(HandledError, "Cannot read"):
                     cli.read_body(body_file)
-        stdin = io.TextIOWrapper(io.BytesIO(b"\xff"), encoding="utf-8")
-        with mock.patch("sys.stdin", stdin), self.assertRaisesRegex(HandledError, "Cannot read"):
-            cli.read_body("-")
+        undecodable = io.TextIOWrapper(io.BytesIO(b"\xff"), encoding="utf-8")
+        for stdin, reason in ((undecodable, "Cannot read"), (None, "stdin is closed")):
+            with (
+                self.subTest(reason),
+                mock.patch("sys.stdin", stdin),
+                self.assertRaisesRegex(HandledError, reason),
+            ):
+                cli.read_body("-")
 
 
 if __name__ == "__main__":
