@@ -22,10 +22,12 @@ import (
 	"testing"
 
 	essmsgpb "xmanager_cloud/api/protos/experiment"
+	metricspb "xmanager_cloud/api/protos/metrics"
 	xidmessagespb "xmanager_cloud/api/protos/xid"
 	"xmanager_cloud/internal/experiment/experimenttest"
 	"xmanager_cloud/internal/grpcerr"
 	"xmanager_cloud/internal/prototest"
+	"xmanager_cloud/pkg/apis/metrics"
 )
 
 // studyConfigCase builds a STUDY CreateExperimentRequest whose valid study config is mutated by fn.
@@ -164,17 +166,28 @@ func TestValidateCreateExperimentRequest_StudyConfig(t *testing.T) {
 		{name: "metric_id_empty", req: studyConfigCase(func(cfg *essmsgpb.StudyConfig) { cfg.Metrics[0].MetricId = "" }), wantErr: grpcerr.ErrInvalidArgument},
 		{name: "metric_id_whitespace", req: studyConfigCase(func(cfg *essmsgpb.StudyConfig) { cfg.Metrics[0].MetricId = " \t" }), wantErr: grpcerr.ErrInvalidArgument},
 		{
-			name:    "metric_id_too_long",
-			req:     studyConfigCase(func(cfg *essmsgpb.StudyConfig) { cfg.Metrics[0].MetricId = strings.Repeat("a", maxStudyMetricIDLen+1) }),
+			name: "metric_id_too_long",
+			req: studyConfigCase(func(cfg *essmsgpb.StudyConfig) {
+				cfg.Metrics[0].MetricId = strings.Repeat("a", metrics.MaxMetricNameLen+1)
+			}),
 			wantErr: grpcerr.ErrInvalidArgument,
 		},
-		{name: "metric_id_max_length", req: studyConfigCase(func(cfg *essmsgpb.StudyConfig) { cfg.Metrics[0].MetricId = strings.Repeat("a", maxStudyMetricIDLen) })},
-		{name: "metric_id_multibyte", req: studyConfigCase(func(cfg *essmsgpb.StudyConfig) { cfg.Metrics[0].MetricId = "eval/精度" })},
-		{name: "metric_id_inner_space", req: studyConfigCase(func(cfg *essmsgpb.StudyConfig) { cfg.Metrics[0].MetricId = "eval accuracy" })},
+		{name: "metric_id_max_length", req: studyConfigCase(func(cfg *essmsgpb.StudyConfig) {
+			cfg.Metrics[0].MetricId = strings.Repeat("a", metrics.MaxMetricNameLen)
+		})},
+		{name: "metric_id_ascii_letters_and_digits", req: studyConfigCase(func(cfg *essmsgpb.StudyConfig) { cfg.Metrics[0].MetricId = "evalLoss09AZ" })},
+		{name: "metric_id_underscore", req: studyConfigCase(func(cfg *essmsgpb.StudyConfig) { cfg.Metrics[0].MetricId = "eval_loss" })},
+		{name: "metric_id_dot", req: studyConfigCase(func(cfg *essmsgpb.StudyConfig) { cfg.Metrics[0].MetricId = "eval.loss" })},
+		{name: "metric_id_hyphen", req: studyConfigCase(func(cfg *essmsgpb.StudyConfig) { cfg.Metrics[0].MetricId = "eval-loss" })},
+		{name: "metric_id_slash", req: studyConfigCase(func(cfg *essmsgpb.StudyConfig) { cfg.Metrics[0].MetricId = "eval/loss" })},
+		{name: "metric_id_all_allowed_punctuation", req: studyConfigCase(func(cfg *essmsgpb.StudyConfig) { cfg.Metrics[0].MetricId = "train/eval_loss-v1.0" })},
+		{name: "metric_id_multibyte", req: studyConfigCase(func(cfg *essmsgpb.StudyConfig) { cfg.Metrics[0].MetricId = "eval/精度" }), wantErr: grpcerr.ErrInvalidArgument},
+		{name: "metric_id_inner_space", req: studyConfigCase(func(cfg *essmsgpb.StudyConfig) { cfg.Metrics[0].MetricId = "eval loss" }), wantErr: grpcerr.ErrInvalidArgument},
 		{name: "metric_id_leading_space", req: studyConfigCase(func(cfg *essmsgpb.StudyConfig) { cfg.Metrics[0].MetricId = " accuracy" }), wantErr: grpcerr.ErrInvalidArgument},
 		{name: "metric_id_trailing_newline", req: studyConfigCase(func(cfg *essmsgpb.StudyConfig) { cfg.Metrics[0].MetricId = "accuracy\n" }), wantErr: grpcerr.ErrInvalidArgument},
 		{name: "metric_id_control_rune", req: studyConfigCase(func(cfg *essmsgpb.StudyConfig) { cfg.Metrics[0].MetricId = "acc\x00uracy" }), wantErr: grpcerr.ErrInvalidArgument},
 		{name: "metric_id_zero_width_space", req: studyConfigCase(func(cfg *essmsgpb.StudyConfig) { cfg.Metrics[0].MetricId = "acc\u200buracy" }), wantErr: grpcerr.ErrInvalidArgument},
+		{name: "metric_id_disallowed_punctuation", req: studyConfigCase(func(cfg *essmsgpb.StudyConfig) { cfg.Metrics[0].MetricId = "eval:loss" }), wantErr: grpcerr.ErrInvalidArgument},
 		{name: "metric_goal_minimize", req: studyConfigCase(func(cfg *essmsgpb.StudyConfig) { cfg.Metrics[0].Goal = essmsgpb.MetricSpec_MINIMIZE })},
 		{
 			name:    "metric_goal_unspecified",
@@ -273,6 +286,47 @@ func TestValidateCreateExperimentRequest_StudyConfig(t *testing.T) {
 			err := ValidateCreateExperimentRequest(tc.req)
 			if !errors.Is(err, tc.wantErr) {
 				t.Errorf("ValidateCreateExperimentRequest() = %v, want %v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestValidateStudyMetricID_MatchesMetricsIngestion(t *testing.T) {
+	cases := []struct {
+		name      string
+		metricID  string
+		wantValid bool
+	}{
+		{name: "letters_and_digits", metricID: "aZ09", wantValid: true},
+		{name: "underscore", metricID: "_", wantValid: true},
+		{name: "dot", metricID: ".", wantValid: true},
+		{name: "hyphen", metricID: "-", wantValid: true},
+		{name: "slash", metricID: "/", wantValid: true},
+		{name: "combined_punctuation", metricID: "eval/loss-v1_2.0", wantValid: true},
+		{name: "max_length_255", metricID: strings.Repeat("a", 255), wantValid: true},
+		{name: "over_max_length_256", metricID: strings.Repeat("a", 256), wantValid: false},
+		{name: "empty", metricID: "", wantValid: false},
+		{name: "space", metricID: "eval loss", wantValid: false},
+		{name: "multibyte_utf8", metricID: "eval/精度", wantValid: false},
+		{name: "colon", metricID: "eval:loss", wantValid: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			studyReq := studyConfigCase(func(cfg *essmsgpb.StudyConfig) {
+				cfg.Metrics[0].MetricId = tc.metricID
+			})
+			studyValid := ValidateCreateExperimentRequest(studyReq) == nil
+			ingestMetric := &metrics.Metric{
+				Metric: &metricspb.Metric{
+					MetricName:  tc.metricID,
+					MetricValue: 1.0,
+					Step:        0,
+				},
+			}
+			ingestValid := ingestMetric.IsValid() == nil
+			if studyValid != tc.wantValid || ingestValid != tc.wantValid {
+				t.Errorf("metricID=%q: studyValid=%v, ingestValid=%v, want %v", tc.metricID, studyValid, ingestValid, tc.wantValid)
 			}
 		})
 	}

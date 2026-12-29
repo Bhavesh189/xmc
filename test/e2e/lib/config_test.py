@@ -14,9 +14,11 @@
 
 """Unit tests for E2EConfig data models and CLI argument parsing."""
 
+import io
 import os
 import tempfile
 import unittest
+from contextlib import redirect_stderr
 from typing import Any
 from unittest.mock import patch
 
@@ -296,9 +298,53 @@ class TestParseArgs(unittest.TestCase):
             cfg = parse_args([*base, "--workspace-root=/my/ws"])
             custom = parse_args([*base, "--test-script=/custom/hpo.py"])
         self.assertTrue(cfg.hpo and cfg.allow_preview_profile)
+        self.assertFalse(cfg.hpo_chart)
+        self.assertTrue(cfg.hpo_enabled)
         self.assertIs(cfg.tier, E2ETier.WORKLOAD)
         self.assertEqual(cfg.test_script, os.path.join("/my/ws", "test", "e2e", "test_hpo_e2e.py"))
         self.assertEqual(custom.test_script, "/custom/hpo.py")
+
+    def test_parse_args_hpo_chart_flags_and_preview_guard(self) -> None:
+        stderr = io.StringIO()
+        with redirect_stderr(stderr), self.assertRaises(SystemExit) as ctx:
+            parse_args(["--hpo-chart", "--kind-bin=/bin/kind"])
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertIn("--allow-preview-profile", stderr.getvalue())
+        self.assertIn("--hpo-chart", stderr.getvalue())
+
+        base = ["--hpo-chart", "--allow-preview-profile", "--kind-bin=/bin/kind"]
+        with self.assertLogs("xmc_e2e_runner", level="WARNING"):
+            cfg = parse_args([*base, "--workspace-root=/my/ws"])
+            custom = parse_args([*base, "--test-script=custom_ui.py"])
+        self.assertTrue(cfg.hpo_chart and cfg.allow_preview_profile)
+        self.assertFalse(cfg.hpo)
+        self.assertTrue(cfg.hpo_enabled)
+        self.assertIs(cfg.tier, E2ETier.WORKLOAD)
+        self.assertEqual(
+            cfg.test_script,
+            os.path.join("/my/ws", "test", "e2e", "test_hpo_chart_e2e.py"),
+        )
+        self.assertEqual(custom.test_script, "custom_ui.py")
+        self.assertTrue(custom.hpo_chart)
+        self.assertIs(custom.tier, E2ETier.WORKLOAD)
+
+    @patch.dict(os.environ, {}, clear=True)
+    def test_parse_args_default_keeps_hpo_chart_disabled(self) -> None:
+        cfg = parse_args(["--kind-bin=/bin/kind"])
+        self.assertFalse(cfg.hpo)
+        self.assertFalse(cfg.hpo_chart)
+        self.assertFalse(cfg.hpo_enabled)
+        self.assertIs(cfg.tier, E2ETier.UI)
+        self.assertIsNone(cfg.test_script)
+
+    def test_hpo_and_hpo_chart_are_mutually_exclusive(self) -> None:
+        stderr = io.StringIO()
+        with redirect_stderr(stderr), self.assertRaises(SystemExit) as ctx:
+            parse_args(["--hpo", "--hpo-chart", "--allow-preview-profile", "--kind-bin=/bin/kind"])
+        self.assertEqual(ctx.exception.code, 2)
+
+        with self.assertRaisesRegex(ValueError, "--hpo and --hpo-chart"):
+            E2EConfig("p", "i", "c", "kind", "/ws", "/s", hpo=True, hpo_chart=True)
 
     def test_validate_preview_profile_access_and_profile_release_status(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -308,13 +354,22 @@ class TestParseArgs(unittest.TestCase):
             with open(pyaml, "w", encoding="utf-8") as f:
                 f.write("name: stable-2026b\nmeta:\n  status: stable\nstatus: preview\n")
             self.assertEqual(profile_release_status(tmp, "stable-2026b"), "preview")
-            blocked = E2EConfig("p", "i", "c", "kind", tmp, "/s", hpo=True)
-            with self.assertRaisesRegex(ValueError, "--allow-preview-profile"):
-                validate_preview_profile_access(blocked)
+            blocked_hpo = E2EConfig("p", "i", "c", "kind", tmp, "/s", hpo=True)
+            blocked_chart = E2EConfig("p", "i", "c", "kind", tmp, "/s", hpo_chart=True)
+            with self.assertRaisesRegex(ValueError, "--allow-preview-profile.*--hpo"):
+                validate_preview_profile_access(blocked_hpo)
+            with self.assertRaisesRegex(ValueError, "--allow-preview-profile.*--hpo-chart"):
+                validate_preview_profile_access(blocked_chart)
+            allowed_chart = E2EConfig(
+                "p", "i", "c", "kind", tmp, "/s", hpo_chart=True, allow_preview_profile=True
+            )
+            with self.assertLogs("xmc_e2e_runner", level="WARNING"):
+                validate_preview_profile_access(allowed_chart)
             with open(pyaml, "w", encoding="utf-8") as f:
                 f.write("name: stable-2026b\nstatus: stable\n")
             self.assertEqual(profile_release_status(tmp, "stable-2026b"), "stable")
-            validate_preview_profile_access(blocked)
+            validate_preview_profile_access(blocked_hpo)
+            validate_preview_profile_access(blocked_chart)
 
 
 if __name__ == "__main__":

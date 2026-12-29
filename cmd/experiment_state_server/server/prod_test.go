@@ -23,6 +23,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -30,6 +31,7 @@ import (
 	"xmanager_cloud/cmd/experiment_state_server/config"
 	authz "xmanager_cloud/internal/auth"
 	"xmanager_cloud/internal/storage"
+	"xmanager_cloud/internal/task_queue_redis/redisclient"
 	oauth "xmanager_cloud/pkg/auth/oauth2"
 )
 
@@ -224,7 +226,7 @@ func TestNewGRPCAuthorizer_Secretless(t *testing.T) {
 
 func TestStartBackgroundWorkers_StartsExpiredRowSweeper(t *testing.T) {
 	t.Parallel()
-	cleanups, err := startBackgroundWorkers(t.Context(), &config.Config{}, nil, &storage.MockStorage{})
+	cleanups, err := startBackgroundWorkers(t.Context(), &config.Config{}, nil, &storage.MockStorage{}, nil)
 	if err != nil {
 		t.Fatalf("startBackgroundWorkers() unexpected error: %v", err)
 	}
@@ -250,4 +252,66 @@ func TestProdServer_HealthCheckers(t *testing.T) {
 			t.Errorf("Storage() on nil ProdServer = %v, want nil", ps.Storage())
 		}
 	})
+}
+
+func TestStartBackgroundWorkers_StudyLivenessSweeper(t *testing.T) {
+	t.Parallel()
+
+	t.Run("nil publisher skips study sweeper", func(t *testing.T) {
+		t.Parallel()
+		cleanups, err := startBackgroundWorkers(t.Context(), &config.Config{}, nil, &storage.MockStorage{}, nil)
+		if err != nil {
+			t.Fatalf("startBackgroundWorkers(nil publisher) error = %v", err)
+		}
+		defer func() { _ = runCleanups(cleanups) }()
+		if len(cleanups) != 1 {
+			t.Errorf("cleanups len = %d, want 1 (retentionsweep only)", len(cleanups))
+		}
+	})
+
+	t.Run("non-nil publisher starts study sweeper", func(t *testing.T) {
+		t.Parallel()
+		pub, pubCleanup := initStudyReconcilePublisher(&config.Config{RedisAddr: "127.0.0.1:0"})
+		defer func() { _ = pubCleanup() }()
+		cleanups, err := startBackgroundWorkers(t.Context(), &config.Config{}, nil, &storage.MockStorage{}, pub)
+		if err != nil {
+			t.Fatalf("startBackgroundWorkers(with publisher) error = %v", err)
+		}
+		defer func() { _ = runCleanups(cleanups) }()
+		if len(cleanups) != 2 {
+			t.Errorf("cleanups len = %d, want 2 (retentionsweep + studysweep)", len(cleanups))
+		}
+	})
+
+	t.Run("invalid publisher rolls back earlier workers", func(t *testing.T) {
+		t.Parallel()
+		st := &rollbackTrackingStorage{
+			MockStorage: &storage.MockStorage{},
+			canceled:    make(chan struct{}),
+		}
+		cleanups, err := startBackgroundWorkers(t.Context(), &config.Config{}, nil, st, &redisclient.PublisherClient{})
+		if err == nil || !strings.Contains(err.Error(), "failed to start study liveness sweeper") {
+			t.Fatalf("startBackgroundWorkers(invalid publisher) error = %v, want error containing %q", err, "failed to start study liveness sweeper")
+		}
+		if cleanups != nil {
+			t.Errorf("startBackgroundWorkers(invalid publisher) cleanups = %v, want nil", cleanups)
+		}
+		select {
+		case <-st.canceled:
+		default:
+			t.Error("expected retentionsweep worker to be canceled and stopped during rollback")
+		}
+	})
+}
+
+type rollbackTrackingStorage struct {
+	*storage.MockStorage
+	once     sync.Once
+	canceled chan struct{}
+}
+
+func (s *rollbackTrackingStorage) DeleteExpiredRows(ctx context.Context, _ int) (int64, error) {
+	<-ctx.Done()
+	s.once.Do(func() { close(s.canceled) })
+	return 0, ctx.Err()
 }

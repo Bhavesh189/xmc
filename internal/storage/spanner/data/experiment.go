@@ -64,6 +64,11 @@ func ExperimentRowToProto(row *spanner.Row) (*pb.Experiment, error) {
 	if studyConfig != nil {
 		experiment.TypeConfig = &pb.Experiment_StudyConfig{StudyConfig: studyConfig}
 	}
+	studyResult, err := studyResultFromRow(row)
+	if err != nil {
+		return nil, err
+	}
+	experiment.StudyResult = studyResult
 
 	err = readNullTimestamps(row,
 		tsDest{"CreateTime", &experiment.CreateTime},
@@ -98,6 +103,21 @@ func studyConfigFromNullProto(column spanner.NullProtoMessage) (*pb.StudyConfig,
 	return studyConfig, nil
 }
 
+func studyResultFromRow(row *spanner.Row) (*pb.StudyResult, error) {
+	column := spanner.NullProtoMessage{ProtoMessageVal: &pb.StudyResult{}}
+	if err := row.ColumnByName("StudyResult", &column); err != nil {
+		return nil, fmt.Errorf("failed to read column StudyResult: %w", err)
+	}
+	if !column.Valid {
+		return nil, nil
+	}
+	val, ok := column.ProtoMessageVal.(*pb.StudyResult)
+	if !ok {
+		return nil, fmt.Errorf("column StudyResult holds %T, want *StudyResult", column.ProtoMessageVal)
+	}
+	return val, nil
+}
+
 // ExperimentProtoToInsertMutation creates a Spanner mutation to insert an Experiment.
 func ExperimentProtoToInsertMutation(exp *pb.Experiment) (*spanner.Mutation, error) {
 	xid, err := validator.ValidateExperimentName(exp.GetName())
@@ -129,6 +149,7 @@ func ExperimentProtoToInsertMutation(exp *pb.Experiment) (*spanner.Mutation, err
 			exp.ExperimentType,      // ExperimentType
 			exp.GetStudyConfig(),    // StudyConfig
 			exp.GetStatus().GetStudyFinalizationPending(), // StudyFinalizationPending
+			exp.GetStudyResult(),                          // StudyResult
 		},
 	), nil
 }
@@ -179,6 +200,7 @@ func ExperimentProtoToStatusUpdateMutation(exp *pb.Experiment) (*spanner.Mutatio
 			updateTime,            // UpdateTime
 			completeTime,          // CompleteTime
 			exp.GetStatus().GetStudyFinalizationPending(), // StudyFinalizationPending
+			exp.GetStudyResult(),                          // StudyResult
 		},
 	), nil
 }

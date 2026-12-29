@@ -104,11 +104,7 @@ func Load() Config {
 	logging.Info(ctx, "Loaded IAP HTTP Audience", "audience", cfg.HTTPAudience)
 
 	logging.Info(ctx, "Load IAP Issuer")
-	cfg.IAPIssuer = os.Getenv("IAP_EXPECTED_ISSUER")
-	if cfg.IAPIssuer == "" {
-		logging.Warn(ctx, "IAP_EXPECTED_ISSUER environment variable is not set or empty, using default issuer")
-		cfg.IAPIssuer = auth.DefaultIAPIssuer
-	}
+	cfg.IAPIssuer = auth.LoadIAPIssuer(ctx)
 	logging.Info(ctx, "Loaded IAP Issuer", "issuer", cfg.IAPIssuer)
 
 	logging.Info(ctx, "Load IAP GRPC Audience", "audience", cfg.GRPCAudience)

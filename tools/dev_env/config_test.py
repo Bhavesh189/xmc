@@ -21,6 +21,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from tools.common.tool_utils import resolve_bool_option, resolve_str_option
 from tools.dev_env import config
 
 
@@ -446,25 +447,30 @@ class LocalDevConfigDataClassTest(unittest.TestCase):
 
 
 class ResolveFlagsTest(unittest.TestCase):
-    """Test cases for flag resolution helpers."""
+    """Test cases for flag resolution helpers and kube_context."""
 
     def test_resolve_str_flag_precedence(self) -> None:
         """Verifies string resolution precedence: CLI > Env > YAML > Default."""
-        self.assertEqual(config._resolve_str_flag("cli", "env", "yaml", "def"), "cli")
-        self.assertEqual(config._resolve_str_flag(None, "env", "yaml", "def"), "env")
-        self.assertEqual(config._resolve_str_flag("", "env", "yaml", "def"), "env")
-        self.assertEqual(config._resolve_str_flag("  ", "env", "yaml", "def"), "env")
-        self.assertEqual(config._resolve_str_flag(None, None, "yaml", "def"), "yaml")
-        self.assertEqual(config._resolve_str_flag(None, "", "yaml", "def"), "yaml")
-        self.assertEqual(config._resolve_str_flag(None, None, None, "def"), "def")
-        self.assertEqual(config._resolve_str_flag(None, None, "", "def"), "def")
+        self.assertEqual(resolve_str_option("cli", "env", "yaml", default="def"), "cli")
+        self.assertEqual(resolve_str_option(None, "env", "yaml", default="def"), "env")
+        self.assertEqual(resolve_str_option("", "env", "yaml", default="def"), "env")
+        self.assertEqual(resolve_str_option("  ", "env", "yaml", default="def"), "env")
+        self.assertEqual(resolve_str_option(None, None, "yaml", default="def"), "yaml")
+        self.assertEqual(resolve_str_option(None, "", "yaml", default="def"), "yaml")
+        self.assertEqual(resolve_str_option(None, None, None, default="def"), "def")
+        self.assertEqual(resolve_str_option(None, None, "", default="def"), "def")
 
     def test_resolve_bool_flag_precedence(self) -> None:
         """Verifies bool resolution precedence: CLI > Env > YAML > Default."""
-        self.assertTrue(config._resolve_bool_flag(True, False, False, False))
-        self.assertFalse(config._resolve_bool_flag(None, False, True, True))
-        self.assertTrue(config._resolve_bool_flag(None, None, True, False))
-        self.assertTrue(config._resolve_bool_flag(None, None, None, True))
+        self.assertTrue(resolve_bool_option(True, False, False, default=False))
+        self.assertFalse(resolve_bool_option(None, False, True, default=True))
+        self.assertTrue(resolve_bool_option(None, None, True, default=False))
+        self.assertTrue(resolve_bool_option(None, None, None, default=True))
+
+    def test_local_dev_config_kube_context(self) -> None:
+        """Verifies LocalDevConfig.kube_context derives kind-<cluster_name>."""
+        cfg = config.LocalDevConfig(project_id="test-proj", cluster_name="my-dev")
+        self.assertEqual(cfg.kube_context, "kind-my-dev")
 
 
 if __name__ == "__main__":

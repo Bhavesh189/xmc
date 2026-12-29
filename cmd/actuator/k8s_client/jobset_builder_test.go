@@ -152,6 +152,7 @@ func TestConstructJobSet(t *testing.T) {
 												envFieldRef(constants.XmcEnvVarNamespace, "metadata.namespace"),
 												envFieldRef(constants.XmcEnvVarQueueName, fmt.Sprintf("metadata.labels['%s']", kueueQueueLabel)),
 												envFieldRef(constants.XmcEnvVarExperimentID, fmt.Sprintf("metadata.labels['%s']", constants.ExperimentIDLabel)),
+												envFieldRef(constants.XmcEnvVarXID, fmt.Sprintf("metadata.labels['%s']", constants.ExperimentIDLabel)),
 												envFieldRef(constants.XmcEnvVarWorkUnitID, fmt.Sprintf("metadata.labels['%s']", constants.WorkUnitIDLabel)),
 												envFieldRef(constants.XmcEnvVarExecutionID, fmt.Sprintf("metadata.labels['%s']", constants.ExecutionIDLabel)),
 												envFieldRef(constants.XmcEnvVarAuthor, fmt.Sprintf("metadata.annotations['%s']", constants.AuthorAnnotation)),

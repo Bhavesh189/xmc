@@ -52,11 +52,3 @@ func (c *DashboardToolClient) CreateChart(ctx context.Context, req *pb.CreateCha
 	}
 	return c.client.CreateChart(ctx, req, opts...)
 }
-
-// GetChart issues a GetChart RPC to the xmc-dashboard-service.
-func (c *DashboardToolClient) GetChart(ctx context.Context, req *pb.GetChartRequest, opts ...grpc.CallOption) (*pb.Chart, error) {
-	if err := c.validateRequest(req == nil); err != nil {
-		return nil, err
-	}
-	return c.client.GetChart(ctx, req, opts...)
-}

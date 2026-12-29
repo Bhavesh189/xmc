@@ -18,7 +18,6 @@ package server
 import (
 	"context"
 	"fmt"
-	"sync"
 
 	apipb "xmanager_cloud/api/protos/experiment"
 	actuatortaskpb "xmanager_cloud/api/protos/task_queue"
@@ -69,7 +68,7 @@ type ExperimentHandler struct {
 	baseHandler
 	driftEvaluator          *experiment.DriftEvaluator
 	studyReconcilePublisher StudyReconcilePublisher
-	studyCharts             *studyChartProvisioner
+	hasDashboardObserver    bool
 	server                  apipb.ExperimentStateServiceServer
 }
 
@@ -92,11 +91,12 @@ type WorkUnitHandler struct {
 	server          apipb.ExperimentStateServiceServer
 }
 
-func newExperimentHandler(base baseHandler, publisher StudyReconcilePublisher, server apipb.ExperimentStateServiceServer) *ExperimentHandler {
+func newExperimentHandler(base baseHandler, publisher StudyReconcilePublisher, hasDashboardObserver bool, server apipb.ExperimentStateServiceServer) *ExperimentHandler {
 	return &ExperimentHandler{
 		baseHandler:             base,
 		driftEvaluator:          experiment.NewDriftEvaluator(base.storage),
 		studyReconcilePublisher: publisher,
+		hasDashboardObserver:    hasDashboardObserver,
 		server:                  server,
 	}
 }
@@ -133,9 +133,6 @@ type Params struct {
 	ArtifactObservers []ArtifactObserver
 	// StudyReconcilePublisher receives the initial reconcile tick of every created STUDY.
 	StudyReconcilePublisher StudyReconcilePublisher
-	// BackgroundTasks, when set, tracks post-commit study chart provisioning so shutdown can drain
-	// it; when nil, provisioning runs inline in CreateExperiment.
-	BackgroundTasks *sync.WaitGroup
 }
 
 // New creates a new instance of the Experiment State Server.
@@ -167,10 +164,9 @@ func New(p Params) (*Server, error) {
 	}
 
 	s := &Server{}
-	s.ExperimentHandler = newExperimentHandler(base, p.StudyReconcilePublisher, s)
-	s.WorkUnitHandler = newWorkUnitHandler(base, p.WorkUnitActuator, s)
 	s.ArtifactHandler = newArtifactHandler(base, p.ArtifactObservers...)
-	s.ExperimentHandler.studyCharts = newStudyChartProvisioner(s.ArtifactHandler, p.BackgroundTasks)
+	s.ExperimentHandler = newExperimentHandler(base, p.StudyReconcilePublisher, s.ArtifactHandler.hasDashboardObserver(), s)
+	s.WorkUnitHandler = newWorkUnitHandler(base, p.WorkUnitActuator, s)
 	s.StatusMessageHandler = newStatusMessageHandler(base)
 	return s, nil
 }

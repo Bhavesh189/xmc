@@ -15,9 +15,12 @@
 package config
 
 import (
+	"log/slog"
 	"os"
 	"strings"
 	"testing"
+
+	"xmanager_cloud/internal/auth"
 )
 
 func TestConfig_RegisterConfigs(t *testing.T) {
@@ -124,5 +127,22 @@ func TestValidate(t *testing.T) {
 				t.Errorf("validate() error = %q, want substring %q", err.Error(), tc.wantErrMsg)
 			}
 		})
+	}
+}
+
+func TestLoad_IAPIssuer(t *testing.T) {
+	origCfg, origLogger := cfg, slog.Default()
+	t.Cleanup(func() {
+		cfg = origCfg
+		slog.SetDefault(origLogger)
+	})
+
+	cfg = Config{RedisAddr: "redis:6379"}
+	t.Setenv("IAP_EXPECTED_HTTP_AUDIENCE", "http-aud")
+	t.Setenv("IAP_EXPECTED_GRPC_AUDIENCE", "grpc-aud")
+	t.Setenv(auth.EnvIAPExpectedIssuer, "https://iap.example.com")
+
+	if got := Load().IAPIssuer; got != "https://iap.example.com" {
+		t.Errorf("Load().IAPIssuer = %q, want %q", got, "https://iap.example.com")
 	}
 }

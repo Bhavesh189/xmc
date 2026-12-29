@@ -216,6 +216,8 @@ type MockStorage struct {
 	XidTxRepository             XidTxRepository
 
 	CreateArtifactErr  error
+	InsertArtifactErr  error
+	InsertedArtifacts  []*essmsgpb.Artifact
 	Artifact           *essmsgpb.Artifact
 	FetchArtifactErr   error
 	ListArtifactsResp  []*essmsgpb.Artifact
@@ -260,6 +262,11 @@ type MockStorage struct {
 	RecordStudyReconcileHeartbeatErr   error
 	RecordStudyReconcileHeartbeatCalls int
 	StudyLastReconcileTimes            map[int64]time.Time
+	ListStaleStudiesResp               []int64
+	ListStaleStudiesNextToken          string
+	ListStaleStudiesErr                error
+	ListStaleStudiesCalls              int
+	ListStaleStudiesFunc               func(ctx context.Context, cutoff time.Time, pageSize int, pageToken string) ([]int64, string, error)
 	UpdateWorkUnitErr                  error
 	UpdateWorkUnitRespOriginal         *essmsgpb.WorkUnit
 	UpdateWorkUnitRespReturned         *essmsgpb.WorkUnit
@@ -288,6 +295,8 @@ type MockStorage struct {
 	UpdateDashboardErr               error
 	DeleteDashboardErr               error
 	CreateChartErr                   error
+	InsertChartErr                   error
+	InsertedCharts                   []*dpb.Chart
 	Chart                            *dpb.Chart
 	GetChartErr                      error
 	ListChartsResp                   []*dpb.Chart
@@ -311,9 +320,10 @@ type MockStorage struct {
 	PausedTaskRepository   PausedTaskRepository
 	CLILoginCodeRepository CLILoginCodeRepository
 	ComponentRepository    ComponentRepository
-	// Transaction optionally overrides Transaction.XIDs, Transaction.StatusMessages,
-	// Transaction.StatusHistory, Transaction.PauseState, Transaction.PausedTasks, and
-	// Transaction.Components passed to RunInTransaction callbacks; other fields are ignored.
+	// Transaction optionally overrides Transaction.XIDs, Transaction.Operations,
+	// Transaction.StatusMessages, Transaction.StatusHistory, Transaction.PauseState,
+	// Transaction.PausedTasks, and Transaction.Components passed to RunInTransaction callbacks;
+	// other fields are ignored.
 	Transaction *Transaction
 }
 
@@ -374,6 +384,32 @@ func (s *MockStorage) FetchWorkUnit(ctx context.Context, xid int64, wid int64) (
 // FetchCurrentWorkUnitExecution mocks current work unit execution fetching.
 func (s *MockStorage) FetchCurrentWorkUnitExecution(ctx context.Context, xid int64, wid int64) (*essmsgpb.WorkUnitExecution, error) {
 	return s.WorkUnitExecution, s.FetchCurrentWorkUnitExecutionErr
+}
+
+// InsertArtifact mocks transactional artifact insertion and records every inserted copy.
+func (s *MockStorage) InsertArtifact(_ context.Context, artifact *essmsgpb.Artifact) error {
+	if s.InsertArtifactErr != nil {
+		return s.InsertArtifactErr
+	}
+	if artifact != nil {
+		cloned := proto.Clone(artifact).(*essmsgpb.Artifact)
+		s.InsertedArtifacts = append(s.InsertedArtifacts, cloned)
+		s.Artifact = cloned
+	}
+	return nil
+}
+
+// InsertChart mocks transactional chart insertion and records every inserted copy.
+func (s *MockStorage) InsertChart(_ context.Context, chart *dpb.Chart) error {
+	if s.InsertChartErr != nil {
+		return s.InsertChartErr
+	}
+	if chart != nil {
+		cloned := proto.Clone(chart).(*dpb.Chart)
+		s.InsertedCharts = append(s.InsertedCharts, cloned)
+		s.Chart = cloned
+	}
+	return nil
 }
 
 // CreateArtifact mocks artifact creation.
@@ -478,6 +514,22 @@ func (s *MockStorage) AddWorkUnitOperation(ctx context.Context, xid int64, wid i
 	}, nil
 }
 
+// AddWorkUnitOperations mocks adding a batch of work unit operations within a transaction.
+func (s *MockStorage) AddWorkUnitOperations(ctx context.Context, inputs []WorkUnitOperationInput) ([]*lropb.Operation, error) {
+	if len(inputs) == 0 {
+		return nil, nil
+	}
+	ops := make([]*lropb.Operation, len(inputs))
+	for i, input := range inputs {
+		op, err := s.AddWorkUnitOperation(ctx, input.XID, input.WID, input.Metadata)
+		if err != nil {
+			return nil, err
+		}
+		ops[i] = op
+	}
+	return ops, nil
+}
+
 // FetchUpdatingWorkUnits mocks fetching a batch of work units for update within a transaction.
 // Like real storage, it reads earlier writes: the base work unit is WorkUnit, or the last
 // InsertedWorkUnit when WorkUnit is unset, and its current execution is the last one written for
@@ -533,7 +585,10 @@ func (s *MockStorage) RunInTransaction(ctx context.Context, fn func(ctx context.
 	tx := &Transaction{
 		WorkUnits:      s,
 		Experiments:    s,
+		Artifacts:      s,
+		Charts:         s,
 		XIDs:           xidsTx,
+		Operations:     s,
 		StatusMessages: statusMsgTx,
 		StatusHistory:  statusHistTx,
 		PauseState:     pauseStateTx,
@@ -565,8 +620,17 @@ func applyTransactionOverrides(tx, overrides *Transaction) {
 	if overrides == nil {
 		return
 	}
+	if overrides.Artifacts != nil {
+		tx.Artifacts = overrides.Artifacts
+	}
+	if overrides.Charts != nil {
+		tx.Charts = overrides.Charts
+	}
 	if overrides.XIDs != nil {
 		tx.XIDs = overrides.XIDs
+	}
+	if overrides.Operations != nil {
+		tx.Operations = overrides.Operations
 	}
 	if overrides.StatusMessages != nil {
 		tx.StatusMessages = overrides.StatusMessages
@@ -708,6 +772,18 @@ func (s *MockStorage) RecordStudyReconcileHeartbeat(_ context.Context, xid int64
 		s.StudyLastReconcileTimes[xid] = ts
 	}
 	return nil
+}
+
+// ListStaleStudies mocks listing stale study XIDs.
+func (s *MockStorage) ListStaleStudies(ctx context.Context, cutoff time.Time, pageSize int, pageToken string) ([]int64, string, error) {
+	s.ListStaleStudiesCalls++
+	if s.ListStaleStudiesFunc != nil {
+		return s.ListStaleStudiesFunc(ctx, cutoff, pageSize, pageToken)
+	}
+	if s.ListStaleStudiesErr != nil {
+		return nil, "", s.ListStaleStudiesErr
+	}
+	return s.ListStaleStudiesResp, s.ListStaleStudiesNextToken, nil
 }
 
 // UpdateWorkUnit mocks updating a work unit.

@@ -202,6 +202,14 @@ class ControllerInstallerTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Failed to resolve bazel-bin"):
             self.installer._resolve_manifest("jobset_manifests")
 
+    def test_for_cluster_sets_context_and_workspace_root(self) -> None:
+        """for_cluster constructs an installer without requiring an E2EConfig."""
+        installer = ControllerInstaller.for_cluster("dev-kind", self.tmp_dir.name)
+
+        self.assertEqual(installer.context, "kind-dev-kind")
+        self.assertEqual(installer.cfg.cluster_name, "dev-kind")
+        self.assertEqual(installer.cfg.workspace_root, self.tmp_dir.name)
+
 
 if __name__ == "__main__":
     unittest.main()

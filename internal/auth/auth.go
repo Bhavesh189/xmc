@@ -42,22 +42,6 @@ const (
 	Reader
 )
 
-// DefaultIAPIssuer is the default IAP issuer.
-const DefaultIAPIssuer = "https://cloud.google.com/iap"
-
-// ResolveIAPIssuer returns configured when non-empty, otherwise oidcIssuer when non-empty, and
-// finally DefaultIAPIssuer. Services that derive a JWKS URL from OIDC_ISSUER_URL use this so the
-// expected issuer matches that OIDC provider when IAP_EXPECTED_ISSUER is unset.
-func ResolveIAPIssuer(configured, oidcIssuer string) string {
-	if configured != "" {
-		return configured
-	}
-	if oidcIssuer != "" {
-		return oidcIssuer
-	}
-	return DefaultIAPIssuer
-}
-
 // AuthorizerInterface defines the methods for an authorizer.
 type AuthorizerInterface interface {
 	// AuthenticateUserFromContext returns the user's email address and their identity service ID

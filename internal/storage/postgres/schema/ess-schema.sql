@@ -42,6 +42,7 @@ CREATE TABLE Experiments (
   StudyConfig BYTEA, -- Experiment.study_config (cloud.xmanager.v1.StudyConfig). NULL unless the experiment is a STUDY.
   StudyFinalizationPending BOOLEAN NOT NULL DEFAULT FALSE, -- ExperimentStatus.study_finalization_pending; legacy rows default to FALSE.
   LastReconcileTime TIMESTAMPTZ, -- Storage-only heartbeat timestamp of the latest healthy reconcile tick for a STUDY experiment.
+  StudyResult BYTEA, -- Experiment.study_result (cloud.xmanager.v1.StudyResult). NULL until study finalization writes an outcome.
   PRIMARY KEY (Xid)
 );
 

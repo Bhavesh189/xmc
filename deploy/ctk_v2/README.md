@@ -24,6 +24,7 @@ Open `deploy/ctk_v2/xmanager-cloud-deployment.yaml` and configure the deployment
 *   **`reader_service_accounts`**: Optional list of additional custom GCP service account emails (default: `[]`, e.g. dedicated node service accounts for external MultiKueue worker clusters) granted repository-scoped `roles/artifactregistry.reader` on the `image_registry` Artifact Registry repository. Host cluster node pools use the blueprint-managed `xmc-np-sa` service account automatically.
 *   **`region`**: The GCP region for GKE compute node pools, Spanner, and networking assets (e.g., `us-west1`).
 *   **`environment`**: An environment suffix tag used in resource names (e.g., `xmcv2`).
+*   **`helm_release_name`**: Optional main XMC Helm release (`deploy/helm`) name for `xmc_app_helm` (default: `xmc-$(vars.deployment_name)-$(vars.environment)`). Keeping the default preserves zero-downtime in-place upgrades for existing deployments; new deployments may opt into a shorter name (such as `xmc-<environment>`). See the release-naming note under Step 2 below before changing it on an existing cluster.
 *   **`domain_name`**: The base DNS domain name for the API endpoints (e.g., `example.com`). For details on why a domain is required and how to configure free Google-managed domains, see [Domain Configuration in INSTALL.md](../../INSTALL.md#3-dns-and-domain-name-configuration).
 
 ### App-level Authentication Configuration
@@ -212,6 +213,20 @@ Type `a` and press Enter to approve the rollout of each group when prompted by t
 > **Host Cluster Kueue Framework Integrations (`kueue-values.yaml`)**:
 > - `install_kueue` passes [`kueue-values.yaml`](kueue-values.yaml) to the upstream Kueue `0.18.2` Helm chart so `integrations.frameworks` is restricted to `["batch/job", "jobset.x-k8s.io/jobset"]`. This prevents `MultiKueueCluster` `ClientConnectionFailed` errors when worker clusters do not install optional ML CRDs (such as Kubeflow or Ray).
 > - Existing deployments upgraded only via `gke-upgrade` (`--only xmc_app`) keep their prior `kueue-manager-config` ConfigMap until `kubernetes_prereqs` is re-applied via `gcluster deploy` (or `helm upgrade kueue oci://registry.k8s.io/kueue/charts/kueue --version 0.18.2 -n kueue-system -f deploy/ctk_v2/kueue-values.yaml`).
+
+### Upgrading Existing Deployments: Helm Release Naming & Pre-existing Clusters
+
+*   **Main XMC Helm Release Naming (`helm_release_name`)**: `xmc_app_helm` defaults to `release_name: xmc-$(vars.deployment_name)-$(vars.environment)` (via `vars.helm_release_name`) so existing deployments upgrade in place without replacing the release, while new deployments may opt into a shorter name (e.g., `helm_release_name: "xmc-<environment>"`). Because Terraform's `helm_release.name` is `ForceNew`, **do not change `helm_release_name` on an existing deployment during a routine upgrade**:
+    *   **Data-loss warning**: `gcluster deploy --only xmc_app` uninstalls the old release and installs the new release in a single apply. Because the main XMC Helm chart (`deploy/helm`) owns the `cpu-queue`, `gpu-queue`, and `tpu-queue` namespaces without `helm.sh/resource-policy: keep`, uninstalling the old release deletes those namespaces and **every experiment running in them**. Drain active experiments during a maintenance window first.
+    *   **Required order (annotate before applying)**: Because there is no pause between uninstall and reinstall during `gcluster deploy --only xmc_app`, reassign `meta.helm.sh/release-name` on the kept resources **before** running `gcluster deploy --only xmc_app` (omitting `secret/xmc-bootstrap-tls`, which the chart skips when it already exists; see [CRD lifecycle](../../cmd/xmc_bridge/README.md#crd-lifecycle)):
+        ```bash
+        kubectl annotate --overwrite \
+          crd/components.xmc.dev \
+          validatingadmissionpolicy/component-deletion-protection \
+          validatingadmissionpolicybinding/component-deletion-protection-binding \
+          meta.helm.sh/release-name=<new_release_name>
+        ```
+*   **Pre-existing GKE / Autopilot Clusters (Workload Identity Bindings)**: All `xmc_wi_binding_*` modules (including `xmc_wi_binding_rod` for `rod-data-provider-service-account`) live in the `compute` group alongside `compute_cluster` and `compute_pool`. When deploying onto a pre-existing GKE or GKE Autopilot cluster (skipping `compute`) or upgrading a legacy cluster via `--only xmc_app`, ensure every annotated Kubernetes ServiceAccount has its `roles/iam.workloadIdentityUser` IAM binding applied (missing `rod-data-provider-service-account` causes Cloud Spanner `403 PermissionDenied` errors); see [Approach 3 (Bind Workload Identity) in INSTALL.md](../../INSTALL.md#approach-3-terraform-and-helm-directly-hands-on) for the full list and `gcloud` binding commands.
 
 ### MultiKueue Host Flavor Mirroring & Worker Dispatch
 

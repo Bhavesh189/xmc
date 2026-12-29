@@ -300,6 +300,13 @@ func TestStudyFinalizationPending_RoundTripAndUpdateStatus(t *testing.T) {
 	}
 
 	got.Status.StudyFinalizationPending = false
+	wantResult := &essmsgpb.StudyResult{
+		Outcome: essmsgpb.StudyResult_BEST_TRIAL_FOUND,
+		BestTrial: &essmsgpb.StudyResult_BestTrial{
+			WorkUnit: "experiments/401/workUnits/1", TrialId: "1", ObjectiveValue: 0.88, Step: 12,
+		},
+	}
+	got.StudyResult = wantResult
 	if err := storageClient.RunInTransaction(ctx, func(ctx context.Context, tx *storage.Transaction) error {
 		return tx.Experiments.UpdateExperimentStatus(ctx, got)
 	}); err != nil {
@@ -311,5 +318,11 @@ func TestStudyFinalizationPending_RoundTripAndUpdateStatus(t *testing.T) {
 	}
 	if cleared.GetStatus().GetStudyFinalizationPending() {
 		t.Errorf("StudyFinalizationPending after UpdateExperimentStatus(false) = true, want false")
+	}
+	if diff := cmp.Diff(wantResult, cleared.GetStudyResult(), protocmp.Transform()); diff != "" {
+		t.Errorf("FetchExperiment(%d).StudyResult mismatch (-want +got):\n%s", studyXID, diff)
+	}
+	if legacy.GetStudyResult() != nil {
+		t.Errorf("legacy FetchExperiment(400).StudyResult = %v, want nil", legacy.GetStudyResult())
 	}
 }

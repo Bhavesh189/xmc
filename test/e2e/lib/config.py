@@ -26,6 +26,15 @@ import tempfile
 import time
 import uuid
 
+from tools.common.tool_utils import (
+    PROFILE_STATUS_PREVIEW,
+    PROFILE_STATUS_STABLE,
+    add_allow_preview_profile_flag,
+    kube_context_for_cluster,
+    read_profile_release_status,
+    resolve_str_option,
+)
+
 logger = logging.getLogger("xmc_e2e_runner")
 
 # Centralized Default Test Credentials and User Personas
@@ -38,10 +47,10 @@ DEFAULT_UNAUTHORIZED_PASSWORD = "password123"
 DEFAULT_STUDY_CONTROLLER_USER = "study-controller@xmc.local"
 DEFAULT_STUDY_CONTROLLER_PASSWORD = "password123"
 
-# HPO opt-in preview profile and default test script path
+# HPO opt-in preview profile and default test script paths
 HPO_PREVIEW_PROFILE = "stable-2026b"
 DEFAULT_HPO_TEST_SCRIPT_REL = os.path.join("test", "e2e", "test_hpo_e2e.py")
-_PROFILE_STATUS_PREVIEW = "preview"
+DEFAULT_HPO_CHART_TEST_SCRIPT_REL = os.path.join("test", "e2e", "test_hpo_chart_e2e.py")
 
 # Developer / Admin alias
 DEFAULT_DEV_EMAIL = DEFAULT_ADMIN_USER
@@ -160,6 +169,7 @@ class E2EConfig:
     xid_db: str = ""
     temp_dir: str = ""
     hpo: bool = False
+    hpo_chart: bool = False
     allow_preview_profile: bool = False
 
     def __post_init__(self) -> None:
@@ -167,10 +177,17 @@ class E2EConfig:
             self.tier = E2ETier(self.tier)
         if isinstance(self.db_backend, str):
             self.db_backend = DatabaseBackend(self.db_backend)
-        if self.hpo:
+        if self.hpo and self.hpo_chart:
+            raise ValueError("Cannot enable both --hpo and --hpo-chart simultaneously.")
+        if self.hpo_enabled:
             self.tier = E2ETier.WORKLOAD
             if not self.test_script:
-                self.test_script = os.path.join(self.workspace_root, DEFAULT_HPO_TEST_SCRIPT_REL)
+                default_script_rel = (
+                    DEFAULT_HPO_CHART_TEST_SCRIPT_REL
+                    if self.hpo_chart
+                    else DEFAULT_HPO_TEST_SCRIPT_REL
+                )
+                self.test_script = os.path.join(self.workspace_root, default_script_rel)
         ts = int(time.time())  # noqa: TID251
         suffix = uuid.uuid4().hex[:6]
         if not self.ess_db:
@@ -190,7 +207,12 @@ class E2EConfig:
 
     @property
     def kube_context(self) -> str:
-        return f"kind-{self.cluster_name}"
+        return kube_context_for_cluster(self.cluster_name)
+
+    @property
+    def hpo_enabled(self) -> bool:
+        """Returns whether any opt-in HPO scenario (``--hpo`` or ``--hpo-chart``) is active."""
+        return self.hpo or self.hpo_chart
 
     @property
     def venv_dependencies(self) -> list[str]:
@@ -203,27 +225,27 @@ def profile_release_status(workspace_root: str, profile: str = HPO_PREVIEW_PROFI
     """Reads the release ``status`` from ``deploy/profiles/<profile>/profile.yaml``."""
     profile_yaml = os.path.join(workspace_root, "deploy", "profiles", profile, "profile.yaml")
     if not os.path.isfile(profile_yaml):
-        return _PROFILE_STATUS_PREVIEW if profile == HPO_PREVIEW_PROFILE else "stable"
-    with open(profile_yaml, encoding="utf-8") as handle:
-        for raw_line in handle:
-            line = raw_line.split("#", 1)[0].rstrip()
-            if line.startswith("status:"):
-                return line.split(":", 1)[1].strip().strip("\"'") or "stable"
-    return "stable"
+        return PROFILE_STATUS_PREVIEW if profile == HPO_PREVIEW_PROFILE else PROFILE_STATUS_STABLE
+    return read_profile_release_status(profile_yaml)
 
 
 def check_preview_profile_opt_in(
-    *, hpo: bool, allow_preview_profile: bool, workspace_root: str
+    *,
+    hpo: bool = False,
+    hpo_chart: bool = False,
+    allow_preview_profile: bool,
+    workspace_root: str,
 ) -> None:
     """Refuses preview profile ``stable-2026b`` without ``--allow-preview-profile``."""
     status = profile_release_status(workspace_root, HPO_PREVIEW_PROFILE)
-    if not hpo or status != _PROFILE_STATUS_PREVIEW:
+    if not (hpo or hpo_chart) or status != PROFILE_STATUS_PREVIEW:
         return
     caveat = "it is not released and may change incompatibly before release"
     if not allow_preview_profile:
+        flag = "--hpo-chart" if hpo_chart else "--hpo"
         raise ValueError(
             f"Refusing to deploy preview profile {HPO_PREVIEW_PROFILE}: {caveat}. "
-            "Pass --allow-preview-profile with --hpo to proceed."
+            f"Pass --allow-preview-profile with {flag} to proceed."
         )
     logger.warning("Deploying preview profile (%s); %s.", HPO_PREVIEW_PROFILE, caveat)
 
@@ -232,17 +254,9 @@ def validate_preview_profile_access(config: E2EConfig) -> None:
     """Validates preview profile opt-in for an ``E2EConfig`` instance."""
     check_preview_profile_opt_in(
         hpo=config.hpo,
+        hpo_chart=config.hpo_chart,
         allow_preview_profile=config.allow_preview_profile,
         workspace_root=config.workspace_root,
-    )
-
-
-def add_allow_preview_profile_flag(parser: argparse.ArgumentParser) -> None:
-    """Adds ``--allow-preview-profile`` matching ``tools/common/tool_utils.py``."""
-    parser.add_argument(
-        "--allow-preview-profile",
-        action="store_true",
-        help="Allow deploying a preview component profile (profile.yaml status: preview).",
     )
 
 
@@ -253,17 +267,19 @@ def parse_args(args: list[str] | None = None) -> E2EConfig:
     )
     parser.add_argument(
         "--project-id",
-        default=os.environ.get(
-            "GCP_E2E_PROJECT_ID",
-            os.environ.get("GCP_PROJECT_ID", "xmc-project"),
+        default=resolve_str_option(
+            os.environ.get("GCP_E2E_PROJECT_ID"),
+            os.environ.get("GCP_PROJECT_ID"),
+            default="xmc-project",
         ),
         help="GCP Project ID hosting Spanner instance (default: $GCP_E2E_PROJECT_ID or xmc-project)",
     )
     parser.add_argument(
         "--spanner-instance",
-        default=os.environ.get(
-            "GCP_E2E_SPANNER_INSTANCE",
-            os.environ.get("SPANNER_INSTANCE", "xmc-e2e"),
+        default=resolve_str_option(
+            os.environ.get("GCP_E2E_SPANNER_INSTANCE"),
+            os.environ.get("SPANNER_INSTANCE"),
+            default="xmc-e2e",
         ),
         help="Spanner instance name (default: $GCP_E2E_SPANNER_INSTANCE or xmc-e2e)",
     )
@@ -325,12 +341,22 @@ def parse_args(args: list[str] | None = None) -> E2EConfig:
         default=os.environ.get("XMC_E2E_DB_BACKEND", DatabaseBackend.SPANNER.value),
         help="Database backend for the XMC stack ('spanner' or 'postgres', default: spanner)",
     )
-    parser.add_argument(
+    hpo_group = parser.add_mutually_exclusive_group()
+    hpo_group.add_argument(
         "--hpo",
         action="store_true",
         help=(
             "Enable opt-in HPO KinD scenario mode (deploys stable-2026b, Vizier fixture, "
             "ClickHouse, and study-controller; selects workload tier and test_hpo_e2e.py)"
+        ),
+    )
+    hpo_group.add_argument(
+        "--hpo-chart",
+        action="store_true",
+        help=(
+            "Enable opt-in seeded HPO parallel-coordinates chart KinD scenario mode "
+            "(deploys stable-2026b with ClickHouse; selects workload tier and "
+            "test_hpo_chart_e2e.py unless --test-script is set)"
         ),
     )
     add_allow_preview_profile_flag(parser)
@@ -339,6 +365,7 @@ def parse_args(args: list[str] | None = None) -> E2EConfig:
     try:
         check_preview_profile_opt_in(
             hpo=parsed.hpo,
+            hpo_chart=parsed.hpo_chart,
             allow_preview_profile=parsed.allow_preview_profile,
             workspace_root=parsed.workspace_root,
         )
@@ -358,5 +385,6 @@ def parse_args(args: list[str] | None = None) -> E2EConfig:
         tier=E2ETier(parsed.tier),
         db_backend=DatabaseBackend(parsed.db_backend),
         hpo=parsed.hpo,
+        hpo_chart=parsed.hpo_chart,
         allow_preview_profile=parsed.allow_preview_profile,
     )

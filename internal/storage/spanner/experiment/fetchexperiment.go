@@ -62,7 +62,8 @@ func (r *Repository) FetchExperimentTransaction(ctx context.Context, xid int64, 
 		return nil, fmt.Errorf("failed to convert Experiment row to proto: %w", err)
 	}
 
-	logging.Info(ctx, "Fetched experiment from storage", "experiment", exp)
+	logging.Info(ctx, "Fetched experiment from storage", "name", exp.GetName())
+	logging.Debug(ctx, "Fetched experiment payload from storage", "name", exp.GetName(), "experiment", exp)
 
 	return exp, nil
 }

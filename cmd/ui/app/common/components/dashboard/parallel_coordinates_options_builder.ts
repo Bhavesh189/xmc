@@ -28,29 +28,34 @@ import {
   VIRIDIS_COLOR_STOPS,
   XmcChartThemeConfig,
 } from './echarts_theme';
+import {
+  buildHighlightSeries,
+  buildParallelTooltipOption,
+  ParallelCoordinatesRenderState,
+  ParallelDataItem,
+  ParallelValue,
+  partitionParallelItems,
+} from './parallel_coordinates_interaction';
 
 export { VIRIDIS_COLOR_STOPS } from './echarts_theme';
 
 type ParallelAxisOption = Exclude<NonNullable<EChartsOption['parallelAxis']>, unknown[]>;
-type ParallelValue = string | number | null;
-interface NumericDomain {
+export interface NumericDomain {
   min: number;
   max: number;
   useReverseLog: boolean;
 }
+export const buildParallelAxisId = (dim: number): string => `parallel-axis-${dim}`;
 
-export function reverseLogForward(value: number, min: number, max: number): number {
-  if (!(min > 0 && max > min)) return 0;
-  return Math.log10(max / Math.min(max, Math.max(min, min + max - value)));
-}
-
-export function reverseLogInverse(u: number, min: number, max: number): number {
-  return min > 0 && max > min ? min + max - max * Math.pow(10, -u) : min;
-}
+export const reverseLogForward = (value: number, min: number, max: number): number =>
+  min > 0 && max > min ? Math.log10(max / Math.min(max, Math.max(min, min + max - value))) : 0;
+export const reverseLogInverse = (u: number, min: number, max: number): number =>
+  min > 0 && max > min ? min + max - max * Math.pow(10, -u) : min;
 
 export function buildParallelCoordinatesOption(
   data?: ParallelCoordinatesData,
   theme: XmcChartThemeConfig = DEFAULT_XMC_THEME_CONFIG,
+  state?: ParallelCoordinatesRenderState,
 ): EChartsOption {
   if (!data) {
     return getEmptyChartOption('No study parameters available');
@@ -67,14 +72,13 @@ export function buildParallelCoordinatesOption(
   if (obj && objBounds) {
     parallelAxes.push(buildObjectiveAxis(obj, axes.length, objBounds, hasMeasured, theme));
   }
-  return buildParallelChartConfig(data, axes, domains, parallelAxes, objBounds, hasMeasured, theme);
+  return buildChartConfig(data, axes, domains, parallelAxes, objBounds, hasMeasured, theme, state);
 }
 
-function hasFiniteObjective(t: RunTrajectory): boolean {
-  return t.objectiveValue != null && Number.isFinite(t.objectiveValue);
-}
+const hasFiniteObjective = (t: RunTrajectory): boolean =>
+  t.objectiveValue != null && Number.isFinite(t.objectiveValue);
 
-function buildParallelChartConfig(
+function buildChartConfig(
   data: ParallelCoordinatesData,
   axes: readonly ParallelAxis[],
   domains: ReadonlyArray<NumericDomain | undefined>,
@@ -82,28 +86,22 @@ function buildParallelChartConfig(
   objBounds: readonly [number, number] | undefined,
   hasMeasured: boolean,
   theme: XmcChartThemeConfig,
+  state?: ParallelCoordinatesRenderState,
 ): EChartsOption {
   const obj = data.objective;
   return {
     backgroundColor: theme.backgroundColor,
     textStyle: { fontFamily: theme.fontFamily },
     title: buildTitleOption(obj, theme),
+    tooltip: buildParallelTooltipOption(data, theme),
     parallel: { left: 48, right: obj ? 96 : 48, top: 84, bottom: 32 },
-    parallelAxis: parallelAxes,
-    visualMap: resolveVisualMap(obj, axes.length, objBounds, hasMeasured, theme),
-    series: buildParallelSeries(data.trajectories ?? [], axes, domains, obj),
+    parallelAxis: parallelAxes.map((ax, i) => ({ id: buildParallelAxisId(i), ...ax })),
+    visualMap:
+      obj && objBounds && hasMeasured
+        ? buildVisualMap(obj, axes.length, objBounds, theme)
+        : undefined,
+    series: buildParallelSeries(data.trajectories ?? [], axes, domains, obj, state),
   };
-}
-
-function resolveVisualMap(
-  obj: ParallelObjective | undefined,
-  dimension: number,
-  bounds: readonly [number, number] | undefined,
-  hasMeasured: boolean,
-  theme: XmcChartThemeConfig,
-): EChartsOption['visualMap'] {
-  if (!obj || !bounds || !hasMeasured) return undefined;
-  return buildVisualMap(obj, dimension, bounds, theme);
 }
 
 function buildTitleOption(
@@ -120,7 +118,7 @@ function buildTitleOption(
   };
 }
 
-function extractNumericDomain(axis: ParallelAxis): NumericDomain | undefined {
+export function extractNumericDomain(axis: ParallelAxis): NumericDomain | undefined {
   if (axis.categoricalValues != null) return undefined;
   const raw = resolveRawMinMax(axis) ?? { min: 0, max: 1 };
   return {
@@ -249,39 +247,48 @@ function buildVisualMap(
   };
 }
 
+const MEASURED_LINE = { width: 1.5, opacity: 0.75 };
+const UNMEASURED_LINE = { width: 1.2, opacity: 0.45, color: '#9aa0a6', type: 'dashed' as const };
+const parallelSeries = (
+  name: string,
+  lineStyle: ParallelSeriesOption['lineStyle'],
+  data: ParallelDataItem[],
+): ParallelSeriesOption => ({ id: name, name, type: 'parallel', z: 2, lineStyle, data });
+
 function buildParallelSeries(
   trajectories: readonly RunTrajectory[],
   axes: readonly ParallelAxis[],
   domains: ReadonlyArray<NumericDomain | undefined>,
   obj?: ParallelObjective,
+  state?: ParallelCoordinatesRenderState,
 ): ParallelSeriesOption[] {
-  const measured: ParallelValue[][] = [];
-  const unmeasured: ParallelValue[][] = [];
-  for (const t of trajectories) {
-    const row = axes.map((ax, i) => encodeAxisValue(t, ax, domains[i]));
-    const hasObjective = hasFiniteObjective(t);
-    if (obj) row.push(hasObjective ? t.objectiveValue! : null);
-    if (!obj || hasObjective) measured.push(row);
-    else unmeasured.push(row);
-  }
-  const series: ParallelSeriesOption[] = [
-    {
-      name: obj ? 'Measured trials' : 'Trials',
-      type: 'parallel',
-      lineStyle: { width: 1.5, opacity: 0.75 },
-      data: measured,
+  const { measured, unmeasured, dimmed, activeByWid } = partitionParallelItems(
+    trajectories,
+    (t) => {
+      const value = axes.map((ax, i) => encodeAxisValue(t, ax, domains[i]));
+      const hasObj = hasFiniteObjective(t);
+      if (obj) value.push(hasObj ? t.objectiveValue! : null);
+      return { value, hasObj };
     },
-  ];
-  if (unmeasured.length > 0) {
-    series.push({
-      name: 'Unmeasured trials',
-      type: 'parallel',
-      lineStyle: { width: 1.2, opacity: 0.45, color: '#9aa0a6', type: 'dashed' },
-      data: unmeasured,
-    });
-  }
-  return series;
+    !!obj,
+    state?.matchedWids,
+  );
+  const s = [parallelSeries(obj ? 'Measured trials' : 'Trials', MEASURED_LINE, measured)];
+  if (unmeasured.length) s.push(parallelSeries('Unmeasured trials', UNMEASURED_LINE, unmeasured));
+  if (dimmed.length) s.push(buildDimmedSeries(dimmed));
+  return [...s, ...buildHighlightSeries(activeByWid, state)];
 }
+const buildDimmedSeries = (data: ParallelDataItem[]): ParallelSeriesOption => ({
+  id: 'Filtered-out trials',
+  name: 'Filtered-out trials',
+  type: 'parallel',
+  silent: true,
+  z: 1,
+  activeOpacity: 0.12,
+  inactiveOpacity: 0.12,
+  lineStyle: { width: 1, opacity: 0.12, color: '#dadce0' },
+  data,
+});
 
 function encodeAxisValue(
   t: RunTrajectory,
@@ -320,7 +327,7 @@ function formatGoalLabel(goal: ObjectiveGoalType): string {
   return 'Goal: Unspecified';
 }
 
-function formatCompactNumber(value: number): string {
+export function formatCompactNumber(value: number): string {
   if (!Number.isFinite(value)) return '';
   return value === 0 ? '0' : Number(value.toPrecision(3)).toString();
 }

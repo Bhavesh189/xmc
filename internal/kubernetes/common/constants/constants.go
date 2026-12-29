@@ -84,6 +84,10 @@ const (
 	// experiment ID of the job.
 	XmcEnvVarExperimentID = "XMC_EXPERIMENT_ID"
 
+	// XmcEnvVarXID is an environment variable set for all XManager Cloud jobs. It mirrors
+	// XMC_EXPERIMENT_ID for the xmc metrics SDK and takes precedence over user-supplied values.
+	XmcEnvVarXID = "XMC_XID"
+
 	// XmcEnvVarWorkUnitID is an environment variable set for all XManager Cloud jobs. It is set to the
 	// work unit ID of the job.
 	XmcEnvVarWorkUnitID = "XMC_WORK_UNIT_ID"
@@ -154,6 +158,9 @@ const (
 	// RedisStudyReconcileStream is the name of the Redis stream carrying study reconcile ticks
 	// from the Experiment State Server to the Study Controller.
 	RedisStudyReconcileStream = "xmc-study-reconcile-stream"
+	// StudyReconcileLockKeyPrefix is the Redis key prefix for per-study reconcile lease locks
+	// shared by the Study Controller and the ESS study liveness sweeper.
+	StudyReconcileLockKeyPrefix = "xmc:study-reconcile-lock:"
 	// RedisStudyControllerGroup is the name of the Redis consumer group for Study Controller workers.
 	RedisStudyControllerGroup = "study-controller-group"
 	// RedisStudyReconcileDLQ is the name of the Redis dead-letter stream for study reconcile ticks.

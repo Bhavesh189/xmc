@@ -398,7 +398,7 @@ func TestClient_ListAndBatchCreateWorkUnits(t *testing.T) {
 		if _, err := (*Client)(nil).UpdateExperimentLaunchState(context.Background(), "experiments/42", spb.ExperimentStatus_COMPLETED); err == nil {
 			t.Fatal("(*Client)(nil).UpdateExperimentLaunchState() error = nil, want error")
 		}
-		if _, err := (*Client)(nil).CompleteStudyFinalization(context.Background(), "experiments/42"); err == nil {
+		if _, err := (*Client)(nil).CompleteStudyFinalization(context.Background(), "experiments/42", nil); err == nil {
 			t.Fatal("(*Client)(nil).CompleteStudyFinalization() error = nil, want error")
 		}
 		if err := (*Client)(nil).RecordStudyReconcileHeartbeat(context.Background(), "experiments/42"); err == nil {
@@ -435,17 +435,24 @@ func TestClient_ListAndBatchCreateWorkUnits(t *testing.T) {
 			t.Errorf("UpdateExperimentLaunchState resp mismatch (-want +got):\n%s", diff)
 		}
 
-		wantFinalReq := &spb.CompleteStudyFinalizationRequest{Name: "experiments/42"}
+		wantResult := &spb.StudyResult{
+			Outcome: spb.StudyResult_BEST_TRIAL_FOUND,
+			BestTrial: &spb.StudyResult_BestTrial{
+				WorkUnit: "experiments/42/workUnits/1", TrialId: "1", ObjectiveValue: 0.9, Step: 4,
+			},
+		}
+		wantFinalReq := &spb.CompleteStudyFinalizationRequest{Name: "experiments/42", StudyResult: wantResult}
 		wantFinalResp := &spb.Experiment{
 			Name: "experiments/42", ExperimentType: spb.Experiment_STUDY,
-			Status: &spb.ExperimentStatus{ActiveState: spb.ExperimentStatus_INACTIVE, LaunchState: spb.ExperimentStatus_COMPLETED},
+			Status:      &spb.ExperimentStatus{ActiveState: spb.ExperimentStatus_INACTIVE, LaunchState: spb.ExperimentStatus_COMPLETED},
+			StudyResult: wantResult,
 		}
 		var gotFinalReq *spb.CompleteStudyFinalizationRequest
 		fakeSrv.completeFinalFn = func(_ context.Context, req *spb.CompleteStudyFinalizationRequest) (*spb.Experiment, error) {
 			gotFinalReq = req
 			return wantFinalResp, nil
 		}
-		gotFinal, err := directClient.CompleteStudyFinalization(context.Background(), "experiments/42")
+		gotFinal, err := directClient.CompleteStudyFinalization(context.Background(), "experiments/42", wantResult)
 		if err != nil {
 			t.Fatalf("CompleteStudyFinalization() error = %v", err)
 		}
@@ -465,7 +472,7 @@ func TestClient_ListAndBatchCreateWorkUnits(t *testing.T) {
 		fakeSrv.completeFinalFn = func(context.Context, *spb.CompleteStudyFinalizationRequest) (*spb.Experiment, error) {
 			return nil, status.Error(codes.Unavailable, "ess transient")
 		}
-		if _, err := directClient.CompleteStudyFinalization(context.Background(), "experiments/42"); status.Code(err) != codes.Unavailable {
+		if _, err := directClient.CompleteStudyFinalization(context.Background(), "experiments/42", nil); status.Code(err) != codes.Unavailable {
 			t.Errorf("CompleteStudyFinalization() code = %v, want Unavailable", status.Code(err))
 		}
 

@@ -12,7 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import { ComponentHarness } from '@angular/cdk/testing';
+import { ComponentHarness, TestElement } from '@angular/cdk/testing';
+import { MatSelectHarness } from '@angular/material/select/testing';
 import { MatRowHarness, MatTableHarness } from '@angular/material/table/testing';
 
 import { ErrorBannerHarness } from 'app/common/components/error_banner/error_banner_harness';
@@ -35,6 +36,16 @@ export class ParallelCoordinatesDashboardHarness extends ComponentHarness {
   );
   private readonly _noDataCell = this.locatorForOptional('.no-trajectories-cell');
   private readonly _workUnitsTable = this.locatorForOptional(WorkUnitsTableHarness);
+  private readonly _trialCountBadge = this.locatorForOptional('[data-testid="trial-count-badge"]');
+  private readonly _brushChips = this.locatorForAll('[data-testid="active-brush-chip"]');
+  private readonly _clearAxisBtns = this.locatorForAll('[data-testid="clear-axis-brush-btn"]');
+  private readonly _clearAllBtn = this.locatorForOptional('[data-testid="clear-all-brushes-btn"]');
+  private readonly _objectiveSortBtn = this.locatorForOptional(
+    '[data-testid="objective-sort-btn"]',
+  );
+  private readonly _objectiveHeader = this.locatorForOptional('th.mat-column-objective');
+  private readonly _pageRange = this.locatorForOptional('[data-testid="page-range-label"]');
+  private readonly _pageSizeSelect = this.locatorForOptional(MatSelectHarness);
 
   async hasLoadingBar(): Promise<boolean> {
     return !!(await this._loadingBar());
@@ -96,5 +107,77 @@ export class ParallelCoordinatesDashboardHarness extends ComponentHarness {
       `[data-testid="trajectory-row"]:nth-of-type(${rowIndex + 1}) .work-unit-link`,
     )();
     return anchor ? anchor.getAttribute('href') : null;
+  }
+  async getTrialCountText(): Promise<string | null> {
+    const el = await this._trialCountBadge();
+    return el ? (await el.text()).trim() : null;
+  }
+  async getActiveBrushChipTexts(): Promise<string[]> {
+    const chips = await this._brushChips();
+    return Promise.all(chips.map(async (c) => (await c.text()).replace(/close$/, '').trim()));
+  }
+  async clickClearAxisBrush(index: number): Promise<void> {
+    await (await this._clearAxisBtns())[index]?.click();
+  }
+  async clickClearAllBrushes(): Promise<void> {
+    await (await this._clearAllBtn())?.click();
+  }
+  async getObjectiveAriaSort(): Promise<string | null> {
+    const th = await this._objectiveHeader();
+    return th ? th.getAttribute('aria-sort') : null;
+  }
+  async clickObjectiveSort(): Promise<void> {
+    await (await this._objectiveSortBtn())?.click();
+  }
+  async getPageRangeText(): Promise<string | null> {
+    const el = await this._pageRange();
+    return el ? (await el.text()).trim() : null;
+  }
+  async selectPageSize(size: number): Promise<void> {
+    const select = await this._pageSizeSelect();
+    if (!select) return;
+    await select.open();
+    await select.clickOptions({ text: String(size) });
+  }
+  async clickPageNav(testId: string): Promise<void> {
+    await (await this.locatorForOptional(`[data-testid="${testId}"]`)())?.click();
+  }
+  async isPageNavDisabled(testId: string): Promise<boolean> {
+    const btn = await this.locatorForOptional(`[data-testid="${testId}"]`)();
+    return btn ? btn.getProperty<boolean>('disabled') : false;
+  }
+
+  private async getRowEl(rowIndex: number): Promise<TestElement | null> {
+    const rows = await this.getRows();
+    return rows[rowIndex] ? rows[rowIndex].host() : null;
+  }
+  async dispatchRowEvent(
+    rowIndex: number,
+    event: string,
+    data?: Record<string, string>,
+  ): Promise<void> {
+    await (await this.getRowEl(rowIndex))?.dispatchEvent(event, data);
+  }
+  async clickRow(rowIndex: number): Promise<void> {
+    await (await this.getRowEl(rowIndex))?.click();
+  }
+  async getRowAttr(rowIndex: number, attr: string): Promise<string | null> {
+    return (await this.getRowEl(rowIndex))?.getAttribute(attr) ?? null;
+  }
+  async hasRowClass(rowIndex: number, className: string): Promise<boolean> {
+    return (await (await this.getRowEl(rowIndex))?.hasClass(className)) ?? false;
+  }
+  async clickPinButton(rowIndex: number): Promise<void> {
+    await (await this.locatorForAll('[data-testid="pin-row-btn"]')())[rowIndex]?.click();
+  }
+  async clickWidLink(rowIndex: number): Promise<void> {
+    await (
+      await this.locatorForAll('[data-testid="trajectory-row"] .work-unit-link')()
+    )[rowIndex]?.click();
+  }
+  async pressWidLinkKey(rowIndex: number, key: string): Promise<void> {
+    await (
+      await this.locatorForAll('[data-testid="trajectory-row"] .work-unit-link')()
+    )[rowIndex]?.dispatchEvent('keydown', { key });
   }
 }

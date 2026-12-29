@@ -393,6 +393,9 @@ func TestCreateExperiment_StudyConfig(t *testing.T) {
 	multiObjective := prototest.Modify(experimenttest.StudyConfig(), func(cfg *msgpb.StudyConfig) {
 		cfg.Metrics = append(cfg.Metrics, &msgpb.MetricSpec{MetricId: "loss", Goal: msgpb.MetricSpec_MINIMIZE})
 	})
+	invalidMetricID := prototest.Modify(experimenttest.StudyConfig(), func(cfg *msgpb.StudyConfig) {
+		cfg.Metrics[0].MetricId = "eval loss"
+	})
 	tests := []struct {
 		name        string
 		expType     msgpb.Experiment_ExperimentType
@@ -402,6 +405,7 @@ func TestCreateExperiment_StudyConfig(t *testing.T) {
 		{name: "study with config is persisted", expType: msgpb.Experiment_STUDY, studyConfig: experimenttest.StudyConfig(), wantCode: codes.OK},
 		{name: "study without config", expType: msgpb.Experiment_STUDY, wantCode: codes.InvalidArgument},
 		{name: "multi-objective study", expType: msgpb.Experiment_STUDY, studyConfig: multiObjective, wantCode: codes.InvalidArgument},
+		{name: "study with uningestible metric_id", expType: msgpb.Experiment_STUDY, studyConfig: invalidMetricID, wantCode: codes.InvalidArgument},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -582,6 +586,29 @@ func TestCreateExperiment_StudyLimits(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestCreateExperiment_StripsCallerStudyResult(t *testing.T) {
+	ctx := context.Background()
+	st := &storage.MockStorage{}
+	srv := newTestServer(t,
+		withAuthorizer(&mockAuthenticator{email: "test@example.com"}),
+		withConfig(&config.Config{DefaultExecutionEnvironment: "gke"}),
+		withXidClient(&mockXidClient{createXidEntryResp: &xidmsgpb.XidEntry{Name: proto.String("xids/42")}}),
+		withStorage(st),
+	)
+	got, err := srv.CreateExperiment(ctx, &msgpb.CreateExperimentRequest{
+		Experiment: &msgpb.Experiment{
+			Title:       "exp",
+			StudyResult: &msgpb.StudyResult{Outcome: msgpb.StudyResult_NO_ELIGIBLE_TRIAL},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateExperiment() failed: %v", err)
+	}
+	if got.GetStudyResult() != nil || st.Experiment.GetStudyResult() != nil {
+		t.Errorf("StudyResult was not stripped: returned=%v persisted=%v", got.GetStudyResult(), st.Experiment.GetStudyResult())
 	}
 }
 

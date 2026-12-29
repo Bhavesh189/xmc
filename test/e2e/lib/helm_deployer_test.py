@@ -18,10 +18,19 @@ import os
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch
+from pathlib import Path
+from unittest.mock import call, patch
 
 from test.e2e.lib.config import DatabaseBackend, E2EConfig, PostgresE2EConfig
-from test.e2e.lib.helm_deployer import HelmDeployer
+from test.e2e.lib.helm_deployer import (
+    HelmDeployer,
+    copy_helm_chart,
+    make_tree_writable,
+    patch_image_pull_policy,
+    restart_gateway_proxy,
+    run_helm_upgrade,
+    wait_for_deployment_rollouts,
+)
 
 
 class TestHelmDeployer(unittest.TestCase):
@@ -100,6 +109,51 @@ class TestHelmDeployer(unittest.TestCase):
         self.assertIn("gateway:\n  enabled: false\n  gke:\n    enabled: false", values)
         self.assertIn("vpa:\n  enabled: false", values)
         self.assertIn('certs:\n  validator:\n    existingSecret: "validation-secret"', values)
+        self.assertIn(
+            "queues:\n"
+            "  cpu:\n"
+            "    limits:\n"
+            "      defaultRequest:\n"
+            '        cpu: "50m"\n'
+            '        memory: "64Mi"',
+            values,
+        )
+        self.assertNotIn("metrics:\n  clickhouse:", values)
+        self.assertNotIn("clickhouse-secret", values)
+
+    def test_generate_values_file_uses_existing_clickhouse_secret_for_hpo_modes(self) -> None:
+        for mode_name, hpo, hpo_chart in (
+            ("hpo", True, False),
+            ("hpo_chart", False, True),
+        ):
+            with self.subTest(mode=mode_name):
+                hpo_cfg = E2EConfig(
+                    project_id="test-proj",
+                    spanner_instance="test-inst",
+                    cluster_name="test-cluster",
+                    kind_bin="kind",
+                    workspace_root="/workspace",
+                    screenshots_dir=self.screenshots_dir,
+                    temp_dir=self.tmp_dir.name,
+                    hpo=hpo,
+                    hpo_chart=hpo_chart,
+                )
+                hpo_deployer = HelmDeployer(hpo_cfg)
+                hpo_deployer._generate_values_file()
+
+                with open(hpo_deployer.values_file, encoding="utf-8") as f:
+                    values = f.read()
+
+                self.assertIn("dashboardServiceDeployment:\n  enabled: true", values)
+                self.assertIn(
+                    'dashboard_service_custom_image: "dashboard_service_image:latest"', values
+                )
+                self.assertIn("gateway:\n  enabled: false\n  gke:\n    enabled: false", values)
+                self.assertIn(
+                    'metrics:\n  clickhouse:\n    existingSecret: "clickhouse-secret"\n',
+                    values,
+                )
+                self.assertNotIn("metrics:\n  clickhouse:\n    password:", values)
 
     def test_generate_values_file_for_postgres(self) -> None:
         pg_cfg = E2EConfig(
@@ -421,6 +475,185 @@ class TestHelmDeployer(unittest.TestCase):
                 "-f",
                 self.deployer.values_file,
             ]
+        )
+
+
+class TestHelmDeployerFunctions(unittest.TestCase):
+    """Tests for shared module-level Helm preparation and deployment functions."""
+
+    def setUp(self) -> None:
+        self.tmp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp_dir.cleanup)
+        self.root = Path(self.tmp_dir.name)
+
+    def test_copy_helm_chart_replaces_existing_and_makes_writable(self) -> None:
+        src = self.root / "src_chart"
+        (src / "templates").mkdir(parents=True)
+        (src / "Chart.yaml").write_text("name: xmc\n", encoding="utf-8")
+        script = src / "hook.sh"
+        script.write_text("#!/bin/sh\n", encoding="utf-8")
+        script.chmod(0o555)
+        dst = self.root / "dst_chart"
+        dst.mkdir()
+        (dst / "stale.yaml").write_text("stale: true\n", encoding="utf-8")
+
+        result = copy_helm_chart(src, dst)
+
+        self.assertEqual(result, dst)
+        self.assertTrue((dst / "Chart.yaml").is_file())
+        self.assertFalse((dst / "stale.yaml").exists())
+        copied_mode = (dst / "hook.sh").stat().st_mode
+        self.assertTrue(copied_mode & 0o200, "Copied script should be owner-writable")
+        self.assertTrue(copied_mode & 0o100, "Copied script should preserve executable bit")
+        make_tree_writable(self.root / "missing_dir")
+
+    def test_copy_helm_chart_missing_source_raises(self) -> None:
+        with self.assertRaises(FileNotFoundError):
+            copy_helm_chart(self.root / "missing", self.root / "dst")
+
+    def test_patch_image_pull_policy_covers_yaml_yml_tpl_and_skips_corrupt(self) -> None:
+        chart = self.root / "chart"
+        (chart / "templates").mkdir(parents=True)
+        yaml_file = chart / "templates" / "a.yaml"
+        yml_file = chart / "templates" / "b.yml"
+        tpl_file = chart / "templates" / "_c.tpl"
+        txt_file = chart / "templates" / "notes.txt"
+        corrupt = chart / "templates" / "corrupt.yaml"
+
+        yaml_file.write_text("imagePullPolicy: Always\n", encoding="utf-8")
+        yml_file.write_text("imagePullPolicy: 'Always'\n", encoding="utf-8")
+        tpl_file.write_text('imagePullPolicy: "Always"\n', encoding="utf-8")
+        txt_file.write_text("imagePullPolicy: Always\n", encoding="utf-8")
+        corrupt.write_bytes(b"\x80\xff\xfe")
+
+        count = patch_image_pull_policy(chart)
+
+        self.assertEqual(count, 3)
+        for patched in (yaml_file, yml_file, tpl_file):
+            self.assertEqual(patched.read_text(encoding="utf-8"), "imagePullPolicy: IfNotPresent\n")
+        self.assertEqual(txt_file.read_text(encoding="utf-8"), "imagePullPolicy: Always\n")
+
+    @patch("test.e2e.lib.helm_deployer.run_cmd")
+    def test_run_helm_upgrade_with_create_namespace_and_values(
+        self, mock_run: unittest.mock.MagicMock
+    ) -> None:
+        run_helm_upgrade(
+            "xmc",
+            Path("/tmp/chart"),
+            context="kind-dev",
+            namespace="custom-ns",
+            values_files=(Path("/tmp/values-local.yaml"), Path("/tmp/values.yaml")),
+            create_namespace=True,
+        )
+
+        mock_run.assert_called_once_with(
+            [
+                "helm",
+                "upgrade",
+                "--install",
+                "xmc",
+                "/tmp/chart",
+                "--kube-context",
+                "kind-dev",
+                "--create-namespace",
+                "-n",
+                "custom-ns",
+                "-f",
+                "/tmp/values-local.yaml",
+                "-f",
+                "/tmp/values.yaml",
+            ]
+        )
+
+    @patch("test.e2e.lib.helm_deployer.run_cmd")
+    def test_wait_for_deployment_rollouts_checks_each_deployment(
+        self, mock_run: unittest.mock.MagicMock
+    ) -> None:
+        wait_for_deployment_rollouts("kind-dev", "xmc", ("a", "b"), timeout_seconds=90)
+
+        self.assertEqual(
+            mock_run.call_args_list,
+            [
+                call(
+                    [
+                        "kubectl",
+                        "--context",
+                        "kind-dev",
+                        "rollout",
+                        "status",
+                        "deployment/a",
+                        "-n",
+                        "xmc",
+                        "--timeout=90s",
+                    ]
+                ),
+                call(
+                    [
+                        "kubectl",
+                        "--context",
+                        "kind-dev",
+                        "rollout",
+                        "status",
+                        "deployment/b",
+                        "-n",
+                        "xmc",
+                        "--timeout=90s",
+                    ]
+                ),
+            ],
+        )
+
+    @patch("test.e2e.lib.helm_deployer.run_cmd")
+    def test_restart_gateway_proxy_with_and_without_wait(
+        self, mock_run: unittest.mock.MagicMock
+    ) -> None:
+        restart_gateway_proxy("kind-dev", namespace="xmc", wait=False)
+        mock_run.assert_called_once_with(
+            [
+                "kubectl",
+                "--context",
+                "kind-dev",
+                "rollout",
+                "restart",
+                "deployment/gateway-proxy",
+                "-n",
+                "xmc",
+            ],
+            check=False,
+        )
+
+        mock_run.reset_mock()
+        restart_gateway_proxy("kind-dev", namespace="xmc", wait=True, timeout_seconds=60)
+        self.assertEqual(
+            mock_run.call_args_list,
+            [
+                call(
+                    [
+                        "kubectl",
+                        "--context",
+                        "kind-dev",
+                        "rollout",
+                        "restart",
+                        "deployment/gateway-proxy",
+                        "-n",
+                        "xmc",
+                    ],
+                    check=False,
+                ),
+                call(
+                    [
+                        "kubectl",
+                        "--context",
+                        "kind-dev",
+                        "rollout",
+                        "status",
+                        "deployment/gateway-proxy",
+                        "-n",
+                        "xmc",
+                        "--timeout=60s",
+                    ]
+                ),
+            ],
         )
 
 

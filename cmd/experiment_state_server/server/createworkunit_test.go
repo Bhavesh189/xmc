@@ -636,3 +636,48 @@ func TestCreateWorkUnit_RejectsStudyTrialFields(t *testing.T) {
 		})
 	}
 }
+
+type forbidStandaloneOpStorage struct {
+	*storage.MockStorage
+	txOpsCalled int
+}
+
+type recordingCreateOpTx struct {
+	storage.OperationTxRepository
+	onCall func()
+}
+
+func (r *recordingCreateOpTx) AddWorkUnitOperation(ctx context.Context, xid, wid int64, md *msgpb.OperationMetadata) (*lropb.Operation, error) {
+	r.onCall()
+	return r.OperationTxRepository.AddWorkUnitOperation(ctx, xid, wid, md)
+}
+
+func (s *forbidStandaloneOpStorage) RunInTransaction(ctx context.Context, fn func(ctx context.Context, tx *storage.Transaction) error) error {
+	return s.MockStorage.RunInTransaction(ctx, func(ctx context.Context, tx *storage.Transaction) error {
+		tx.Operations = &recordingCreateOpTx{OperationTxRepository: tx.Operations, onCall: func() { s.txOpsCalled++ }}
+		return fn(ctx, tx)
+	})
+}
+
+func (s *forbidStandaloneOpStorage) AddWorkUnitOperation(context.Context, int64, int64, *msgpb.OperationMetadata) (*lropb.Operation, error) {
+	return nil, errors.New("standalone post-commit AddWorkUnitOperation must not be called by CreateWorkUnit")
+}
+
+func TestCreateWorkUnit_CommitsOperationInTransaction(t *testing.T) {
+	st := &forbidStandaloneOpStorage{MockStorage: &storage.MockStorage{
+		Experiment: &msgpb.Experiment{Name: "experiments/123", Status: &msgpb.ExperimentStatus{}},
+	}}
+	actuator := &tq.FakeClient{}
+	server := newTestServer(t,
+		withConfig(&config.Config{DefaultExecutionEnvironment: "gke"}),
+		withXidClient(&mockXidClient{checkUserAuthorizationResp: &xidmsgpb.CheckUserAuthorizationResponse{Authorized: proto.Bool(true)}}),
+		withStorage(st), withWorkUnitActuator(actuator),
+	)
+	op, err := server.CreateWorkUnit(context.Background(), &msgpb.CreateWorkUnitRequest{
+		Parent: "experiments/123", WorkUnitId: 1,
+		WorkUnit: &msgpb.WorkUnit{WorkUnitType: msgpb.WorkUnit_STANDARD, Executable: testExecutable},
+	})
+	if err != nil || st.txOpsCalled != 1 || op == nil || actuator.LastEnqueuedOperationName != op.GetName() {
+		t.Fatalf("CreateWorkUnit() = (%v, %v), txOps=%d, enqueued=%q", op, err, st.txOpsCalled, actuator.LastEnqueuedOperationName)
+	}
+}

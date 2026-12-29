@@ -19,6 +19,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -193,16 +194,16 @@ func decodeSuggestOperation(op *longrunningpb.Operation) ([]study.TrialSuggestio
 	return ToTrialSuggestions(resp.GetTrials())
 }
 
-// ListTerminalTrialIDs lists all trials for studyName via VizierService.ListTrials and returns the
-// set of trial IDs already in a terminal state (SUCCEEDED or INFEASIBLE).
-func (e *Engine) ListTerminalTrialIDs(ctx context.Context, studyName string) (map[string]bool, error) {
+// ListTerminalTrialStates lists all trials for studyName via VizierService.ListTrials and returns
+// the terminal state (SUCCEEDED or INFEASIBLE) of each terminal trial.
+func (e *Engine) ListTerminalTrialStates(ctx context.Context, studyName string) (map[string]study.TrialState, error) {
 	if e == nil || e.client == nil {
 		return nil, errors.New("vizier engine is not initialized")
 	}
 	if studyName == "" {
 		return nil, errors.New("vizier study name must not be empty")
 	}
-	terminal := make(map[string]bool)
+	terminal := make(map[string]study.TrialState)
 	seenTokens := make(map[string]struct{})
 	var pageToken string
 	for {
@@ -226,13 +227,19 @@ func (e *Engine) ListTerminalTrialIDs(ctx context.Context, studyName string) (ma
 	}
 }
 
-func recordTerminalTrials(dst map[string]bool, trials []*vizierpb.Trial) {
+func recordTerminalTrials(dst map[string]study.TrialState, trials []*vizierpb.Trial) {
 	for _, t := range trials {
-		if !isTerminalTrialState(t.GetState()) {
+		var st study.TrialState
+		switch t.GetState() {
+		case vizierpb.Trial_SUCCEEDED:
+			st = study.TrialStateSucceeded
+		case vizierpb.Trial_INFEASIBLE:
+			st = study.TrialStateInfeasible
+		default:
 			continue
 		}
 		if id, ok := parseTrialID(t); ok {
-			dst[id] = true
+			dst[id] = st
 		}
 	}
 }
@@ -241,9 +248,9 @@ func isTerminalTrialState(st vizierpb.Trial_State) bool {
 	return st == vizierpb.Trial_SUCCEEDED || st == vizierpb.Trial_INFEASIBLE
 }
 
-// CompleteTrial marks a Vizier trial SUCCEEDED (with an M1 synthetic zero FinalMeasurement) or
-// INFEASIBLE. On codes.FailedPrecondition, it verifies via GetTrial whether the trial is already in
-// the expected terminal state before treating the call as idempotent.
+// CompleteTrial marks a Vizier trial SUCCEEDED (with the measured FinalMeasurement) or INFEASIBLE.
+// It checks the trial state via GetTrial before calling CompleteTrial because OSS Vizier 0.1.24
+// overwrites already-terminal trials even when returning codes.FailedPrecondition.
 func (e *Engine) CompleteTrial(ctx context.Context, params study.CompleteTrialParams) error {
 	if e == nil || e.client == nil {
 		return errors.New("vizier engine is not initialized")
@@ -252,14 +259,24 @@ func (e *Engine) CompleteTrial(ctx context.Context, params study.CompleteTrialPa
 		return err
 	}
 	trialName := fmt.Sprintf("%s/trials/%s", params.StudyName, params.TrialID)
-	_, err := e.client.CompleteTrial(ctx, buildCompleteTrialRequest(trialName, params), grpc.WaitForReady(true))
-	if err == nil {
+	got, err := e.client.GetTrial(ctx, &vizierpb.GetTrialRequest{Name: trialName}, grpc.WaitForReady(true))
+	if err != nil {
+		return fmt.Errorf("vizier get trial %s (code=%s): %w", trialName, status.Code(err), err)
+	}
+	wantState := vizierpb.Trial_SUCCEEDED
+	if params.Infeasible {
+		wantState = vizierpb.Trial_INFEASIBLE
+	}
+	if got.GetState() == wantState {
 		return nil
 	}
-	if status.Code(err) == codes.FailedPrecondition && e.isExpectedTerminalTrial(ctx, trialName, params.Infeasible) {
-		return nil
+	if isTerminalTrialState(got.GetState()) {
+		return status.Errorf(codes.FailedPrecondition, "vizier trial %s is already terminal (%s), want %s", trialName, got.GetState(), wantState)
 	}
-	return fmt.Errorf("vizier complete trial %s (code=%s): %w", trialName, status.Code(err), err)
+	if _, err := e.client.CompleteTrial(ctx, buildCompleteTrialRequest(trialName, params), grpc.WaitForReady(true)); err != nil {
+		return fmt.Errorf("vizier complete trial %s (code=%s): %w", trialName, status.Code(err), err)
+	}
+	return nil
 }
 
 func validateCompleteTrialParams(params study.CompleteTrialParams) error {
@@ -269,8 +286,17 @@ func validateCompleteTrialParams(params study.CompleteTrialParams) error {
 	if params.TrialID == "" || strings.Contains(params.TrialID, "/") {
 		return errors.New("vizier trial id must be non-empty and must not contain '/'")
 	}
-	if !params.Infeasible && params.MetricID == "" {
+	if params.Infeasible {
+		if strings.TrimSpace(params.InfeasibleReason) == "" {
+			return errors.New("vizier infeasible reason must not be empty")
+		}
+		return nil
+	}
+	if params.MetricID == "" {
 		return errors.New("vizier metric id must not be empty for feasible trial completion")
+	}
+	if math.IsNaN(params.Value) || math.IsInf(params.Value, 0) {
+		return errors.New("vizier metric value must be finite")
 	}
 	return nil
 }
@@ -286,22 +312,10 @@ func buildCompleteTrialRequest(trialName string, params study.CompleteTrialParam
 	return &vizierpb.CompleteTrialRequest{
 		Name: trialName,
 		FinalMeasurement: &vizierpb.Measurement{
-			StepCount: 1,
+			StepCount: max(params.Step, 0),
 			Metrics: []*vizierpb.Measurement_Metric{
-				{MetricId: params.MetricID, Value: 0.0},
+				{MetricId: params.MetricID, Value: params.Value},
 			},
 		},
 	}
-}
-
-func (e *Engine) isExpectedTerminalTrial(ctx context.Context, trialName string, infeasible bool) bool {
-	got, err := e.client.GetTrial(ctx, &vizierpb.GetTrialRequest{Name: trialName}, grpc.WaitForReady(true))
-	if err != nil {
-		return false
-	}
-	wantState := vizierpb.Trial_SUCCEEDED
-	if infeasible {
-		wantState = vizierpb.Trial_INFEASIBLE
-	}
-	return got.GetState() == wantState
 }

@@ -212,7 +212,7 @@ class TestLocalRunner(unittest.TestCase):
                 self.runner.change_detector, "detect_changes", return_value=mock_result
             ) as mock_detect,
             patch.object(
-                self.runner.image_builder, "build_images", return_value=["ui_image:latest"]
+                self.runner.image_builder, "build_images", return_value=["ui-image:latest"]
             ) as mock_build,
             patch.object(self.runner.image_builder, "load_images_into_kind") as mock_load,
             patch.object(self.runner.helm_deployer, "deploy") as mock_helm_deploy,
@@ -221,7 +221,7 @@ class TestLocalRunner(unittest.TestCase):
 
             mock_detect.assert_called_once_with(base_ref=None)
             mock_build.assert_called_once_with(services=["ui"])
-            mock_load.assert_called_once_with(["ui_image:latest"])
+            mock_load.assert_called_once_with(["ui-image:latest"])
             mock_helm_deploy.assert_not_called()
             self.assertTrue(mock_run.called)
 
@@ -242,7 +242,7 @@ class TestLocalRunner(unittest.TestCase):
                 self.runner.change_detector, "detect_changes", return_value=mock_result
             ) as mock_detect,
             patch.object(
-                self.runner.image_builder, "build_images", return_value=["ui_image:latest"]
+                self.runner.image_builder, "build_images", return_value=["ui-image:latest"]
             ) as mock_build,
             patch.object(self.runner.image_builder, "load_images_into_kind") as mock_load,
             patch.object(self.runner.helm_deployer, "deploy") as mock_helm_deploy,
@@ -251,7 +251,7 @@ class TestLocalRunner(unittest.TestCase):
 
             mock_detect.assert_called_once_with(base_ref="origin/main")
             mock_build.assert_called_once_with(services=["ui"])
-            mock_load.assert_called_once_with(["ui_image:latest"])
+            mock_load.assert_called_once_with(["ui-image:latest"])
             mock_helm_deploy.assert_not_called()
             self.assertTrue(mock_run.called)
 
