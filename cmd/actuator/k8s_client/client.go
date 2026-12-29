@@ -264,7 +264,7 @@ func classifyStoredExecutionForCreate(target string, targetEid int64, exec *essp
 	}
 	_, _, currentEid, err := validator.ValidateWorkUnitExecutionName(exec.GetName())
 	if err != nil {
-		return createGuardVerdict{}, actuationerrors.MarkRetryable(fmt.Errorf("failed to parse stored execution name %q: %w", exec.GetName(), err))
+		return createGuardVerdict{}, fmt.Errorf("failed to parse stored execution name %q: %w", exec.GetName(), err)
 	}
 	if currentEid != targetEid {
 		return createGuardVerdict{
@@ -387,6 +387,9 @@ func (c *Client) createWorkUnitWithStateGuard(ctx context.Context, payload *actu
 	jobSet, err := c.createOrFindJobSet(ctx, payload)
 	if err != nil {
 		return err
+	}
+	if jobSet == nil {
+		return fmt.Errorf("failed to create or find JobSet for target %q: returned JobSet is nil", target)
 	}
 
 	postVerdict, err := c.checkWorkUnitForCreate(ctx, target)
