@@ -111,8 +111,8 @@ func TestProfileChartsComponentChart(t *testing.T) {
 	}
 }
 
-// TestDefaultProfileCharts checks the embedded registry: stable-2026b is known, embeds hpo, and its metadata-only
-// ingestion-gateway entry resolves to the stable-2026a chart; stable-2026a does not ship hpo.
+// TestDefaultProfileCharts checks the embedded registry: stable-2026b is known and embeds both hpo
+// and ingestion-gateway; stable-2026a does not ship hpo.
 func TestDefaultProfileCharts(t *testing.T) {
 	if got := defaultProfileCharts.resolve(context.Background(), "stable-2026b"); got != "stable-2026b" {
 		t.Errorf("resolve(stable-2026b) = %q, want stable-2026b", got)
@@ -170,6 +170,157 @@ func TestDefaultProfileCharts_Stable2026bHPORendersWorkload(t *testing.T) {
 	if got := rendered["hpo/templates/rbac.yaml"]; !strings.Contains(got, "name: xmc-study-controller-components-reader") {
 		t.Errorf("xmc-cmp-hpo rendered rbac.yaml = %q, want xmc-study-controller-components-reader Role", got)
 	}
+}
+
+func TestDefaultProfileCharts_Stable2026bIngestionGatewayRendersWorkload(t *testing.T) {
+	ch, err := defaultProfileCharts.componentChart("stable-2026b", "ingestion-gateway", "")
+	if err != nil || ch == nil {
+		t.Fatalf("componentChart(stable-2026b, ingestion-gateway) = %v, %v; want embedded chart", ch, err)
+	}
+	releaseOpts := chartutil.ReleaseOptions{Name: "xmc-cmp-ingestion-gateway", Namespace: "xmc", Revision: 1, IsInstall: true}
+	render := func(overrides map[string]any) (map[string]string, error) {
+		vals, err := chartutil.ToRenderValues(ch, overrides, releaseOpts, nil)
+		if err != nil {
+			return nil, err
+		}
+		return engine.Render(ch, vals)
+	}
+
+	t.Run("deployWorkload false omits httproute and deployment even when gatewayEnabled true", func(t *testing.T) {
+		rendered, err := render(map[string]any{
+			"deployWorkload": false,
+			"parameters": map[string]any{
+				"gatewayEnabled":  true,
+				"requireAuth":     true,
+				"gatewayHostname": "metrics-ingest.prod.example.com",
+			},
+		})
+		if err != nil {
+			t.Fatalf("render failed: %v", err)
+		}
+		if got := strings.TrimSpace(rendered["ingestion-gateway/templates/httproute.yaml"]); got != "" {
+			t.Errorf("expected empty httproute.yaml when deployWorkload=false, got:\n%s", got)
+		}
+		if got := rendered["ingestion-gateway/templates/deployment.yaml"]; strings.Contains(got, "kind:") {
+			t.Errorf("expected no workload resources in deployment.yaml when deployWorkload=false, got:\n%s", got)
+		}
+	})
+
+	t.Run("explicit gatewayEnabled false overrides umbrella gateway.enabled true", func(t *testing.T) {
+		rendered, err := render(map[string]any{
+			"deployWorkload": true,
+			"gateway":        map[string]any{"enabled": true},
+			"parameters":     map[string]any{"gatewayEnabled": false},
+		})
+		if err != nil {
+			t.Fatalf("render failed: %v", err)
+		}
+		if got := strings.TrimSpace(rendered["ingestion-gateway/templates/httproute.yaml"]); got != "" {
+			t.Errorf("expected empty httproute.yaml when parameters.gatewayEnabled=false, got:\n%s", got)
+		}
+	})
+
+	t.Run("gatewayEnabled true without requireAuth fails closed", func(t *testing.T) {
+		_, err := render(map[string]any{
+			"ingestionGatewayDeployment": map[string]any{
+				"enabled":         true,
+				"gatewayEnabled":  true,
+				"requireAuth":     false,
+				"gatewayHostname": "metrics-ingest.prod.example.com",
+			},
+		})
+		if err == nil || !strings.Contains(err.Error(), "requires requireAuth=true") {
+			t.Fatalf("expected fail-closed requireAuth error, got: %v", err)
+		}
+	})
+
+	t.Run("gatewayEnabled true with empty or whitespace gatewayHostname fails closed", func(t *testing.T) {
+		for _, host := range []string{"", "   "} {
+			_, err := render(map[string]any{
+				"ingestionGatewayDeployment": map[string]any{
+					"enabled":         true,
+					"gatewayEnabled":  true,
+					"requireAuth":     true,
+					"gatewayHostname": host,
+				},
+			})
+			if err == nil || !strings.Contains(err.Error(), "requires a valid gatewayHostname") {
+				t.Fatalf("host=%q: expected fail-closed gatewayHostname error, got: %v", host, err)
+			}
+		}
+	})
+
+	t.Run("gatewayEnabled true with requireAuth true renders route, policy, and umbrella jwt secret", func(t *testing.T) {
+		rendered, err := render(map[string]any{
+			"ingestionGatewayDeployment": map[string]any{
+				"enabled":         true,
+				"gatewayEnabled":  true,
+				"requireAuth":     true,
+				"gatewayHostname": " metrics-ingest.prod.example.com ",
+			},
+		})
+		if err != nil {
+			t.Fatalf("render failed: %v", err)
+		}
+		route := rendered["ingestion-gateway/templates/httproute.yaml"]
+		for _, want := range []string{
+			"kind: HTTPRoute",
+			"name: metrics-ingest-route",
+			`"metrics-ingest.prod.example.com"`,
+			"kind: HealthCheckPolicy",
+			"name: ingestion-gateway-hc-policy",
+			"kind: NetworkPolicy",
+			"name: ingestion-gateway-external-lb-network-policy",
+		} {
+			if !strings.Contains(route, want) {
+				t.Errorf("httproute.yaml missing %q:\n%s", want, route)
+			}
+		}
+		dep := rendered["ingestion-gateway/templates/deployment.yaml"]
+		for _, want := range []string{
+			`secretName: "backend-oauth-secrets"`,
+			`key: jwt-secret`,
+			`path: jwt-secret`,
+			`name: INGESTION_REQUIRE_AUTH`,
+			`value: "/etc/auth-secrets/jwt-secret"`,
+		} {
+			if !strings.Contains(dep, want) {
+				t.Errorf("deployment.yaml missing %q:\n%s", want, dep)
+			}
+		}
+	})
+
+	t.Run("requireAuth with secretsCsiEnabled true selects backend-jwt-secrets", func(t *testing.T) {
+		rendered, err := render(map[string]any{
+			"ingestionGatewayDeployment": map[string]any{
+				"enabled":           true,
+				"requireAuth":       true,
+				"secretsCsiEnabled": true,
+			},
+		})
+		if err != nil {
+			t.Fatalf("render failed: %v", err)
+		}
+		if dep := rendered["ingestion-gateway/templates/deployment.yaml"]; !strings.Contains(dep, `secretName: "backend-jwt-secrets"`) {
+			t.Errorf("deployment.yaml expected backend-jwt-secrets with secretsCsiEnabled=true:\n%s", dep)
+		}
+	})
+
+	t.Run("explicit jwtSecretName override wins over defaults", func(t *testing.T) {
+		rendered, err := render(map[string]any{
+			"ingestionGatewayDeployment": map[string]any{
+				"enabled":       true,
+				"requireAuth":   true,
+				"jwtSecretName": "custom-jwt-secret",
+			},
+		})
+		if err != nil {
+			t.Fatalf("render failed: %v", err)
+		}
+		if dep := rendered["ingestion-gateway/templates/deployment.yaml"]; !strings.Contains(dep, `secretName: "custom-jwt-secret"`) {
+			t.Errorf("deployment.yaml expected custom-jwt-secret:\n%s", dep)
+		}
+	})
 }
 
 func TestLoadEmbeddedChart(t *testing.T) {

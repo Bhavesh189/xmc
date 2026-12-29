@@ -57,9 +57,33 @@
 {{- end -}}
 {{- $hpaRaw := $hpaCandidate | default "true" -}}
 {{- $hpaEnabled := or (eq $hpaRaw "true") (eq $hpaRaw "1") -}}
-{{- $requireAuthRaw := ($ig.requireAuth | default $params.requireAuth | default false) | toString | lower | trim -}}
+{{- $requireAuthRaw := "false" -}}
+{{- if and (hasKey $ig "requireAuth") (not (kindIs "invalid" $ig.requireAuth)) (ne ($ig.requireAuth | toString | trim) "") -}}
+  {{- $requireAuthRaw = ($ig.requireAuth | toString | lower | trim) -}}
+{{- else if and (hasKey $params "requireAuth") (not (kindIs "invalid" $params.requireAuth)) (ne ($params.requireAuth | toString | trim) "") -}}
+  {{- $requireAuthRaw = ($params.requireAuth | toString | lower | trim) -}}
+{{- end -}}
 {{- $requireAuth := or (eq $requireAuthRaw "true") (eq $requireAuthRaw "1") -}}
-{{- $jwtSecretName := ($ig.jwtSecretName | default $params.jwtSecretName | default "xmc-jwt-secret") | toString -}}
+{{- $secrets := ternary .Values.secrets (dict) (kindIs "map" .Values.secrets) -}}
+{{- $secretsCsi := ternary $secrets.csi (dict) (kindIs "map" $secrets.csi) -}}
+{{- $csiRaw := "false" -}}
+{{- if and (hasKey $ig "secretsCsiEnabled") (not (kindIs "invalid" $ig.secretsCsiEnabled)) (ne ($ig.secretsCsiEnabled | toString | trim) "") -}}
+  {{- $csiRaw = ($ig.secretsCsiEnabled | toString | lower | trim) -}}
+{{- else if and (hasKey $params "secretsCsiEnabled") (not (kindIs "invalid" $params.secretsCsiEnabled)) (ne ($params.secretsCsiEnabled | toString | trim) "") -}}
+  {{- $csiRaw = ($params.secretsCsiEnabled | toString | lower | trim) -}}
+{{- else if and (hasKey $secretsCsi "enabled") (not (kindIs "invalid" $secretsCsi.enabled)) (ne ($secretsCsi.enabled | toString | trim) "") -}}
+  {{- $csiRaw = ($secretsCsi.enabled | toString | lower | trim) -}}
+{{- end -}}
+{{- $csiEnabled := or (eq $csiRaw "true") (eq $csiRaw "1") -}}
+{{- $defaultJwtSecretName := ternary "backend-jwt-secrets" "backend-oauth-secrets" $csiEnabled -}}
+{{- $jwtSecretName := "" -}}
+{{- if and (hasKey $ig "jwtSecretName") (not (kindIs "invalid" $ig.jwtSecretName)) (ne ($ig.jwtSecretName | toString | trim) "") -}}
+  {{- $jwtSecretName = ($ig.jwtSecretName | toString | trim) -}}
+{{- else if and (hasKey $params "jwtSecretName") (not (kindIs "invalid" $params.jwtSecretName)) (ne ($params.jwtSecretName | toString | trim) "") -}}
+  {{- $jwtSecretName = ($params.jwtSecretName | toString | trim) -}}
+{{- else -}}
+  {{- $jwtSecretName = $defaultJwtSecretName -}}
+{{- end -}}
 {{- $replicas := 1 -}}
 {{- if and (hasKey $ig "replicas") (not (kindIs "invalid" $ig.replicas)) (ne ($ig.replicas | toString | trim) "") -}}
   {{- $replicas = ($ig.replicas | toString | trim | int) -}}
@@ -118,6 +142,9 @@ spec:
       - name: auth-secrets
         secret:
           secretName: {{ $jwtSecretName | quote }}
+          items:
+          - key: jwt-secret
+            path: jwt-secret
       {{- end }}
       {{- end }}
       containers:

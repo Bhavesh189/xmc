@@ -107,6 +107,19 @@ Get the gRPC hostname.
 {{- end -}}
 {{- end -}}
 
+{{/*
+Returns "true" when gateway.metricsIngestEnabled is explicitly enabled, and "false" otherwise.
+Safely handles nil or scalar overrides of gateway.
+*/}}
+{{- define "xmanager-cloud.metricsIngestEnabled" -}}
+{{- $gw := ternary .Values.gateway (dict) (kindIs "map" .Values.gateway) -}}
+{{- $raw := false -}}
+{{- if and (hasKey $gw "metricsIngestEnabled") (not (kindIs "invalid" $gw.metricsIngestEnabled)) -}}
+{{- $raw = $gw.metricsIngestEnabled -}}
+{{- end -}}
+{{- if eq (include "xmanager-cloud.authFlagEnabled" $raw) "true" -}}true{{- else -}}false{{- end -}}
+{{- end -}}
+
 {{- define "xmanager-cloud.metricsIngestHostname" -}}
 {{- if .Values.xmcUrl -}}
 {{- printf "metrics-ingest.%s" .Values.xmcUrl -}}

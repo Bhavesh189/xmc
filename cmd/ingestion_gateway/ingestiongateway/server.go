@@ -42,7 +42,7 @@ type ServerConfig struct {
 	Producer          MetricProducer
 	TopicName         string
 	Metrics           *GatewayMetrics
-	AuthConfig        *Config
+	AuthMiddleware    func(http.Handler) http.Handler
 }
 
 // DefaultServerConfig creates baseline server settings for a given port.
@@ -91,9 +91,8 @@ func NewHTTPServer(cfg ServerConfig) *http.Server {
 	mux.Handle("/metrics", cfg.Metrics.MetricsHandler())
 
 	var ingestionHandler http.Handler = http.HandlerFunc(NewMetricsIngestionHandler(cfg.Producer, cfg.TopicName, cfg.Metrics))
-	if cfg.AuthConfig != nil {
-		authMw := NewAuthMiddleware(cfg.AuthConfig, cfg.Metrics)
-		ingestionHandler = authMw.Middleware(ingestionHandler)
+	if cfg.AuthMiddleware != nil {
+		ingestionHandler = cfg.AuthMiddleware(ingestionHandler)
 	}
 	mux.Handle("/api/v1/metrics", ingestionHandler)
 

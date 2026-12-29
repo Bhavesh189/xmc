@@ -19,10 +19,13 @@
 package stable2026b_test
 
 import (
+	"io/fs"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	"gopkg.in/yaml.v3"
 
+	stable2026bcharts "xmanager_cloud/deploy/profiles/stable-2026b"
 	"xmanager_cloud/test/helm/profiles/profilecontract"
 )
 
@@ -209,4 +212,38 @@ func TestStable2026b_RejectsInvalidValues(t *testing.T) {
 	}
 }
 
-// chartIdentity is the part of a Chart.yaml that identifies the chart a release installs.
+// TestStable2026b_EmbedsIngestionGatewayChart confirms stable-2026b ships its own embedded
+// ingestion-gateway chart (version 0.2.0) rather than falling back to stable-2026a, and that
+// rendering the profile chart with gatewayEnabled=true emits only Component CRs (no leaked
+// HTTPRoute, HealthCheckPolicy, or NetworkPolicy workload manifests).
+func TestStable2026b_EmbedsIngestionGatewayChart(t *testing.T) {
+	t.Parallel()
+	raw, err := fs.ReadFile(stable2026bcharts.EmbeddedCharts, "components/ingestion-gateway/Chart.yaml")
+	if err != nil {
+		t.Fatalf("read embedded ingestion-gateway Chart.yaml: %v", err)
+	}
+	var id struct {
+		Name    string `yaml:"name"`
+		Version string `yaml:"version"`
+	}
+	if err := yaml.Unmarshal(raw, &id); err != nil {
+		t.Fatalf("parse embedded ingestion-gateway Chart.yaml: %v", err)
+	}
+	if id.Name != "ingestion-gateway" || id.Version != "0.2.0" {
+		t.Errorf("embedded ingestion-gateway Chart.yaml = %+v, want {Name:ingestion-gateway Version:0.2.0}", id)
+	}
+
+	docs := profilecontract.RenderDocs(t, profilecontract.LoadProfile(t, stable2026b()), profilecontract.ComponentOverrides("ingestion-gateway", map[string]any{
+		"enabled": true,
+		"parameters": map[string]any{
+			"gatewayEnabled":  true,
+			"requireAuth":     true,
+			"gatewayHostname": "metrics-ingest.prod.example.com",
+		},
+	}))
+	for _, doc := range docs {
+		if kind := profilecontract.Lookup(doc, "kind"); kind != "Component" {
+			t.Errorf("stable-2026b profile leaked non-Component resource kind %v (name=%v)", kind, profilecontract.Lookup(doc, "metadata", "name"))
+		}
+	}
+}

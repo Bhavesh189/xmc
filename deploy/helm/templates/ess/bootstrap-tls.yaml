@@ -16,7 +16,10 @@
 {{- if and (include "xmanager-cloud.gatewayCertsEnabled" .) (ne (include "xmanager-cloud.certsType" .) "existing") }}
 {{- if not (lookup "v1" "Secret" .Release.Namespace "xmc-bootstrap-tls") }}
 {{- $commonName := include "xmanager-cloud.uiHostname" . -}}
-{{- $altNames := list (include "xmanager-cloud.apiHostname" .) (include "xmanager-cloud.grpcHostname" .) (include "xmanager-cloud.metricsIngestHostname" .) -}}
+{{- $altNames := list (include "xmanager-cloud.apiHostname" .) (include "xmanager-cloud.grpcHostname" .) -}}
+{{- if eq (include "xmanager-cloud.metricsIngestEnabled" .) "true" -}}
+{{- $altNames = append $altNames (include "xmanager-cloud.metricsIngestHostname" .) -}}
+{{- end -}}
 {{- $cert := genSelfSignedCert $commonName nil $altNames 365 }}
 apiVersion: v1
 kind: Secret

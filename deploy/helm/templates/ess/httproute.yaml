@@ -103,7 +103,9 @@ spec:
     - {{ include "xmanager-cloud.uiHostname" . | quote }}
     - {{ include "xmanager-cloud.apiHostname" . | quote }}
     - {{ include "xmanager-cloud.grpcHostname" . | quote }}
+    {{- if eq (include "xmanager-cloud.metricsIngestEnabled" .) "true" }}
     - {{ include "xmanager-cloud.metricsIngestHostname" . | quote }}
+    {{- end }}
   rules:
     - matches:
         - path:

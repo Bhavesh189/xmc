@@ -22,6 +22,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"xmanager_cloud/pkg/auth/oauth2"
 )
 
 // Config holds the runtime configuration for the Ingestion Gateway.
@@ -69,7 +71,6 @@ type Flags struct {
 	ProjectID             string
 	ComponentsNamespace   string
 	RequireAuth           bool
-	JWTSecret             string
 }
 
 // RegisterFlags registers the ingestion gateway CLI flags on the given FlagSet and returns a Flags struct binding.
@@ -102,7 +103,6 @@ func RegisterFlags(fs *flag.FlagSet) *Flags {
 	fs.Bool("enable_components", true, "Deprecated: ignored; components are always enabled.")
 	fs.StringVar(&f.ComponentsNamespace, "components_namespace", "xmc", "Kubernetes namespace containing the redpanda Component CR.")
 	fs.BoolVar(&f.RequireAuth, "require_auth", false, "Require authentication on the metrics ingestion endpoint.")
-	fs.StringVar(&f.JWTSecret, "jwt_secret", "", "Secret for JWT authentication.")
 	return f
 }
 
@@ -123,16 +123,18 @@ func LoadConfig(optionalFlags ...*Flags) (*Config, error) {
 	effectiveTopicName := getEnvOrDefault(f.TopicName, "xmc-metrics", "TOPIC_NAME", "REDPANDA_TOPIC")
 	effectiveComponentsNS := getEnvOrDefault(f.ComponentsNamespace, "xmc", "COMPONENTS_NAMESPACE")
 
-	requireAuth := f.RequireAuth || strings.ToLower(os.Getenv("INGESTION_REQUIRE_AUTH")) == "true"
-	jwtSecret := getEnvOrDefault(f.JWTSecret, "", "JWT_SECRET")
-
-	jwtSecretFile := getEnvOrDefault("", "", "JWT_SECRET_FILE")
-	if jwtSecret == "" && jwtSecretFile != "" {
-		content, err := os.ReadFile(jwtSecretFile)
+	requireAuth := f.RequireAuth
+	if raw := strings.TrimSpace(os.Getenv("INGESTION_REQUIRE_AUTH")); raw != "" {
+		parsed, err := strconv.ParseBool(raw)
 		if err != nil {
-			return nil, fmt.Errorf("failed to read JWT_SECRET_FILE %q: %w", jwtSecretFile, err)
+			return nil, fmt.Errorf("invalid INGESTION_REQUIRE_AUTH %q: %w", raw, err)
 		}
-		jwtSecret = strings.TrimSpace(string(content))
+		requireAuth = requireAuth || parsed
+	}
+
+	jwtSecret, err := oauth2.LoadJWTSecretFromEnv(requireAuth)
+	if err != nil {
+		return nil, err
 	}
 
 	cfg := &Config{
@@ -238,6 +240,9 @@ func (c *Config) Validate() error {
 	if strings.TrimSpace(c.TopicName) == "" {
 		return fmt.Errorf("topic_name cannot be empty")
 	}
+	if err := c.validateAuth(); err != nil {
+		return err
+	}
 	if c.messageBusOrDefault() == MessageBusPubSub {
 		return c.validatePubSub()
 	}
@@ -315,6 +320,16 @@ func (c *Config) validateSASL() error {
 	}
 	if c.SASLPassword == "" {
 		return fmt.Errorf("sasl_password is required when sasl_enabled is true")
+	}
+	return nil
+}
+
+func (c *Config) validateAuth() error {
+	if c.RequireAuth && c.JWTSecret == "" {
+		return fmt.Errorf("jwt_secret must be set (via JWT_SECRET or JWT_SECRET_FILE) when require_auth is true")
+	}
+	if c.JWTSecret != "" && len(c.JWTSecret) < oauth2.MinJWTSecretLen {
+		return fmt.Errorf("jwt_secret must be at least %d bytes", oauth2.MinJWTSecretLen)
 	}
 	return nil
 }

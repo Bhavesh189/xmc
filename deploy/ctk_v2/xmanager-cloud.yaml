@@ -563,6 +563,9 @@ deployment_groups:
         value: "$(vars.environment).$(vars.domain_name)"
       - name: gateway.certMap
         value: $(xmc_cert_manager.certificate_map_name)
+      - name: gateway.metricsIngestEnabled
+        value: $(vars.gateway_metrics_ingest_enabled)
+        type: auto
       - name: experimentStateServer.spannerDatabaseName
         value: "projects/$(vars.project_id)/instances/xmc-$(vars.environment)/databases/$(db_spanner.database_ids.ess)"
       - name: gcpServiceAccount

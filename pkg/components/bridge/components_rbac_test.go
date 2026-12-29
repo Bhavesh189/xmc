@@ -200,7 +200,7 @@ func TestComponentsRBAC_LeastPrivilegeEnvtest(t *testing.T) {
 	ctx := context.Background()
 	adminCfg, _ := startBridgeRBACEnvtest(ctx, t, "xmc")
 	kube, dyn := impersonateBridgeSA(t, adminCfg, "xmc")
-	cases := slices.Concat(componentRBACCases(kube, dyn), configStorageRBACCases(kube), workloadRBACCases(kube), wrapperRBACCases(dyn))
+	cases := slices.Concat(componentRBACCases(kube, dyn), configStorageRBACCases(kube), workloadRBACCases(kube, dyn), wrapperRBACCases(dyn))
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			if err := tc.call(ctx); !tc.want(err) {
@@ -297,7 +297,9 @@ func configStorageRBACCases(kube kubernetes.Interface) []rbacCase {
 
 // workloadRBACCases covers the objects 1P component charts render: only allowlisted names may be read or
 // mutated, so control-plane workloads in the release namespace stay out of reach.
-func workloadRBACCases(kube kubernetes.Interface) []rbacCase {
+func workloadRBACCases(kube kubernetes.Interface, dyn dynamic.Interface) []rbacCase {
+	httpRoutes := schema.GroupVersionResource{Group: "gateway.networking.k8s.io", Version: "v1", Resource: "httproutes"}
+	hcPolicies := schema.GroupVersionResource{Group: "networking.gke.io", Version: "v1", Resource: "healthcheckpolicies"}
 	return []rbacCase{
 		{"GET allowlisted ingestion-gateway-deployment passes RBAC (NotFound)", func(ctx context.Context) error {
 			_, err := kube.AppsV1().Deployments("xmc").Get(ctx, "ingestion-gateway-deployment", metav1.GetOptions{})
@@ -337,6 +339,30 @@ func workloadRBACCases(kube kubernetes.Interface) []rbacCase {
 		}, apierrors.IsForbidden},
 		{"LIST roles is Forbidden", func(ctx context.Context) error {
 			_, err := kube.RbacV1().Roles("xmc").List(ctx, metav1.ListOptions{})
+			return err
+		}, apierrors.IsForbidden},
+		{"GET allowlisted ingestion-gateway-external-lb-network-policy passes RBAC (NotFound)", func(ctx context.Context) error {
+			_, err := kube.NetworkingV1().NetworkPolicies("xmc").Get(ctx, "ingestion-gateway-external-lb-network-policy", metav1.GetOptions{})
+			return err
+		}, apierrors.IsNotFound},
+		{"GET non-allowlisted NetworkPolicy is Forbidden", func(ctx context.Context) error {
+			_, err := kube.NetworkingV1().NetworkPolicies("xmc").Get(ctx, "ess-network-policy", metav1.GetOptions{})
+			return err
+		}, apierrors.IsForbidden},
+		{"GET allowlisted metrics-ingest-route HTTPRoute passes RBAC (NotFound)", func(ctx context.Context) error {
+			_, err := dyn.Resource(httpRoutes).Namespace("xmc").Get(ctx, "metrics-ingest-route", metav1.GetOptions{})
+			return err
+		}, apierrors.IsNotFound},
+		{"GET non-allowlisted api-route HTTPRoute is Forbidden", func(ctx context.Context) error {
+			_, err := dyn.Resource(httpRoutes).Namespace("xmc").Get(ctx, "api-route", metav1.GetOptions{})
+			return err
+		}, apierrors.IsForbidden},
+		{"GET allowlisted ingestion-gateway-hc-policy HealthCheckPolicy passes RBAC (NotFound)", func(ctx context.Context) error {
+			_, err := dyn.Resource(hcPolicies).Namespace("xmc").Get(ctx, "ingestion-gateway-hc-policy", metav1.GetOptions{})
+			return err
+		}, apierrors.IsNotFound},
+		{"GET non-allowlisted HealthCheckPolicy is Forbidden", func(ctx context.Context) error {
+			_, err := dyn.Resource(hcPolicies).Namespace("xmc").Get(ctx, "ess-hc-policy", metav1.GetOptions{})
 			return err
 		}, apierrors.IsForbidden},
 	}

@@ -101,7 +101,22 @@ rules:
   # trivy:ignore:KSV-0056
   - apiGroups: ["networking.k8s.io"]
     resources: ["networkpolicies"]
-    resourceNames: ["ingestion-gateway-network-policy"]
+    resourceNames: ["ingestion-gateway-network-policy", "ingestion-gateway-external-lb-network-policy"]
+    verbs: ["get", "update", "patch", "delete"]
+  # External GKE Gateway HTTPRoutes and HealthCheckPolicies managed by 1P Component charts.
+  - apiGroups: ["gateway.networking.k8s.io"]
+    resources: ["httproutes"]
+    verbs: ["create"]
+  - apiGroups: ["gateway.networking.k8s.io"]
+    resources: ["httproutes"]
+    resourceNames: ["metrics-ingest-route"]
+    verbs: ["get", "update", "patch", "delete"]
+  - apiGroups: ["networking.gke.io"]
+    resources: ["healthcheckpolicies"]
+    verbs: ["create"]
+  - apiGroups: ["networking.gke.io"]
+    resources: ["healthcheckpolicies"]
+    resourceNames: ["ingestion-gateway-hc-policy"]
     verbs: ["get", "update", "patch", "delete"]
   # 3P wrapper custom resources (spec.wrapperRef), read by name in the release namespace.
   {{- with .Values.componentsDeployment }}

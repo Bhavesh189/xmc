@@ -14,22 +14,46 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */}}
 {{- $ig := .Values.ingestionGatewayDeployment | default dict -}}
+{{- if or .Values.deployWorkload $ig.enabled }}
 {{- $params := .Values.parameters | default dict -}}
 {{- $port := $ig.port | default $params.port | default 8080 -}}
 {{- $ns := ((.Values.namespace | toString | trim) | default (ternary .Release.Namespace "xmc" (and (ne .Release.Namespace "") (ne .Release.Namespace "default")))) | toString }}
-{{- $gateway := .Values.gateway | default dict -}}
-{{- $gatewayEnabledRaw := ($ig.gatewayEnabled | default $params.gatewayEnabled | default $gateway.enabled | default false) | toString | lower | trim -}}
+{{- $gateway := ternary .Values.gateway (dict) (kindIs "map" .Values.gateway) -}}
+{{- $gatewayEnabledRaw := "false" -}}
+{{- if and (hasKey $ig "gatewayEnabled") (not (kindIs "invalid" $ig.gatewayEnabled)) (ne ($ig.gatewayEnabled | toString | trim) "") -}}
+  {{- $gatewayEnabledRaw = ($ig.gatewayEnabled | toString | lower | trim) -}}
+{{- else if and (hasKey $params "gatewayEnabled") (not (kindIs "invalid" $params.gatewayEnabled)) (ne ($params.gatewayEnabled | toString | trim) "") -}}
+  {{- $gatewayEnabledRaw = ($params.gatewayEnabled | toString | lower | trim) -}}
+{{- else if and (hasKey $gateway "enabled") (not (kindIs "invalid" $gateway.enabled)) (ne ($gateway.enabled | toString | trim) "") -}}
+  {{- $gatewayEnabledRaw = ($gateway.enabled | toString | lower | trim) -}}
+{{- end -}}
 {{- $gatewayEnabled := or (eq $gatewayEnabledRaw "true") (eq $gatewayEnabledRaw "1") -}}
-{{- $gatewayName := ($ig.gatewayName | default $params.gatewayName | default $gateway.name | default "xmc-gateway") | toString -}}
-{{- $gatewayHostname := ($ig.gatewayHostname | default $params.gatewayHostname | default $gateway.hostname | default "") | toString -}}
+{{- $gatewayName := ($ig.gatewayName | default $params.gatewayName | default $gateway.name | default "xmc-gateway") | toString | trim -}}
+{{- $gatewayHostname := ($ig.gatewayHostname | default $params.gatewayHostname | default $gateway.hostname | default "") | toString | trim -}}
 {{- if $gatewayEnabled }}
-{{- $requireAuthRaw := ($ig.requireAuth | default $params.requireAuth | default false) | toString | lower | trim -}}
+{{- $requireAuthRaw := "false" -}}
+{{- if and (hasKey $ig "requireAuth") (not (kindIs "invalid" $ig.requireAuth)) (ne ($ig.requireAuth | toString | trim) "") -}}
+  {{- $requireAuthRaw = ($ig.requireAuth | toString | lower | trim) -}}
+{{- else if and (hasKey $params "requireAuth") (not (kindIs "invalid" $params.requireAuth)) (ne ($params.requireAuth | toString | trim) "") -}}
+  {{- $requireAuthRaw = ($params.requireAuth | toString | lower | trim) -}}
+{{- end -}}
 {{- $requireAuth := or (eq $requireAuthRaw "true") (eq $requireAuthRaw "1") -}}
 {{- if not $requireAuth }}
 {{- fail "ingestion-gateway: gatewayEnabled=true requires requireAuth=true to prevent unauthenticated public metrics ingestion" }}
 {{- end }}
 {{- if eq $gatewayHostname "" }}
 {{- fail "ingestion-gateway: gatewayEnabled=true requires a valid gatewayHostname to prevent exposing the route on all gateway domains" }}
+{{- end }}
+{{- $cidrStr := ($ig.gatewayLbProxyCidrs | default $params.gatewayLbProxyCidrs | default "130.211.0.0/22,35.191.0.0/16") | toString -}}
+{{- $lbProxyCidrs := list -}}
+{{- range $cidr := splitList "," $cidrStr -}}
+  {{- $trimmed := $cidr | trim -}}
+  {{- if ne $trimmed "" -}}
+    {{- $lbProxyCidrs = append $lbProxyCidrs $trimmed -}}
+  {{- end -}}
+{{- end -}}
+{{- if eq (len $lbProxyCidrs) 0 }}
+{{- fail "ingestion-gateway: gatewayLbProxyCidrs must contain at least one valid CIDR when gatewayEnabled=true" }}
 {{- end }}
 apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
@@ -40,10 +64,8 @@ spec:
   parentRefs:
     - name: {{ $gatewayName }}
       sectionName: https
-  {{- if ne $gatewayHostname "" }}
   hostnames:
     - {{ $gatewayHostname | quote }}
-  {{- end }}
   rules:
     - matches:
         - path:
@@ -83,13 +105,12 @@ spec:
     - Ingress
   ingress:
     - from:
-        {{- $cidrStr := ($ig.gatewayLbProxyCidrs | default $params.gatewayLbProxyCidrs | default "130.211.0.0/22,35.191.0.0/16") | toString }}
-        {{- $lbProxyCidrs := splitList "," $cidrStr }}
         {{- range $cidr := $lbProxyCidrs }}
         - ipBlock:
-            cidr: {{ $cidr | trim | quote }}
+            cidr: {{ $cidr | quote }}
         {{- end }}
       ports:
         - protocol: TCP
           port: {{ $port }}
+{{- end }}
 {{- end }}

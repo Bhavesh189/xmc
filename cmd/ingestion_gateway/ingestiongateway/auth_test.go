@@ -20,32 +20,139 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+
 	"xmanager_cloud/pkg/auth/oauth2"
 )
 
 func TestAuthMiddleware(t *testing.T) {
 	jwtSecret := "my-secret-that-must-be-long-enough-for-hs256"
-	token, _ := oauth2.GenerateSessionToken("user@example.com", "Test User", "", time.Hour, []byte(jwtSecret))
+	otherSecret := "a-different-secret-that-is-also-32-bytes-long"
+
+	validCLIToken, err := oauth2.GenerateCLISessionToken("user@example.com", "Test User", "jti-1", time.Hour, []byte(jwtSecret))
+	if err != nil {
+		t.Fatalf("GenerateCLISessionToken() failed: %v", err)
+	}
+	expiredCLIToken, err := oauth2.GenerateCLISessionToken("user@example.com", "Test User", "jti-2", -time.Minute, []byte(jwtSecret))
+	if err != nil {
+		t.Fatalf("GenerateCLISessionToken(expired) failed: %v", err)
+	}
+	wrongSecretToken, err := oauth2.GenerateCLISessionToken("user@example.com", "Test User", "jti-3", time.Hour, []byte(otherSecret))
+	if err != nil {
+		t.Fatalf("GenerateCLISessionToken(wrong secret) failed: %v", err)
+	}
+	frontendToken, err := oauth2.GenerateSessionToken("user@example.com", "Test User", "", time.Hour, []byte(jwtSecret))
+	if err != nil {
+		t.Fatalf("GenerateSessionToken() failed: %v", err)
+	}
 
 	tests := []struct {
-		name       string
-		reqAuth    bool
-		secret     string
-		authHeader string
-		wantCode   int
+		name              string
+		reqAuth           bool
+		secret            string
+		authHeader        string
+		wantCode          int
+		wantFailureReason string
 	}{
-		{"disabled", false, "", "", http.StatusOK},
-		{"missing token when required", true, jwtSecret, "", http.StatusUnauthorized},
-		{"valid token", true, jwtSecret, "Bearer " + token, http.StatusOK},
-		{"invalid token", true, jwtSecret, "Bearer bogus", http.StatusUnauthorized},
+		{
+			name:     "disabled passthrough",
+			reqAuth:  false,
+			secret:   "",
+			wantCode: http.StatusOK,
+		},
+		{
+			name:              "missing Authorization header",
+			reqAuth:           true,
+			secret:            jwtSecret,
+			wantCode:          http.StatusUnauthorized,
+			wantFailureReason: "missing_token",
+		},
+		{
+			name:              "non-Bearer Authorization header",
+			reqAuth:           true,
+			secret:            jwtSecret,
+			authHeader:        "Basic dXNlcjpwYXNz",
+			wantCode:          http.StatusUnauthorized,
+			wantFailureReason: "missing_token",
+		},
+		{
+			name:              "empty Bearer token",
+			reqAuth:           true,
+			secret:            jwtSecret,
+			authHeader:        "Bearer   ",
+			wantCode:          http.StatusUnauthorized,
+			wantFailureReason: "missing_token",
+		},
+		{
+			name:       "valid CLI JWT",
+			reqAuth:    true,
+			secret:     jwtSecret,
+			authHeader: "Bearer " + validCLIToken,
+			wantCode:   http.StatusOK,
+		},
+		{
+			name:       "secret configured enforces auth even when requireAuth false",
+			reqAuth:    false,
+			secret:     jwtSecret,
+			authHeader: "Bearer " + validCLIToken,
+			wantCode:   http.StatusOK,
+		},
+		{
+			name:              "secret configured rejects missing header even when requireAuth false",
+			reqAuth:           false,
+			secret:            jwtSecret,
+			wantCode:          http.StatusUnauthorized,
+			wantFailureReason: "missing_token",
+		},
+		{
+			name:              "dashboard FrontendAudience token rejected",
+			reqAuth:           true,
+			secret:            jwtSecret,
+			authHeader:        "Bearer " + frontendToken,
+			wantCode:          http.StatusUnauthorized,
+			wantFailureReason: "invalid_token",
+		},
+		{
+			name:              "expired CLI JWT rejected",
+			reqAuth:           true,
+			secret:            jwtSecret,
+			authHeader:        "Bearer " + expiredCLIToken,
+			wantCode:          http.StatusUnauthorized,
+			wantFailureReason: "invalid_token",
+		},
+		{
+			name:              "wrong signing secret rejected",
+			reqAuth:           true,
+			secret:            jwtSecret,
+			authHeader:        "Bearer " + wrongSecretToken,
+			wantCode:          http.StatusUnauthorized,
+			wantFailureReason: "invalid_token",
+		},
+		{
+			name:              "malformed token rejected",
+			reqAuth:           true,
+			secret:            jwtSecret,
+			authHeader:        "Bearer bogus",
+			wantCode:          http.StatusUnauthorized,
+			wantFailureReason: "invalid_token",
+		},
+		{
+			name:              "requireAuth true with empty secret fails closed",
+			reqAuth:           true,
+			secret:            "",
+			authHeader:        "Bearer " + validCLIToken,
+			wantCode:          http.StatusUnauthorized,
+			wantFailureReason: "invalid_token",
+		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg := &Config{RequireAuth: tc.reqAuth, JWTSecret: tc.secret}
-			am := NewAuthMiddleware(cfg, nil)
+			metrics := NewGatewayMetrics(prometheus.NewRegistry())
+			am := NewAuthMiddleware(tc.reqAuth, tc.secret, metrics)
 
-			req := httptest.NewRequest(http.MethodGet, "/", nil)
+			req := httptest.NewRequest(http.MethodPost, "/api/v1/metrics", nil)
 			if tc.authHeader != "" {
 				req.Header.Set("Authorization", tc.authHeader)
 			}
@@ -57,8 +164,23 @@ func TestAuthMiddleware(t *testing.T) {
 
 			handler.ServeHTTP(rr, req)
 
-			if status := rr.Code; status != tc.wantCode {
-				t.Errorf("handler returned wrong status code: got %v want %v", status, tc.wantCode)
+			if rr.Code != tc.wantCode {
+				t.Errorf("status = %d, want %d", rr.Code, tc.wantCode)
+			}
+
+			wantMissing := 0.0
+			wantInvalid := 0.0
+			if tc.wantFailureReason == "missing_token" {
+				wantMissing = 1.0
+			} else if tc.wantFailureReason == "invalid_token" {
+				wantInvalid = 1.0
+			}
+
+			if got := testutil.ToFloat64(metrics.AuthFailuresTotal.WithLabelValues("missing_token")); got != wantMissing {
+				t.Errorf("AuthFailuresTotal[missing_token] = %v, want %v", got, wantMissing)
+			}
+			if got := testutil.ToFloat64(metrics.AuthFailuresTotal.WithLabelValues("invalid_token")); got != wantInvalid {
+				t.Errorf("AuthFailuresTotal[invalid_token] = %v, want %v", got, wantInvalid)
 			}
 		})
 	}

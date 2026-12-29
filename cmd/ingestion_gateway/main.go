@@ -93,6 +93,9 @@ func resolveComponentConfig(ctx context.Context, cfg *ingestiongateway.Config, o
 // logInitializing reports the startup configuration relevant to the selected message bus, omitting
 // the settings the other backend does not use.
 func logInitializing(ctx context.Context, cfg *ingestiongateway.Config) {
+	if !cfg.RequireAuth && cfg.JWTSecret == "" {
+		logging.Warn(ctx, "Ingestion Gateway starting without authentication enabled; do not expose publicly")
+	}
 	if cfg.MessageBus == ingestiongateway.MessageBusPubSub {
 		logging.Info(ctx, "Initializing Ingestion Gateway service", "message_bus", cfg.MessageBus, "project", cfg.ProjectID, "topic", cfg.TopicName)
 		return
@@ -104,9 +107,11 @@ func logInitializing(ctx context.Context, cfg *ingestiongateway.Config) {
 func startHTTPServer(ctx context.Context, cfg *ingestiongateway.Config, metrics *ingestiongateway.GatewayMetrics, optionalProducer ...ingestiongateway.MetricProducer) *http.Server {
 	srvCfg := ingestiongateway.DefaultServerConfig(cfg.Port)
 	srvCfg.TopicName = cfg.TopicName
-	srvCfg.AuthConfig = cfg
 	if metrics != nil {
 		srvCfg.Metrics = metrics
+	}
+	if cfg.RequireAuth || cfg.JWTSecret != "" {
+		srvCfg.AuthMiddleware = ingestiongateway.NewAuthMiddleware(cfg.RequireAuth, cfg.JWTSecret, srvCfg.Metrics).Middleware
 	}
 	if len(optionalProducer) > 0 {
 		srvCfg.Producer = optionalProducer[0]

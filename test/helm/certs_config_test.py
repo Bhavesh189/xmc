@@ -383,6 +383,36 @@ class CertsConfigTest(unittest.TestCase):
         self.assertNotIn("name: xmc-bootstrap-tls", trimmed_manifests)
         self._assert_validator_secret_mounted(trimmed_values, "my-val")
 
+    def test_metrics_ingest_hostname_gated_on_opt_in_flag(self) -> None:
+        """metricsIngestHostname is omitted from TLS SANs unless gateway.metricsIngestEnabled=true."""
+        default_cert = render_template(
+            ESS_GRPC_CERT_TEMPLATE,
+            {
+                "certs.type": "letsencrypt",
+                "gateway.uiHostname": "ui.example.com",
+                "gateway.apiHostname": "api.example.com",
+                "gateway.grpcHostname": "grpc.example.com",
+            },
+        )
+        self.assertNotIn("YOUR_METRICS_INGEST_HOSTNAME", default_cert)
+        self.assertNotIn("metrics-ingest", default_cert)
+
+        default_xmc_url_cert = render_template(
+            ESS_GRPC_CERT_TEMPLATE,
+            {"certs.type": "letsencrypt", "xmcUrl": "prod.example.com"},
+        )
+        self.assertNotIn("metrics-ingest.prod.example.com", default_xmc_url_cert)
+
+        enabled_cert = render_template(
+            ESS_GRPC_CERT_TEMPLATE,
+            {
+                "certs.type": "letsencrypt",
+                "xmcUrl": "prod.example.com",
+                "gateway.metricsIngestEnabled": "true",
+            },
+        )
+        self.assertIn('"metrics-ingest.prod.example.com"', enabled_cert)
+
 
 if __name__ == "__main__":
     unittest.main()

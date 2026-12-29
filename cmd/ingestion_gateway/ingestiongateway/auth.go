@@ -15,62 +15,66 @@
 package ingestiongateway
 
 import (
-	"context"
 	"net/http"
 	"strings"
 
 	"xmanager_cloud/pkg/auth/oauth2"
 )
 
-// AuthMiddleware enforces Bearer token authentication.
+// AuthMiddleware enforces Bearer JWT authentication on metrics ingestion endpoints.
+// Only CLI-audience session tokens (oauth2.CLIAudience) are accepted so browser
+// Dashboard session cookies (oauth2.FrontendAudience) cannot be replayed here.
 type AuthMiddleware struct {
-	Config  *Config
-	Metrics *GatewayMetrics
+	requireAuth bool
+	jwtSecret   []byte
+	metrics     *GatewayMetrics
 }
 
-func NewAuthMiddleware(cfg *Config, metrics *GatewayMetrics) *AuthMiddleware {
+// NewAuthMiddleware constructs an AuthMiddleware using the given requirement flag,
+// HS256 signing secret, and optional Prometheus metrics recorder.
+func NewAuthMiddleware(requireAuth bool, jwtSecret string, metrics *GatewayMetrics) *AuthMiddleware {
 	return &AuthMiddleware{
-		Config:  cfg,
-		Metrics: metrics,
+		requireAuth: requireAuth,
+		jwtSecret:   []byte(jwtSecret),
+		metrics:     metrics,
 	}
 }
 
+// Middleware wraps next with Bearer token verification whenever authentication is
+// required or a JWT signing secret is configured.
 func (am *AuthMiddleware) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !am.Config.RequireAuth && am.Config.JWTSecret == "" {
+		if !am.requireAuth && len(am.jwtSecret) == 0 {
 			next.ServeHTTP(w, r)
 			return
 		}
 
 		authHeader := r.Header.Get("Authorization")
-		if !strings.HasPrefix(authHeader, "Bearer ") {
-			if am.Metrics != nil {
-				am.Metrics.RecordAuthFailure("missing_token")
+		tokenStr, ok := strings.CutPrefix(authHeader, "Bearer ")
+		if !ok || strings.TrimSpace(tokenStr) == "" {
+			if am.metrics != nil {
+				am.metrics.RecordAuthFailure("missing_token")
 			}
 			http.Error(w, "Unauthorized: missing or invalid Authorization header", http.StatusUnauthorized)
 			return
 		}
 
-		tokenStr := strings.TrimPrefix(authHeader, "Bearer ")
-		if am.validateToken(r.Context(), tokenStr) {
+		if am.validateToken(tokenStr) {
 			next.ServeHTTP(w, r)
 			return
 		}
 
-		if am.Metrics != nil {
-			am.Metrics.RecordAuthFailure("invalid_token")
+		if am.metrics != nil {
+			am.metrics.RecordAuthFailure("invalid_token")
 		}
 		http.Error(w, "Unauthorized: invalid token", http.StatusUnauthorized)
 	})
 }
 
-func (am *AuthMiddleware) validateToken(ctx context.Context, tokenStr string) bool {
-	// Check JWT
-	if am.Config.JWTSecret != "" {
-		if _, err := oauth2.ParseSessionToken(tokenStr, []byte(am.Config.JWTSecret), oauth2.CLIAudience, oauth2.FrontendAudience); err == nil {
-			return true
-		}
+func (am *AuthMiddleware) validateToken(tokenStr string) bool {
+	if len(am.jwtSecret) == 0 {
+		return false
 	}
-
-	return false
+	_, err := oauth2.ParseSessionToken(tokenStr, am.jwtSecret, oauth2.CLIAudience)
+	return err == nil
 }

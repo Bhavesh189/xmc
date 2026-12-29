@@ -17,10 +17,15 @@ parameters:
   minPartitions: 128
   minReplicas: 1
   requireAuth: false
+  jwtSecretName: ""
+  secretsCsiEnabled: false
   gatewayEnabled: false
   gatewayName: "xmc-gateway"
   gatewayHostname: ""
   gatewayLbProxyCidrs: "130.211.0.0/22,35.191.0.0/16"
+secrets:
+  csi:
+    enabled: false
 minReplicas: 2
 maxReplicas: 10
 serviceAccountName: "default"
