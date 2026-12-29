@@ -118,6 +118,42 @@ class TestHelmDeployer(unittest.TestCase):
             '        memory: "64Mi"',
             values,
         )
+        self.assertNotIn("metrics:\n  clickhouse:", values)
+        self.assertNotIn("clickhouse-secret", values)
+
+    def test_generate_values_file_uses_existing_clickhouse_secret_for_hpo_modes(self) -> None:
+        for mode_name, hpo, hpo_chart in (
+            ("hpo", True, False),
+            ("hpo_chart", False, True),
+        ):
+            with self.subTest(mode=mode_name):
+                hpo_cfg = E2EConfig(
+                    project_id="test-proj",
+                    spanner_instance="test-inst",
+                    cluster_name="test-cluster",
+                    kind_bin="kind",
+                    workspace_root="/workspace",
+                    screenshots_dir=self.screenshots_dir,
+                    temp_dir=self.tmp_dir.name,
+                    hpo=hpo,
+                    hpo_chart=hpo_chart,
+                )
+                hpo_deployer = HelmDeployer(hpo_cfg)
+                hpo_deployer._generate_values_file()
+
+                with open(hpo_deployer.values_file, encoding="utf-8") as f:
+                    values = f.read()
+
+                self.assertIn("dashboardServiceDeployment:\n  enabled: true", values)
+                self.assertIn(
+                    'dashboard_service_custom_image: "dashboard_service_image:latest"', values
+                )
+                self.assertIn("gateway:\n  enabled: false\n  gke:\n    enabled: false", values)
+                self.assertIn(
+                    'metrics:\n  clickhouse:\n    existingSecret: "clickhouse-secret"\n',
+                    values,
+                )
+                self.assertNotIn("metrics:\n  clickhouse:\n    password:", values)
 
     def test_generate_values_file_for_postgres(self) -> None:
         pg_cfg = E2EConfig(
