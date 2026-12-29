@@ -183,4 +183,21 @@ func TestCompleteStudyFinalization_Handler(t *testing.T) {
 			t.Errorf("error = %v, want InvalidArgument", err)
 		}
 	})
+
+	t.Run("invalid_study_result_invalid_argument", func(t *testing.T) {
+		st := &storage.MockStorage{
+			ComponentRepository: newHPOComponentRepo(testStudyControllerSA),
+		}
+		srv := newTestServer(t,
+			withAuthorizer(&mockAuthenticator{email: testStudyControllerSA}),
+			withStorage(st),
+		)
+		_, err := srv.CompleteStudyFinalization(ctx, &msgpb.CompleteStudyFinalizationRequest{
+			Name:        "experiments/123",
+			StudyResult: &msgpb.StudyResult{Outcome: msgpb.StudyResult_BEST_TRIAL_FOUND},
+		})
+		if !errors.Is(err, grpcerr.ErrInvalidArgument) {
+			t.Errorf("error = %v, want InvalidArgument", err)
+		}
+	})
 }

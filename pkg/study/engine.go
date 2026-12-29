@@ -27,6 +27,18 @@ import (
 // be retried across reconcile ticks.
 var ErrInvalidStudyConfig = errors.New("invalid study config")
 
+// TrialState represents the terminal state of a trial in the optimization engine.
+type TrialState int
+
+const (
+	// TrialStateUnspecified indicates a non-terminal or unknown trial state.
+	TrialStateUnspecified TrialState = iota
+	// TrialStateSucceeded indicates a feasible completed trial with a final measurement.
+	TrialStateSucceeded
+	// TrialStateInfeasible indicates a trial marked infeasible in the optimization engine.
+	TrialStateInfeasible
+)
+
 // TrialSuggestion holds a suggested Vizier trial ID and its converted parameter values.
 type TrialSuggestion struct {
 	TrialID    string
@@ -52,9 +64,9 @@ type StudyEngine interface {
 	// SuggestTrials requests up to count trial suggestions for studyName using clientID for
 	// idempotent retry semantics.
 	SuggestTrials(ctx context.Context, studyName string, count int32, clientID string) ([]TrialSuggestion, error)
-	// ListTerminalTrialIDs returns the set of trial IDs under studyName that are already in a
-	// terminal state (SUCCEEDED or INFEASIBLE) in the backend engine.
-	ListTerminalTrialIDs(ctx context.Context, studyName string) (map[string]bool, error)
+	// ListTerminalTrialStates returns the terminal state (SUCCEEDED or INFEASIBLE) of each
+	// terminal trial under studyName in the backend engine.
+	ListTerminalTrialStates(ctx context.Context, studyName string) (map[string]TrialState, error)
 	// CompleteTrial marks the trial identified by params as SUCCEEDED or INFEASIBLE in the backend
 	// engine.
 	CompleteTrial(ctx context.Context, params CompleteTrialParams) error

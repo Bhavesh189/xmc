@@ -497,22 +497,22 @@ func TestEngine_SuggestTrials(t *testing.T) {
 	})
 }
 
-func TestEngine_ListTerminalTrialIDs(t *testing.T) {
+func TestEngine_ListTerminalTrialStates(t *testing.T) {
 	t.Parallel()
 	const studyName = "owners/xmc/studies/study-42"
 
 	t.Run("input validation rejects nil engine and empty studyName", func(t *testing.T) {
 		t.Parallel()
 		var nilEngine *Engine
-		if _, err := nilEngine.ListTerminalTrialIDs(context.Background(), studyName); err == nil {
-			t.Fatal("(*Engine)(nil).ListTerminalTrialIDs() = nil, want error")
+		if _, err := nilEngine.ListTerminalTrialStates(context.Background(), studyName); err == nil {
+			t.Fatal("(*Engine)(nil).ListTerminalTrialStates() = nil, want error")
 		}
-		if _, err := (&Engine{}).ListTerminalTrialIDs(context.Background(), studyName); err == nil {
-			t.Fatal("(&Engine{}).ListTerminalTrialIDs() = nil, want error")
+		if _, err := (&Engine{}).ListTerminalTrialStates(context.Background(), studyName); err == nil {
+			t.Fatal("(&Engine{}).ListTerminalTrialStates() = nil, want error")
 		}
 		srv := &fakeVizierServer{}
-		if _, err := newBufconnEngine(t, srv).ListTerminalTrialIDs(context.Background(), ""); err == nil {
-			t.Fatal("ListTerminalTrialIDs(\"\") = nil, want error")
+		if _, err := newBufconnEngine(t, srv).ListTerminalTrialStates(context.Background(), ""); err == nil {
+			t.Fatal("ListTerminalTrialStates(\"\") = nil, want error")
 		}
 		if len(srv.listReqs) != 0 {
 			t.Fatalf("ListTrials RPC calls = %d, want 0", len(srv.listReqs))
@@ -524,10 +524,10 @@ func TestEngine_ListTerminalTrialIDs(t *testing.T) {
 		tests := []struct {
 			name    string
 			pages   map[string]*vizierpb.ListTrialsResponse
-			want    map[string]bool
+			want    map[string]study.TrialState
 			wantErr bool
 		}{
-			{name: "empty trial list", pages: map[string]*vizierpb.ListTrialsResponse{"": {}}, want: map[string]bool{}},
+			{name: "empty trial list", pages: map[string]*vizierpb.ListTrialsResponse{"": {}}, want: map[string]study.TrialState{}},
 			{
 				name: "mixed active, succeeded, infeasible, and paginated results",
 				pages: map[string]*vizierpb.ListTrialsResponse{
@@ -549,7 +549,7 @@ func TestEngine_ListTerminalTrialIDs(t *testing.T) {
 						},
 					},
 				},
-				want: map[string]bool{"t-succ": true, "t-infeas": true},
+				want: map[string]study.TrialState{"t-succ": study.TrialStateSucceeded, "t-infeas": study.TrialStateInfeasible},
 			},
 			{
 				name:    "repeating next_page_token fails",
@@ -566,18 +566,18 @@ func TestEngine_ListTerminalTrialIDs(t *testing.T) {
 						return tc.pages[req.GetPageToken()], nil
 					},
 				}
-				got, err := newBufconnEngine(t, srv).ListTerminalTrialIDs(context.Background(), studyName)
+				got, err := newBufconnEngine(t, srv).ListTerminalTrialStates(context.Background(), studyName)
 				if tc.wantErr {
 					if err == nil {
-						t.Fatal("ListTerminalTrialIDs() = nil, want error")
+						t.Fatal("ListTerminalTrialStates() = nil, want error")
 					}
 					return
 				}
 				if err != nil {
-					t.Fatalf("ListTerminalTrialIDs() error = %v", err)
+					t.Fatalf("ListTerminalTrialStates() error = %v", err)
 				}
 				if diff := cmp.Diff(tc.want, got); diff != "" {
-					t.Fatalf("ListTerminalTrialIDs() mismatch (-want +got):\n%s", diff)
+					t.Fatalf("ListTerminalTrialStates() mismatch (-want +got):\n%s", diff)
 				}
 				if len(srv.listReqs) == 0 || srv.listReqs[0].GetParent() != studyName {
 					t.Fatalf("listReqs = %+v, want parent=%q", srv.listReqs, studyName)
@@ -592,9 +592,9 @@ func TestEngine_ListTerminalTrialIDs(t *testing.T) {
 			srv := &fakeVizierServer{listFn: func(context.Context, *vizierpb.ListTrialsRequest) (*vizierpb.ListTrialsResponse, error) {
 				return nil, status.Error(code, "transient failure")
 			}}
-			_, err := newBufconnEngine(t, srv).ListTerminalTrialIDs(context.Background(), studyName)
+			_, err := newBufconnEngine(t, srv).ListTerminalTrialStates(context.Background(), studyName)
 			if err == nil || errors.Is(err, study.ErrInvalidStudyConfig) || status.Code(err) != code {
-				t.Fatalf("ListTerminalTrialIDs(code=%s) = %v, want retryable code %s", code, err, code)
+				t.Fatalf("ListTerminalTrialStates(code=%s) = %v, want retryable code %s", code, err, code)
 			}
 		}
 	})

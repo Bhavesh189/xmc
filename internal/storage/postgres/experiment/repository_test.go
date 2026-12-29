@@ -1349,3 +1349,53 @@ func TestListStaleStudies(t *testing.T) {
 		}
 	})
 }
+
+func TestStudyResult_RoundTrip(t *testing.T) {
+	ctx := context.Background()
+	_, essPool := postgrestest.Setup(ctx, t)
+	repo := NewRepository(essPool)
+
+	exp := prototest.Modify(baseExperiment, func(e *essmsgpb.Experiment) {
+		e.Name = "experiments/501"
+		e.ExperimentType = essmsgpb.Experiment_STUDY
+		e.TypeConfig = &essmsgpb.Experiment_StudyConfig{StudyConfig: experimenttest.StudyConfig()}
+		e.Status.StudyFinalizationPending = true
+	})
+	seedExperiment(ctx, t, essPool, exp)
+
+	fetched, err := repo.FetchExperiment(ctx, 501)
+	if err != nil {
+		t.Fatalf("FetchExperiment(501) failed: %v", err)
+	}
+	if fetched.GetStudyResult() != nil {
+		t.Errorf("initial StudyResult = %v, want nil", fetched.GetStudyResult())
+	}
+
+	wantResult := &essmsgpb.StudyResult{
+		Outcome: essmsgpb.StudyResult_BEST_TRIAL_FOUND,
+		BestTrial: &essmsgpb.StudyResult_BestTrial{
+			WorkUnit: "experiments/501/workUnits/2", TrialId: "2", ObjectiveValue: 0.91, Step: 7,
+		},
+	}
+	fetched.Status.StudyFinalizationPending = false
+	fetched.StudyResult = wantResult
+	if err := pgdb.RunInTx(ctx, essPool, func(ctx context.Context, tx pgx.Tx) error {
+		return repo.WithTx(tx).UpdateExperimentStatus(ctx, fetched)
+	}); err != nil {
+		t.Fatalf("UpdateExperimentStatus() failed: %v", err)
+	}
+	after, err := repo.FetchExperiment(ctx, 501)
+	if err != nil {
+		t.Fatalf("FetchExperiment(501) after update failed: %v", err)
+	}
+	if diff := cmp.Diff(wantResult, after.GetStudyResult(), protocmp.Transform()); diff != "" {
+		t.Errorf("FetchExperiment(501).StudyResult mismatch (-want +got):\n%s", diff)
+	}
+	listed, _, err := repo.ListExperiments(ctx, 10, "", "", "xid", 0)
+	if err != nil || len(listed) != 1 {
+		t.Fatalf("ListExperiments() = (%d items, %v), want 1 item", len(listed), err)
+	}
+	if diff := cmp.Diff(wantResult, listed[0].GetStudyResult(), protocmp.Transform()); diff != "" {
+		t.Errorf("ListExperiments()[0].StudyResult mismatch (-want +got):\n%s", diff)
+	}
+}

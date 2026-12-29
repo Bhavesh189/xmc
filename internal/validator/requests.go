@@ -202,8 +202,8 @@ func validateMetadataLimits(resource string, tags []string, notes string, urls [
 	return nil
 }
 
-// immutableExperimentPaths are the Experiment fields that only CreateExperiment sets.
-var immutableExperimentPaths = []string{"experiment_type", "study_config"}
+// immutableExperimentPaths are Experiment fields that clients cannot update via UpdateExperiment.
+var immutableExperimentPaths = []string{"experiment_type", "study_config", "study_result"}
 
 // ValidateUpdateExperimentRequest validates updates in UpdateExperimentRequest.
 func ValidateUpdateExperimentRequest(req *essmsgpb.UpdateExperimentRequest) error {
