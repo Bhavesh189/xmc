@@ -120,4 +120,96 @@ describe('parallel_coordinates_normalizer', () => {
     expect(normalized?.objective?.goal).toBe('GOAL_TYPE_UNSPECIFIED');
     expect(normalized?.trajectories[0].state).toBe('WORK_UNIT_STATE_UNSPECIFIED');
   });
+
+  it('preserves non-empty opaque trialId/trial_id strings verbatim without trimming or synthesis', () => {
+    const normalized = normalizeParallelCoordinatesData({
+      trajectories: [
+        { wid: '1', trialId: '  opaque/trial:013  ' },
+        { wid: '2', trial_id: '0' },
+        { wid: '3', trialId: 'camel-wins', trial_id: 'snake-ignored' },
+        { wid: '4', trialId: null, trial_id: 'snake-fallback' },
+      ],
+    });
+
+    expect(normalized?.trajectories.map((t) => t.trialId)).toEqual([
+      '  opaque/trial:013  ',
+      '0',
+      'camel-wins',
+      'snake-fallback',
+    ]);
+  });
+
+  it('leaves trialId undefined when absent, empty string, null, or non-string', () => {
+    const normalized = normalizeParallelCoordinatesData({
+      trajectories: [
+        { wid: '1' },
+        { wid: '2', trialId: '' },
+        { wid: '3', trial_id: '' },
+        { wid: '4', trialId: null },
+        { wid: '5', trialId: 123 },
+        { wid: '6', trial_id: 0 },
+        { wid: '7', trialId: true },
+        { wid: '8', trial_id: { id: 'nested' } },
+        { wid: '9', trialId: ['trial-1'] },
+      ],
+    });
+
+    expect(normalized?.trajectories).toHaveLength(9);
+    for (const trajectory of normalized?.trajectories ?? []) {
+      expect(trajectory.trialId).toBeUndefined();
+      expect('trialId' in trajectory).toBe(false);
+    }
+  });
+
+  it('preserves distinct trajectories with duplicate trialId, duplicate parameters, >53-bit wids, and missing objectiveValue', () => {
+    const xid = '9007199254740995';
+    const widA = '9007199254740993';
+    const widB = '9007199254740994';
+    const sharedTrialId = 'shared-trial-42';
+
+    const normalized = normalizeParallelCoordinatesData({
+      axes: [
+        { parameterId: 'lr', doubleRange: { minValue: 0.001, maxValue: 0.1 } },
+        { parameterId: 'opt', categoricalValues: { values: ['adam', 'sgd'] } },
+      ],
+      trajectories: [
+        {
+          wid: widA,
+          trialId: sharedTrialId,
+          state: 'COMPLETED',
+          numericValues: { lr: 0.01 },
+          categoricalValues: { opt: 'adam' },
+        },
+        {
+          wid: widB,
+          trial_id: sharedTrialId,
+          state: 'RUNNING',
+          numeric_values: { lr: 0.01 },
+          categorical_values: { opt: 'adam' },
+        },
+      ],
+    });
+
+    expect(normalized?.trajectories).toHaveLength(2);
+    const byKey = new Map(
+      (normalized?.trajectories ?? []).map((t) => [`${xid}:${t.wid}`, t] as const),
+    );
+    expect(byKey.size).toBe(2);
+    expect(byKey.get(`${xid}:${widA}`)).toEqual({
+      wid: widA,
+      trialId: sharedTrialId,
+      state: 'COMPLETED',
+      numericValues: { lr: 0.01 },
+      categoricalValues: { opt: 'adam' },
+    });
+    expect(byKey.get(`${xid}:${widB}`)).toEqual({
+      wid: widB,
+      trialId: sharedTrialId,
+      state: 'RUNNING',
+      numericValues: { lr: 0.01 },
+      categoricalValues: { opt: 'adam' },
+    });
+    expect(byKey.get(`${xid}:${widA}`)?.objectiveValue).toBeUndefined();
+    expect(byKey.get(`${xid}:${widB}`)?.objectiveValue).toBeUndefined();
+  });
 });
