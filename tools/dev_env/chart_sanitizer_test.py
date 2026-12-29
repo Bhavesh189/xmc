@@ -201,14 +201,17 @@ class TestChartSanitizer(unittest.TestCase):
         # Should not raise UnicodeDecodeError / ValueError
         self.sanitizer.sanitize_templates(templates)
 
-    def test_patch_image_pull_policy_handles_yml_and_decode_error(self) -> None:
+    def test_patch_image_pull_policy_handles_yml_tpl_and_decode_error(self) -> None:
         chart_dir = self.source_chart
         (chart_dir / "templates").mkdir(parents=True, exist_ok=True)
         yml_file = chart_dir / "templates" / "service.yml"
         yml_file.write_text("imagePullPolicy: Always\n", encoding="utf-8")
+        tpl_file = chart_dir / "templates" / "_helpers.tpl"
+        tpl_file.write_text('imagePullPolicy: "Always"\n', encoding="utf-8")
         corrupt_file = chart_dir / "templates" / "corrupt.yml"
         corrupt_file.write_bytes(b"\x80\xff\xfe\xfd")
 
         patched = self.sanitizer.patch_image_pull_policy(chart_dir)
-        self.assertEqual(patched, 1)
+        self.assertEqual(patched, 2)
         self.assertIn("imagePullPolicy: IfNotPresent", yml_file.read_text(encoding="utf-8"))
+        self.assertIn("imagePullPolicy: IfNotPresent", tpl_file.read_text(encoding="utf-8"))

@@ -168,8 +168,9 @@ class TestHelmDeployer(unittest.TestCase):
             content,
         )
 
+    @patch("test.e2e.lib.helm_deployer.run_cmd")
     @patch("tools.dev_env.helm_deployer.run_command")
-    def test_wait_for_rollouts(self, mock_run: MagicMock) -> None:
+    def test_wait_for_rollouts(self, mock_run: MagicMock, mock_e2e_run: MagicMock) -> None:
         def fake_run(cmd: list[str], *args: object, **kwargs: object) -> MagicMock:
             mock_res = MagicMock()
             if "get" in cmd and "deployments" in cmd:
@@ -200,7 +201,7 @@ class TestHelmDeployer(unittest.TestCase):
             capture_output=True,
             log_cmd=False,
         )
-        mock_run.assert_any_call(
+        mock_e2e_run.assert_any_call(
             [
                 "kubectl",
                 "--context",
@@ -210,6 +211,19 @@ class TestHelmDeployer(unittest.TestCase):
                 "deployment/dex",
                 "-n",
                 "dex",
+                "--timeout=120s",
+            ]
+        )
+        mock_e2e_run.assert_any_call(
+            [
+                "kubectl",
+                "--context",
+                "kind-test-kind-cluster",
+                "rollout",
+                "status",
+                "deployment/actuator-deployment",
+                "-n",
+                "xmc",
                 "--timeout=120s",
             ]
         )
@@ -231,46 +245,46 @@ class TestHelmDeployer(unittest.TestCase):
         self.assertIn("Failed to discover deployments in namespace xmc", str(ctx.exception))
         self.mock_diagnostics.capture_diagnostics.assert_called_once_with(namespace="xmc")
 
+    @patch("test.e2e.lib.helm_deployer.run_cmd")
     @patch("tools.dev_env.helm_deployer.run_command")
     def test_wait_for_rollouts_failure_triggers_diagnostics_and_raises(
-        self, mock_run: MagicMock
+        self, mock_run: MagicMock, mock_e2e_run: MagicMock
     ) -> None:
         def fake_run(cmd: list[str], *args: object, **kwargs: object) -> MagicMock:
             mock_res = MagicMock()
             if "get" in cmd and "deployments" in cmd:
                 mock_res.returncode = 0
                 mock_res.stdout = b"failed-deployment"
-            elif "rollout" in cmd and "status" in cmd:
-                raise RuntimeError("Deployment failed-deployment rollout timed out")
             else:
                 mock_res.returncode = 0
                 mock_res.stdout = b""
             return mock_res
 
         mock_run.side_effect = fake_run
+        mock_e2e_run.side_effect = RuntimeError("Deployment failed-deployment rollout timed out")
 
         with self.assertRaises(RuntimeError):
             self.deployer.wait_for_rollouts(namespace="xmc", timeout_seconds=10)
 
         self.mock_diagnostics.capture_diagnostics.assert_called_once_with(namespace="xmc")
 
+    @patch("test.e2e.lib.helm_deployer.run_cmd")
     @patch("tools.dev_env.helm_deployer.run_command")
     def test_wait_for_rollouts_diagnostics_exception_does_not_mask_rollout_failure(
-        self, mock_run: MagicMock
+        self, mock_run: MagicMock, mock_e2e_run: MagicMock
     ) -> None:
         def fake_run(cmd: list[str], *args: object, **kwargs: object) -> MagicMock:
             mock_res = MagicMock()
             if "get" in cmd and "deployments" in cmd:
                 mock_res.returncode = 0
                 mock_res.stdout = b"broken-deployment"
-            elif "rollout" in cmd and "status" in cmd:
-                raise RuntimeError("Original rollout timeout error")
             else:
                 mock_res.returncode = 0
                 mock_res.stdout = b""
             return mock_res
 
         mock_run.side_effect = fake_run
+        mock_e2e_run.side_effect = RuntimeError("Original rollout timeout error")
         self.mock_diagnostics.capture_diagnostics.side_effect = Exception(
             "Diagnostic disk full error"
         )
@@ -282,7 +296,7 @@ class TestHelmDeployer(unittest.TestCase):
         self.mock_diagnostics.capture_diagnostics.assert_called_once_with(namespace="xmc")
 
     @patch.object(HelmDeployer, "wait_for_rollouts")
-    @patch("tools.dev_env.helm_deployer.run_command")
+    @patch("test.e2e.lib.helm_deployer.run_cmd")
     def test_deploy_executes_helm_and_restarts_gateway(
         self, mock_run: MagicMock, mock_wait: MagicMock
     ) -> None:
@@ -301,10 +315,10 @@ class TestHelmDeployer(unittest.TestCase):
             "--kube-context",
             "kind-test-kind-cluster",
             "--create-namespace",
-            "-f",
-            str(chart_dir / "values-local.yaml"),
             "-n",
             "xmc",
+            "-f",
+            str(chart_dir / "values-local.yaml"),
             "-f",
             str(self.deployer.values_file),
         ]
@@ -325,7 +339,7 @@ class TestHelmDeployer(unittest.TestCase):
         mock_wait.assert_called_once_with(namespace="xmc", timeout_seconds=60)
 
     @patch.object(HelmDeployer, "wait_for_rollouts")
-    @patch("tools.dev_env.helm_deployer.run_command")
+    @patch("test.e2e.lib.helm_deployer.run_cmd")
     def test_deploy_with_explicit_values_path(
         self, mock_run: MagicMock, mock_wait: MagicMock
     ) -> None:

@@ -37,6 +37,9 @@ var ErrDevAuthNotCompiledIn = errors.New(`non-production auth mode requested but
 // production binaries.
 func DevAuthCompiledIn() bool { return devAuthCompiledIn }
 
+// EnvOIDCIssuerURL is the environment variable name for the OIDC issuer URL.
+const EnvOIDCIssuerURL = "OIDC_ISSUER_URL"
+
 // minJWTSecretLen is the minimum length (bytes) required for JWT_SECRET when
 // authentication is enabled, so operators cannot configure a weak, easily
 // brute-forced HS256 signing key. 32 bytes matches the HS256 output size.
@@ -197,7 +200,7 @@ func LoadConfig() (*Config, error) {
 	redirectURL := getEnv("REDIRECT_URL", "http://localhost:8080/api/callback")
 	cookieDomain, allowedHosts := loadHostSettings(frontendURL, redirectURL)
 
-	oidcIssuerURL := getEnv("OIDC_ISSUER_URL", "")
+	oidcIssuerURL := getEnv(EnvOIDCIssuerURL, "")
 	defaultAuthURL, defaultTokenURL, defaultAPIURL := loadDefaultOIDCURLs(oidcIssuerURL)
 
 	clientID := getEnv("CLIENT_ID", "")

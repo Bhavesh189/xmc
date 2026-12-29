@@ -14,11 +14,20 @@
 
 """Unit tests for ImageBuilder."""
 
+import subprocess
 import unittest
+from pathlib import Path
 from unittest.mock import mock_open, patch
 
 from test.e2e.lib.config import E2EConfig
-from test.e2e.lib.image_builder import ImageBuilder
+from test.e2e.lib.image_builder import (
+    ImageBuilder,
+    build_and_load_service_images,
+    resolve_bazel_bin,
+    resolve_service_spec,
+    resolve_service_specs,
+    resolve_tarball_path,
+)
 
 
 class TestImageBuilder(unittest.TestCase):
@@ -75,10 +84,11 @@ class TestImageBuilder(unittest.TestCase):
         self.assertIn("study_controller_image:latest", images)
         self.assertIn("xmc-vizier:0.1.24", images)
 
+    @patch.object(Path, "is_file", return_value=True)
     @patch.object(ImageBuilder, "_maybe_precompile_ui")
     @patch("test.e2e.lib.image_builder.run_cmd")
     def test_build_all_with_include_hpo_builds_study_controller_and_vizier(
-        self, mock_run, mock_precompile
+        self, mock_run, mock_precompile, _mock_is_file
     ) -> None:
         mock_run.return_value.stdout = "/workspace/bazel-bin"
         builder = ImageBuilder(self.cfg, include_hpo=True)
@@ -111,10 +121,11 @@ class TestImageBuilder(unittest.TestCase):
             mock_run.call_count, 14
         )  # 1 bazel build + 1 bazel info + 11 docker load + 1 docker build
 
+    @patch.object(Path, "is_file", return_value=True)
     @patch.object(ImageBuilder, "_maybe_precompile_ui")
     @patch("test.e2e.lib.image_builder.run_cmd")
     def test_build_all_executes_parallel_bazel_and_docker_load(
-        self, mock_run, mock_precompile
+        self, mock_run, mock_precompile, _mock_is_file
     ) -> None:
         mock_run.return_value.stdout = "/workspace/bazel-bin"
         cfg = E2EConfig(
@@ -347,6 +358,148 @@ class TestImageBuilder(unittest.TestCase):
         builder = ImageBuilder(self.cfg)
         builder._maybe_precompile_ui()
         mock_run.assert_not_called()
+
+
+class TestImageBuilderFunctions(unittest.TestCase):
+    """Tests for shared module-level OCI image builder functions."""
+
+    def test_resolve_service_spec_mappings(self) -> None:
+        self.assertEqual(
+            resolve_service_spec("ui"),
+            ("cmd/ui", "ui_image_tarball", "ui-image:latest"),
+        )
+        self.assertEqual(
+            resolve_service_spec("components"),
+            ("cmd/xmc_bridge", "xmc_bridge_image_tarball", "xmc_bridge_image:latest"),
+        )
+        self.assertEqual(
+            resolve_service_spec("postgres_migrator"),
+            (
+                "internal/storage/postgres/migrations",
+                "postgres_migrator_image_tarball",
+                "postgres_migrator_image:latest",
+            ),
+        )
+        self.assertEqual(
+            resolve_service_spec("MixedCaseSvc"),
+            ("cmd/MixedCaseSvc", "MixedCaseSvc_image_tarball", "mixedcasesvc_image:latest"),
+        )
+
+    def test_resolve_service_spec_invalid_raises(self) -> None:
+        with self.assertRaises(ValueError):
+            resolve_service_spec("../escape")
+        with self.assertRaises(ValueError):
+            resolve_service_spec("")
+
+    def test_resolve_service_specs_deduplicates_preserving_order(self) -> None:
+        specs = resolve_service_specs(["ui", "components", "xmc_bridge", "ui", "actuator"])
+        self.assertEqual(
+            specs,
+            [
+                ("cmd/ui", "ui_image_tarball", "ui-image:latest"),
+                ("cmd/xmc_bridge", "xmc_bridge_image_tarball", "xmc_bridge_image:latest"),
+                ("cmd/actuator", "actuator_image_tarball", "actuator_image:latest"),
+            ],
+        )
+
+    @patch("test.e2e.lib.image_builder.run_cmd")
+    def test_resolve_bazel_bin_handles_str_bytes_and_empty(
+        self, mock_run: unittest.mock.MagicMock
+    ) -> None:
+        mock_run.return_value = subprocess.CompletedProcess(
+            args=["bazel", "info", "bazel-bin"],
+            returncode=0,
+            stdout="/repo/bazel-bin\n",
+        )
+        self.assertEqual(resolve_bazel_bin("/repo"), Path("/repo/bazel-bin"))
+
+        mock_run.return_value = subprocess.CompletedProcess(
+            args=["bazel", "info", "bazel-bin"],
+            returncode=0,
+            stdout=b"/repo/bazel-bin\n",
+        )
+        self.assertEqual(resolve_bazel_bin("/repo"), Path("/repo/bazel-bin"))
+
+        mock_run.return_value = subprocess.CompletedProcess(
+            args=["bazel", "info", "bazel-bin"],
+            returncode=0,
+            stdout="",
+        )
+        with self.assertRaises(RuntimeError):
+            resolve_bazel_bin("/repo")
+
+    def test_resolve_tarball_path_direct_fallback_and_missing(self) -> None:
+        with patch.object(Path, "is_file", return_value=True):
+            self.assertEqual(
+                resolve_tarball_path("/fake/bazel-bin", "cmd/ui", "ui_image_tarball"),
+                Path("/fake/bazel-bin/cmd/ui/ui_image_tarball.tar"),
+            )
+
+        fallback_path = Path("/repo/bazel-out/k8-opt/bin/cmd/ui/ui_image_tarball.tar")
+        with (
+            patch.object(Path, "is_file", return_value=False),
+            patch.object(Path, "is_dir", return_value=True),
+            patch.object(Path, "glob", return_value=[fallback_path]) as mock_glob,
+        ):
+            self.assertEqual(
+                resolve_tarball_path(
+                    "/fake/bazel-bin",
+                    "cmd/ui",
+                    "ui_image_tarball",
+                    workspace_root="/repo",
+                ),
+                fallback_path,
+            )
+            mock_glob.assert_called_once_with("*/bin/cmd/ui/ui_image_tarball.tar")
+
+        with (
+            patch.object(Path, "is_file", return_value=False),
+            patch.object(Path, "is_dir", return_value=False),
+        ):
+            with self.assertRaises(FileNotFoundError):
+                resolve_tarball_path(
+                    "/fake/bazel-bin",
+                    "cmd/ui",
+                    "ui_image_tarball",
+                    workspace_root="/repo",
+                )
+
+    @patch.object(Path, "is_file", return_value=True)
+    @patch("test.e2e.lib.image_builder.run_cmd")
+    def test_build_and_load_service_images_parallel_and_empty(
+        self, mock_run: unittest.mock.MagicMock, _mock_is_file: unittest.mock.MagicMock
+    ) -> None:
+        self.assertEqual(build_and_load_service_images([], "/repo"), [])
+        mock_run.assert_not_called()
+
+        mock_run.side_effect = [
+            subprocess.CompletedProcess(args=["bazel", "build"], returncode=0, stdout=""),
+            subprocess.CompletedProcess(
+                args=["bazel", "info", "bazel-bin"],
+                returncode=0,
+                stdout="/repo/bazel-bin\n",
+            ),
+            subprocess.CompletedProcess(args=["docker", "load"], returncode=0, stdout=""),
+            subprocess.CompletedProcess(args=["docker", "load"], returncode=0, stdout=""),
+        ]
+        specs = resolve_service_specs(["ui", "actuator"])
+        tags = build_and_load_service_images(specs, "/repo", parallel_load=True)
+        self.assertEqual(tags, ["ui-image:latest", "actuator_image:latest"])
+        mock_run.assert_any_call(
+            [
+                "bazel",
+                "build",
+                "//cmd/ui:ui_image_tarball",
+                "//cmd/actuator:actuator_image_tarball",
+            ],
+            cwd="/repo",
+        )
+        mock_run.assert_any_call(
+            ["docker", "load", "-i", "/repo/bazel-bin/cmd/ui/ui_image_tarball.tar"]
+        )
+        mock_run.assert_any_call(
+            ["docker", "load", "-i", "/repo/bazel-bin/cmd/actuator/actuator_image_tarball.tar"]
+        )
 
 
 if __name__ == "__main__":

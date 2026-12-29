@@ -94,10 +94,10 @@ All settings come from the environment; a `.env` file in this directory or the r
 
 ### A note on identity env vars
 
-The worker needs `XMC_XID`, `XMC_WORK_UNIT_ID` and `XMC_EXECUTION_ID` to attribute its metrics. Only the first is set by `launch.py`:
+The worker needs `XMC_XID`, `XMC_WORK_UNIT_ID`, and `XMC_EXECUTION_ID` to attribute its metrics, plus `XMC_GATEWAY_URL` to reach the Ingestion Gateway:
 
-- `XMC_WORK_UNIT_ID`, `XMC_EXECUTION_ID` and `XMC_JOB_NAME` are injected into the pod by the platform from its own labels via the downward API.
-- `XMC_XID` is **not** — the platform publishes the experiment as `XMC_EXPERIMENT_ID`, while the SDK reads `XMC_XID`, so the launcher passes it explicitly.
+- `XMC_XID`, `XMC_WORK_UNIT_ID`, `XMC_EXECUTION_ID`, and `XMC_JOB_NAME` are injected into the pod by the platform from its own labels via the downward API (any user-supplied `XMC_XID` is stripped before injection so the platform value takes precedence without duplicates).
+- `XMC_GATEWAY_URL` remains user-supplied on work units and study trial templates (`launch.py` passes `XMC_GATEWAY_URL`, and also passes `XMC_XID=str(xid)` for backwards compatibility with older clusters).
 
 This matters because the SDK **fails closed**: if any of the three is missing, or `XMC_GATEWAY_URL` is unset, every `log_metric()` call silently becomes a no-op. That is the right behaviour for a misconfigured pod, but it looks identical to a healthy run in the logs and only surfaces later as a permanently empty dashboard. `worker.py` therefore prints its resolved ingestion configuration and a clear warning at startup — check that first if the charts stay blank.
 

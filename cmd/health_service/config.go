@@ -23,7 +23,6 @@ import (
 	"xmanager_cloud/internal/auth"
 	"xmanager_cloud/internal/configutil"
 	"xmanager_cloud/internal/featureflags"
-	"xmanager_cloud/internal/logging"
 	"xmanager_cloud/internal/storage/dbconfig"
 )
 
@@ -120,11 +119,6 @@ func LoadConfig() (*Config, error) {
 	}
 	localCfg := cfg
 	localCfg.DB = dbCfg
-	iapEnv := os.Getenv("IAP_EXPECTED_ISSUER")
-	oidcEnv := os.Getenv("OIDC_ISSUER_URL")
-	if iapEnv == "" && oidcEnv == "" {
-		logging.Warn(context.Background(), "IAP_EXPECTED_ISSUER and OIDC_ISSUER_URL are not set or empty, using default issuer")
-	}
-	localCfg.IAPIssuer = auth.ResolveIAPIssuer(iapEnv, oidcEnv)
+	localCfg.IAPIssuer = auth.LoadIAPIssuer(context.Background())
 	return &localCfg, nil
 }
