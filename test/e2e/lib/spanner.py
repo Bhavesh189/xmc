@@ -81,11 +81,6 @@ class SpannerSchemaSpec:
     proto_descriptor: str
     migrations_dir: str
 
-    @property
-    def default_proto_path(self) -> str:
-        """Returns the standard workspace-relative path to the compiled proto descriptor."""
-        return os.path.join("bazel-bin", "api", "protos", self.proto_pkg, self.proto_descriptor)
-
 
 SPANNER_SCHEMAS: dict[str, SpannerSchemaSpec] = {
     "ess": SpannerSchemaSpec(
@@ -156,10 +151,7 @@ def list_databases(project_id: str, instance: str, *, log_cmd: bool = True) -> l
         *build_databases_cmd(project_id, instance, "list"),
         "--format=value(NAME)",
     ]
-    kwargs: dict[str, object] = {"capture_output": True, "check": True}
-    if not log_cmd:
-        kwargs["log_cmd"] = False
-    res = run_cmd(cmd, **kwargs)  # type: ignore[arg-type]
+    res = run_cmd(cmd, capture_output=True, check=True, log_cmd=log_cmd)
     return [line.strip().split("/")[-1] for line in (res.stdout or "").splitlines() if line.strip()]
 
 

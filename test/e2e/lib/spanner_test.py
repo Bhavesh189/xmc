@@ -91,6 +91,7 @@ class TestSpannerManager(unittest.TestCase):
             ],
             capture_output=True,
             check=True,
+            log_cmd=True,
         )
 
         # Should delete only the stale DB
