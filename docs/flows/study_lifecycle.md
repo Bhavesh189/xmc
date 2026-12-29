@@ -143,7 +143,7 @@ flowchart TD
     Acq -->|"Redis error"| RetryAcq["outcome=retry_error<br/>Warn + re-enqueue (up to 5 retries -> DLQ)"]
     Acq -->|"Acquired"| Read["ESS GetExperiment(experiments/{xid})<br/>(60s timeout, WI GSA ID token)"]
     Read -->|"NotFound / non-STUDY /<br/>(!ACTIVE && !study_finalization_pending)"| Skip["Log INFO skip<br/>release lease (2s detached)<br/>outcome=reconciled + XACK"]
-    Read -->|"Other ESS error or nil exp"| Fallback["release lease (2s detached)<br/>AddDelayedMessage 30s (Postpone 75s on release err)<br/>outcome=retry_error + re-enqueue"]
+    Read -->|"Other ESS error or nil exp"| Fallback["release lease (2s detached)<br/>AddDelayedMessage 30s (Postpone 75s on release err)<br/>outcome=retry_error -> XACK if scheduled & live (else re-enqueue)"]
     Read -->|"STUDY & (ACTIVE or<br/>study_finalization_pending)"| Sched["AddDelayedMessage(10s, 2s detached ctx)<br/>(first-wins; error -> retry_error)"]
     Sched -->|"Scheduled or already pending"| VizCreate["VizierService.CreateStudy<br/>(owners/xmc, display_name=study-{xid})"]
     VizCreate -->|"OK & !ACTIVE<br/>(study_finalization_pending)"| Finalize["ListWorkUnits -> ListTrials + CompleteTrial<br/>-> CompleteStudyFinalization -> CancelDelayedMessage"]
@@ -160,7 +160,7 @@ flowchart TD
     Dispatch -->|"Transient ESS / Vizier error"| RetryRun
     Report -->|"Transient ESS / Vizier error"| RetryRun
     VizCreate -->|"ErrInvalidStudyConfig (not cancelled)"| InvStudy["release lease -> cancel pending tick (2s detached)<br/>(no re-arm) -> outcome=invalid_study + move to DLQ + XACK"]
-    VizCreate -->|"Transient gRPC error or SIGTERM"| RetryRun["release lease -> schedule 10s (Postpone 75s on release err)<br/>outcome=retry_error + re-enqueue (up to 5 retries -> DLQ)"]
+    VizCreate -->|"Transient gRPC error or SIGTERM"| RetryRun["release lease -> schedule 10s (Postpone 75s on release err)<br/>outcome=retry_error -> XACK if scheduled & live<br/>(re-enqueue on schedule err or shutdown, up to 5 retries -> DLQ)"]
 ```
 
 ### Trial Reporting, Dispatch, & Study Completion
@@ -295,7 +295,7 @@ search-space exhaustion, and durably finalizes the study once all work units fin
 | Release timeout | `2s` (detached) | Runs `if GET == token then DEL` on `context.WithoutCancel(ctx)` so `SIGTERM` shutdown still frees the lock in Redis rather than leaving a `70s` orphan. |
 | Consumer drain | `10s` (`5s` HTTP first, promoter `Stop`+`Wait` first) | Stops and waits for `DelayedPromoter` before draining `ConsumerClient` (`2s` `XREADGROUP` block or `2s` detached lock release plus `5s` `SettleTimeout`), then closes the shared Redis client. |
 | Abandoned PEL claim | `5m` (`XAUTOCLAIM`) | Reclaims unacknowledged stream entries if a controller pod crashes (`SIGKILL` / OOM) mid-reconcile after its `70s` Redis lease has expired. |
-| ESS liveness sweep | `15s` interval / `30s` stale threshold | Every ESS replica scans `ListStaleStudies` (`ACTIVE` or `study_finalization_pending = true`, `COALESCE(LastReconcileTime, CreateTime) < now - 30s`), skips studies holding `xmc:study-reconcile-lock:{xid}` (`locked`), and enqueues a `delay == 0` tick via `AddDelayedMessage` (first-wins `dedup:{xid}` preserves `75s` postponed retries and deduplicates concurrent ESS replicas). Exported metrics: `xmc_ess_study_liveness_sweeps_total` and `xmc_ess_study_liveness_studies_total`. |
+| ESS liveness sweep | `15s` interval / `5m` stale threshold | Every ESS replica scans `ListStaleStudies` (`ACTIVE` or `study_finalization_pending = true`, `COALESCE(LastReconcileTime, CreateTime) < now - 5m`), skips studies holding `xmc:study-reconcile-lock:{xid}` (`locked`), and enqueues a `delay == 0` tick via `AddDelayedMessage` (first-wins `dedup:{xid}` preserves `75s` postponed retries and deduplicates concurrent ESS replicas). Exported metrics: `xmc_ess_study_liveness_sweeps_total` and `xmc_ess_study_liveness_studies_total`. |
 
 ### Outcomes & Observability
 
@@ -307,10 +307,14 @@ search-space exhaustion, and durably finalizes the study once all work units fin
 - **`contended`**: another worker already holds `xmc:study-reconcile-lock:{xid}`; the duplicate
   tick is acknowledged immediately without reconciling while the active holder remains responsible
   for the study.
-- **`retry_error`**: Redis lock acquisition failed, `reconcile` returned a transient error, or
-  `SIGTERM` cancelled an in-flight tick; `ConsumerClient` re-adds and acknowledges the entry up to
-  `RedisMaxRetries` (`5`) before moving it to `xmc-study-reconcile-dlq-stream` (ticks interrupted
-  after shutdown begins are always retried rather than dead-lettered unless retries are exhausted).
+- **`retry_error`**: Redis lock acquisition failed, `reconcile` returned a transient error (including
+  the `60s` reconcile timeout), delayed-tick scheduling failed, or `SIGTERM` cancelled an in-flight
+  tick. When `reconcile` fails on a live worker (`ctx.Err() == nil`) and the next delayed tick is
+  already scheduled after lease release, `HandleTask` acknowledges the stream entry instead of
+  requeuing it so the scheduled tick serves as the next attempt without growing the stream backlog
+  or dead-lettering the study. When lock acquisition fails, post-lease scheduling fails, or shutdown
+  (`ctx.Err() != nil`) interrupts the tick, `ConsumerClient` re-adds and acknowledges the entry up
+  to `RedisMaxRetries` (`5`) before moving it to `xmc-study-reconcile-dlq-stream`.
 - **`invalid_payload`**: `data` failed protojson decoding or did not carry a valid
   `experiments/{xid}` resource name; routed straight to `xmc-study-reconcile-dlq-stream` without
   acquiring the lock or retrying.

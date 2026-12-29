@@ -220,7 +220,10 @@ func TestSweepOnce_OutcomesAndMetrics(t *testing.T) {
 		t.Fatalf("sweepOnce() failed: %v", err)
 	}
 
-	wantCutoff := now.Add(-DefaultStaleThreshold)
+	if DefaultStaleThreshold != 5*time.Minute {
+		t.Fatalf("DefaultStaleThreshold = %v, want 5m", DefaultStaleThreshold)
+	}
+	wantCutoff := now.Add(-5 * time.Minute)
 	if len(store.cutoffs) != 2 || !store.cutoffs[0].Equal(wantCutoff) || !store.cutoffs[1].Equal(wantCutoff) {
 		t.Errorf("store cutoffs = %v, want two calls at %v", store.cutoffs, wantCutoff)
 	}

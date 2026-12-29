@@ -177,16 +177,9 @@ func (h *Handler) HandleTask(ctx context.Context, workerID, data string) rediscl
 		logging.Warn(ctx, "Dropping invalid study config tick", "worker_id", workerID)
 		return redisclient.TaskResult{WasRunSuccessful: false, ShouldBeRetried: false, Error: err}
 	}
-	if nextTick > 0 && h.scheduler != nil {
-		var schedErr error
-		if releaseErr != nil && !errors.Is(releaseErr, redislock.ErrLeaseLost) {
-			schedErr = scheduleReconcileTickWith(ctx, h.scheduler.PostponeDelayedMessage, name, xid, releaseFailureTickDelay)
-		} else {
-			schedErr = scheduleReconcileTick(ctx, h.scheduler, name, xid, nextTick)
-		}
-		if schedErr != nil {
-			err = errors.Join(err, schedErr)
-		}
+	nextTickScheduled, schedErr := h.scheduleNextTick(ctx, name, xid, nextTick, releaseErr)
+	if schedErr != nil {
+		err = errors.Join(err, schedErr)
 	}
 	if err != nil {
 		reconcileTicksTotal.WithLabelValues(outcomeRetryError).Inc()
@@ -195,11 +188,31 @@ func (h *Handler) HandleTask(ctx context.Context, workerID, data string) rediscl
 			logErr = ctx.Err()
 		}
 		logging.Warn(ctx, "Failed to process study reconcile tick", "worker_id", workerID, "error", logErr)
+		if nextTickScheduled && ctx.Err() == nil {
+			// Acknowledge without requeuing onto the stream; the scheduled delayed tick is the next attempt.
+			return redisclient.TaskResult{WasRunSuccessful: true, Error: err}
+		}
 		return redisclient.TaskResult{WasRunSuccessful: false, ShouldBeRetried: true, Error: err}
 	}
 	reconcileTicksTotal.WithLabelValues(outcomeReconciled).Inc()
 	logging.Info(ctx, "Processed study reconcile tick", "worker_id", workerID)
 	return redisclient.TaskResult{WasRunSuccessful: true}
+}
+
+func (h *Handler) scheduleNextTick(ctx context.Context, name string, xid int64, nextTick time.Duration, releaseErr error) (bool, error) {
+	if nextTick <= 0 || h.scheduler == nil {
+		return false, nil
+	}
+	scheduleFn := h.scheduler.AddDelayedMessage
+	delay := nextTick
+	if releaseErr != nil && !errors.Is(releaseErr, redislock.ErrLeaseLost) {
+		scheduleFn = h.scheduler.PostponeDelayedMessage
+		delay = releaseFailureTickDelay
+	}
+	if err := scheduleReconcileTickWith(ctx, scheduleFn, name, xid, delay); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (h *Handler) reconcileWithLease(ctx context.Context, workerID string, xid int64, lease Lease) (nextTick time.Duration, releaseErr error, err error) {

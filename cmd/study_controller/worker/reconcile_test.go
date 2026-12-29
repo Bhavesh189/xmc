@@ -45,6 +45,7 @@ import (
 	taskpb "xmanager_cloud/api/protos/task_queue"
 	"xmanager_cloud/cmd/study_controller/essclient"
 	"xmanager_cloud/internal/experiment/experimenttest"
+	"xmanager_cloud/internal/kubernetes/common/constants"
 	"xmanager_cloud/internal/logging"
 	"xmanager_cloud/internal/redislock"
 	"xmanager_cloud/internal/task_queue_redis/redisclient"
@@ -366,10 +367,10 @@ func TestESSReconciler_GateMatrix(t *testing.T) {
 			wantDelay:         10 * time.Second,
 		},
 		{
-			name:              "active STUDY transient engine error retries",
+			name:              "active STUDY transient engine error acknowledges onto scheduled tick",
 			exp:               activeStudy,
 			engineErr:         status.Error(codes.Unavailable, "vizier down"),
-			wantRetry:         true,
+			wantSuccess:       true,
 			wantErrCode:       codes.Unavailable,
 			wantEngineCalls:   1,
 			wantScheduleCalls: 2,
@@ -429,27 +430,27 @@ func TestESSReconciler_GateMatrix(t *testing.T) {
 		},
 		{name: "NotFound is skipped and ACKed without scheduling", err: status.Error(codes.NotFound, "not found"), wantSuccess: true, wantLogs: []string{"Skipping study reconcile tick: experiment not found"}},
 		{name: "wrapped NotFound is skipped and ACKed without scheduling", err: fmt.Errorf("wrap: %w", status.Error(codes.NotFound, "not found")), wantSuccess: true, wantLogs: []string{"Skipping study reconcile tick: experiment not found"}},
-		{name: "nil experiment schedules 30s fallback tick and retries", exp: nil, wantRetry: true, wantScheduleCalls: 1, wantDelay: 30 * time.Second},
+		{name: "nil experiment schedules 30s fallback tick and acknowledges", exp: nil, wantSuccess: true, wantScheduleCalls: 1, wantDelay: 30 * time.Second},
 		{
-			name:              "Unavailable schedules 30s fallback tick and retries",
+			name:              "Unavailable schedules 30s fallback tick and acknowledges",
 			err:               status.Error(codes.Unavailable, "ess restarting"),
-			wantRetry:         true,
+			wantSuccess:       true,
 			wantErrCode:       codes.Unavailable,
 			wantScheduleCalls: 1,
 			wantDelay:         30 * time.Second,
 		},
 		{
-			name:              "Internal schedules 30s fallback tick and retries",
+			name:              "Internal schedules 30s fallback tick and acknowledges",
 			err:               status.Error(codes.Internal, "db error"),
-			wantRetry:         true,
+			wantSuccess:       true,
 			wantErrCode:       codes.Internal,
 			wantScheduleCalls: 1,
 			wantDelay:         30 * time.Second,
 		},
 		{
-			name:              "PermissionDenied schedules 30s fallback tick and retries",
+			name:              "PermissionDenied schedules 30s fallback tick and acknowledges",
 			err:               status.Error(codes.PermissionDenied, "not authorized"),
-			wantRetry:         true,
+			wantSuccess:       true,
 			wantErrCode:       codes.PermissionDenied,
 			wantScheduleCalls: 1,
 			wantDelay:         30 * time.Second,
@@ -619,7 +620,7 @@ func TestESSReconciler_GateMatrix(t *testing.T) {
 			{name: "release ok keeps 10s", exp: activeStudy, releaseErr: nil, wantDelay: 10 * time.Second, wantOK: true},
 			{name: "ErrLeaseLost keeps 10s", exp: activeStudy, releaseErr: redislock.ErrLeaseLost, wantDelay: 10 * time.Second, wantOK: true},
 			{name: "active STUDY with pending 10s tick plus transport error postpones to 75s", exp: activeStudy, releaseErr: errors.New("redis connection reset"), wantDelay: defaultLeaseTTL + 5*time.Second, wantOK: true},
-			{name: "ESS error with pending 10s tick plus transport error postpones to 75s", essErr: status.Error(codes.Unavailable, "ess down"), prePending: true, releaseErr: errors.New("redis connection reset"), wantDelay: defaultLeaseTTL + 5*time.Second},
+			{name: "ESS error with pending 10s tick plus transport error postpones to 75s", essErr: status.Error(codes.Unavailable, "ess down"), prePending: true, releaseErr: errors.New("redis connection reset"), wantDelay: defaultLeaseTTL + 5*time.Second, wantOK: true},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				reader := &fakeExperimentReader{exp: tc.exp, err: tc.essErr}
@@ -659,8 +660,8 @@ func TestESSReconciler_GateMatrix(t *testing.T) {
 		}}
 		h, _ := NewHandler(HandlerParams{Locker: &fakeLocker{lease: lease}, Reconcile: reconcile, Scheduler: sched})
 		res := h.HandleTask(context.Background(), "worker-1", `{"experiment":"experiments/42"}`)
-		if !res.ShouldBeRetried || engine.calls != 0 {
-			t.Fatalf("HandleTask() = %+v (engineCalls=%d), want retry without CreateStudy", res, engine.calls)
+		if !res.WasRunSuccessful || res.ShouldBeRetried || engine.calls != 0 {
+			t.Fatalf("HandleTask() = %+v (engineCalls=%d), want ACK onto postponed tick without CreateStudy", res, engine.calls)
 		}
 		if got := sched.DelayedMessages["42"].Delay; got < defaultLeaseTTL || got != defaultLeaseTTL+5*time.Second {
 			t.Fatalf("stored DelayedMessages[42].Delay = %v, want %v (>= %v)", got, defaultLeaseTTL+5*time.Second, defaultLeaseTTL)
@@ -1392,10 +1393,10 @@ func TestESSReconciler_LastTrialDelivery(t *testing.T) {
 			return reader.exp, nil
 		}
 
-		// Tick 1: ambiguous Vizier commit + lease release error -> retries with 75s HPO-18 postpone, does not finalize.
+		// Tick 1: ambiguous Vizier commit + lease release error -> acknowledges onto 75s postpone, does not finalize.
 		h1 := mustReconcileHandler(t, reader, engine, sched, &fakeLease{releaseFn: func(context.Context) error { return errors.New("redis release reset") }})
-		if res := h1.HandleTask(context.Background(), "worker-1", `{"experiment":"experiments/42"}`); !res.ShouldBeRetried || res.WasRunSuccessful {
-			t.Fatalf("tick 1 HandleTask() = %+v, want retry", res)
+		if res := h1.HandleTask(context.Background(), "worker-1", `{"experiment":"experiments/42"}`); !res.WasRunSuccessful || res.ShouldBeRetried {
+			t.Fatalf("tick 1 HandleTask() = %+v, want ACK onto postponed tick", res)
 		}
 		if len(reader.completeFinalCalls) != 0 || sched.DelayedMessages["42"].Delay != defaultLeaseTTL+5*time.Second {
 			t.Fatalf("tick 1 completeFinal=%v delay=%v, want none and %v", reader.completeFinalCalls, sched.DelayedMessages["42"].Delay, defaultLeaseTTL+5*time.Second)
@@ -1898,6 +1899,206 @@ func TestESSReconciler_ObjectiveReporting(t *testing.T) {
 			t.Fatalf("tick 3 mismatch completes=%v fin=%v", engine.completeCalls, reader.completeFinalCalls)
 		}
 	})
+}
+
+type simStreamMessage struct {
+	data           string
+	failedAttempts int
+}
+
+type simDelayedEntry struct {
+	data string
+	due  time.Time
+}
+
+// simTickQueue models Redis stream waiting entries, delayed ZSET with first-wins dedup,
+// promoteDelayedScript (deleting the dedup key on promotion), and ConsumerClient.handleResult.
+type simTickQueue struct {
+	now     time.Time
+	stream  []simStreamMessage
+	delayed map[string]simDelayedEntry
+	dlq     []simStreamMessage
+}
+
+func newSimTickQueue(start time.Time, initialPayload string) *simTickQueue {
+	return &simTickQueue{
+		now:     start,
+		stream:  []simStreamMessage{{data: initialPayload}},
+		delayed: make(map[string]simDelayedEntry),
+	}
+}
+
+func (q *simTickQueue) AddDelayedMessage(_ context.Context, data string, delay time.Duration, dedupKey string) (bool, error) {
+	if _, exists := q.delayed[dedupKey]; exists {
+		return false, nil
+	}
+	q.delayed[dedupKey] = simDelayedEntry{data: data, due: q.now.Add(delay)}
+	return true, nil
+}
+
+func (q *simTickQueue) PostponeDelayedMessage(_ context.Context, data string, minDelay time.Duration, dedupKey string) (bool, error) {
+	due := q.now.Add(minDelay)
+	cur, exists := q.delayed[dedupKey]
+	if !exists {
+		q.delayed[dedupKey] = simDelayedEntry{data: data, due: due}
+		return true, nil
+	}
+	if cur.due.Before(due) {
+		cur.due = due
+		q.delayed[dedupKey] = cur
+		return true, nil
+	}
+	return false, nil
+}
+
+func (q *simTickQueue) CancelDelayedMessage(_ context.Context, dedupKey string) (bool, error) {
+	if _, exists := q.delayed[dedupKey]; !exists {
+		return false, nil
+	}
+	delete(q.delayed, dedupKey)
+	return true, nil
+}
+
+func (q *simTickQueue) promoteDue() {
+	for k, entry := range q.delayed {
+		if !entry.due.After(q.now) {
+			q.stream = append(q.stream, simStreamMessage{data: entry.data})
+			delete(q.delayed, k)
+		}
+	}
+}
+
+func (q *simTickQueue) advance(d time.Duration) {
+	q.now = q.now.Add(d)
+	q.promoteDue()
+}
+
+func (q *simTickQueue) advanceToNextDue() bool {
+	var earliest time.Time
+	for _, entry := range q.delayed {
+		if earliest.IsZero() || entry.due.Before(earliest) {
+			earliest = entry.due
+		}
+	}
+	if earliest.IsZero() {
+		return false
+	}
+	if earliest.After(q.now) {
+		q.now = earliest
+	}
+	q.promoteDue()
+	return true
+}
+
+func (q *simTickQueue) pop() (simStreamMessage, bool) {
+	if len(q.stream) == 0 {
+		return simStreamMessage{}, false
+	}
+	msg := q.stream[0]
+	q.stream = q.stream[1:]
+	return msg, true
+}
+
+func (q *simTickQueue) settle(msg simStreamMessage, res redisclient.TaskResult) {
+	if res.WasRunSuccessful {
+		return
+	}
+	msg.failedAttempts++
+	if res.ShouldBeRetried && msg.failedAttempts <= constants.RedisMaxRetries {
+		q.stream = append(q.stream, msg)
+		return
+	}
+	q.dlq = append(q.dlq, msg)
+}
+
+func TestHandleTask_AlwaysFailingStudyBoundsWaitingTicks(t *testing.T) {
+	activeStudy := studyExperiment(spb.ExperimentStatus_ACTIVE, spb.ExperimentStatus_LAUNCHING, false, experimenttest.StudyConfig())
+
+	tests := []struct {
+		name         string
+		essErr       error
+		engineErr    error
+		tickDuration time.Duration
+	}{
+		{
+			name:         "fast failing ticks under 10s",
+			engineErr:    status.Error(codes.Unavailable, "vizier unavailable"),
+			tickDuration: time.Second,
+		},
+		{
+			name:         "slow failing ticks longer than 10s promote mid-reconcile",
+			engineErr:    context.DeadlineExceeded,
+			tickDuration: 60 * time.Second,
+		},
+		{
+			name:         "GetExperiment always failing uses 30s fallback",
+			essErr:       status.Error(codes.Unavailable, "ess unavailable"),
+			tickDuration: 2 * time.Second,
+		},
+	}
+
+	const cycles = 20
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			q := newSimTickQueue(time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC), `{"experiment":"experiments/42"}`)
+			reader := &fakeExperimentReader{exp: activeStudy, err: tc.essErr}
+			engine := &fakeStudyEngine{
+				err: tc.engineErr,
+				onCreate: func() {
+					// Simulate elapsed time while holding the lease (including promoter firing past 10s).
+					q.advance(tc.tickDuration)
+				},
+			}
+			reconcile, err := NewESSReconciler(reader, engine, q, defaultTestMetrics())
+			if err != nil {
+				t.Fatalf("NewESSReconciler() error = %v", err)
+			}
+			h, err := NewHandler(HandlerParams{
+				Locker:    &fakeLocker{lease: &fakeLease{}},
+				Reconcile: reconcile,
+				Scheduler: q,
+			})
+			if err != nil {
+				t.Fatalf("NewHandler() error = %v", err)
+			}
+
+			before := snapshotOutcomes()
+			maxWaiting := len(q.stream)
+			for i := range cycles {
+				if len(q.stream) == 0 && !q.advanceToNextDue() {
+					t.Fatalf("cycle %d: study stalled with no stream or delayed tick", i+1)
+				}
+				if len(q.stream) > maxWaiting {
+					maxWaiting = len(q.stream)
+				}
+				msg, ok := q.pop()
+				if !ok {
+					t.Fatalf("cycle %d: expected waiting tick in stream", i+1)
+				}
+				if tc.essErr != nil {
+					q.advance(tc.tickDuration)
+				}
+				res := h.HandleTask(context.Background(), "worker-1", msg.data)
+				q.settle(msg, res)
+				if len(q.stream) > maxWaiting {
+					maxWaiting = len(q.stream)
+				}
+				if len(q.delayed) > 1 {
+					t.Fatalf("cycle %d: delayed queue len = %d, want <= 1", i+1, len(q.delayed))
+				}
+			}
+
+			if maxWaiting > 1 {
+				t.Errorf("max waiting ticks in stream over %d cycles = %d, want <= 1", cycles, maxWaiting)
+			}
+			if len(q.dlq) != 0 {
+				t.Errorf("DLQ len = %d, want 0", len(q.dlq))
+			}
+			if diff := cmp.Diff(map[string]float64{outcomeRetryError: cycles}, diffOutcomes(before)); diff != "" {
+				t.Errorf("metric deltas mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
 }
 
 func TestFinalizeStudyResult(t *testing.T) {

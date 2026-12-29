@@ -112,7 +112,7 @@ side effects for a `STUDY` (`STANDARD` experiments skip both):
   cancels the RPC: when it fails, ESS logs the error, increments
   `xmc_ess_study_reconcile_enqueue_failures_total`, and still returns the created experiment, because
   failing the RPC would make the client retry and create a duplicate study. Such a study is
-  recovered by the ESS `studysweep` liveness sweeper (`15s` interval / `30s` stale threshold). The Study Controller
+  recovered by the ESS `studysweep` liveness sweeper (`15s` interval / `5m` stale threshold). The Study Controller
   ([`cmd/study_controller`](../../cmd/study_controller)) consumes the stream asynchronously as the
   `study-controller-group` consumer group under a per-study Redis lease lock
   (`xmc:study-reconcile-lock:{xid}`), acknowledging contended duplicate ticks without reconciling; a
