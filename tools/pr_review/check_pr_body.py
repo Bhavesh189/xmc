@@ -232,13 +232,13 @@ def read_body(body_file: str) -> str:
         PR body text.
 
     Raises:
-        HandledError: If the file cannot be read.
+        HandledError: If the input cannot be read as UTF-8.
     """
-    if body_file == "-":
-        return sys.stdin.read()
     try:
+        if body_file == "-":
+            return sys.stdin.read()
         return Path(body_file).read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as e:
+    except (OSError, ValueError) as e:  # ValueError covers bad UTF-8 and NUL in the path.
         raise HandledError(
             f"Cannot read PR body file {body_file}: {e}",
             "Write the PR body to a UTF-8 markdown file (e.g. pr_body.md) and pass it "

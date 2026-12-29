@@ -9,7 +9,7 @@
 - <!-- Targeted package, binary, or deployment modifications -->
 
 ## Screenshots
-<!-- Required when production UI files (cmd/ui/app, styles.scss, index.html) change; CI checks this. Otherwise delete this section. -->
+<!-- Required when production UI files under cmd/ui change (not tests); CI checks this. Otherwise delete this section. -->
 <!-- Show each affected page. Mocked data is fine if you say so. If nothing visible changes, write: None — <reason> -->
 
 ## Assumptions

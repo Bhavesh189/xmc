@@ -23,7 +23,7 @@ on:
   merge_group:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.head_ref || github.ref || github.run_id }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -51,9 +51,12 @@ jobs:
       - name: 'Check for screenshots of UI changes'
         if: github.event_name == 'pull_request'
         env:
-          # Untrusted text: pass it through the environment, never inline in the script.
-          PR_BODY: '${{ github.event.pull_request.body }}'
+          # The checker needs only the standard library, so skip the tooling virtualenv.
+          XMC_BYPASS_VENV: '1'
         run: |
+          # Read the untrusted description from the event file: it can exceed the size limit of
+          # an environment variable and must never be expanded inline in this script.
+          jq -r '.pull_request.body // ""' "${GITHUB_EVENT_PATH}" > "${RUNNER_TEMP}/pr_body.md"
           # HEAD is GitHub's test merge, so HEAD^1 is the exact base commit it was merged into.
-          printf '%s' "${PR_BODY}" \
-            | python3 tools/pr_review/check_pr_screenshots.py --body-file - --base-ref 'HEAD^1'
+          python3 tools/pr_review/check_pr_screenshots.py \
+            --body-file "${RUNNER_TEMP}/pr_body.md" --base-ref 'HEAD^1'

@@ -196,6 +196,17 @@ class CliTest(unittest.TestCase):
         self.assertIn("Cannot read PR body file", ctx.exception.message)
         self.assertIn("--body-file", ctx.exception.instruction)
 
+    def test_undecodable_or_invalid_inputs_are_handled_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "pr_body.md"
+            path.write_bytes(b"\xff\xfe")
+            for body_file in (str(path), "nul\0byte.md"):
+                with self.subTest(body_file), self.assertRaisesRegex(HandledError, "Cannot read"):
+                    cli.read_body(body_file)
+        stdin = io.TextIOWrapper(io.BytesIO(b"\xff"), encoding="utf-8")
+        with mock.patch("sys.stdin", stdin), self.assertRaisesRegex(HandledError, "Cannot read"):
+            cli.read_body("-")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -17,9 +17,12 @@
 from __future__ import annotations
 
 import argparse
+import io
+import json
 import os
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -43,15 +46,25 @@ class VisualFilesTest(unittest.TestCase):
             "cmd/ui/app/experiment_page/experiment_page.ng.html",
             "cmd/ui/app/experiment_page/experiment_page.scss",
             "cmd/ui/app/experiment_page/experiment_page.ts",
+            "cmd/ui/consts.scss",
+            "cmd/ui/custom_colors.scss",
             "cmd/ui/index.html",
+            "cmd/ui/logo.svg",
+            "cmd/ui/main.ts",
+            "cmd/ui/static/empty_star.svg",
             "cmd/ui/styles.scss",
         ]
         other = [
             "cmd/ui/app/experiment_page/experiment_page_test.ts",
             "cmd/ui/app/experiment_page/testing/experiment_page_harness.ts",
+            "cmd/ui/app/pages/dashboards/dashboards_page_harness.ts",
+            "cmd/ui/app/common/mock_data.ts",
             "cmd/ui/app/testing/mock_dashboards.ts",
             "cmd/ui/app/protos/dashboard_service.d.ts",
             "cmd/ui/screenshot_tests/admin_panel/admin_panel.screenshot.spec.ts",
+            "cmd/ui/screenshot_tests/admin_panel/page-chromium-linux.png",
+            "cmd/ui/playwright.config.ts",
+            "cmd/ui/server.py",
             "cmd/ui/package-lock.json",
             "cmd/ui/README.md",
             "docs/cmd/ui/app/page.ts",
@@ -71,6 +84,11 @@ class HasScreenshotsOrWaiverTest(unittest.TestCase):
             "<img\n  alt='Page'\n  src='https://example.com/a.png'\n>",
             "None — renames a private method",
             "- None — renames a private method",
+            "None — renames `foo` to `bar`",
+            "![Page](<https://example.com/a.png>)",
+            '![Page](https://example.com/a.png "title")',
+            f"One stray ` backtick.\n\n{_IMAGE}\n\nAnother ` one.",
+            f"```html\n<!-- unclosed\n```\n{_IMAGE}",
         ):
             with self.subTest(section):
                 self.assertTrue(cli.has_screenshots_or_waiver(_body(section)))
@@ -92,6 +110,14 @@ class HasScreenshotsOrWaiverTest(unittest.TestCase):
             f"<!-- unclosed {_IMAGE}",
             f"`{_IMAGE}`",
             f"```\n{_IMAGE}\n```",
+            f"````\n```\n{_IMAGE}\n```\n````",
+            "```\nNone — example reason\n```",
+            "`None — example reason`",
+            "![Page](http://example.com/a.png)",
+            '<img src="http://example.com/a.png">',
+            "![Page](https://example.com/a.png",
+            '<img src="https://example.com/a.png"',
+            "<img src=\"https://example.com/a.png'>",
         ):
             with self.subTest(section):
                 self.assertFalse(cli.has_screenshots_or_waiver(_body(section)))
@@ -99,6 +125,24 @@ class HasScreenshotsOrWaiverTest(unittest.TestCase):
     def test_ignores_images_outside_the_section(self) -> None:
         self.assertFalse(cli.has_screenshots_or_waiver(f"## Summary\n{_IMAGE}\n"))
         self.assertFalse(cli.has_screenshots_or_waiver(""))
+
+    def test_comment_markers_in_earlier_sections_do_not_hide_the_section(self) -> None:
+        for earlier in (
+            "```html\n<!-- unclosed\n```",
+            "Strips `<!--` markers.",
+            "An unclosed <!-- comment.",
+        ):
+            with self.subTest(earlier):
+                body = _body(_IMAGE).replace("A thing.", earlier)
+                self.assertTrue(cli.has_screenshots_or_waiver(body))
+
+    def test_hostile_text_is_scanned_in_bounded_time(self) -> None:
+        size = 65_536  # GitHub's limit for a PR description.
+        for unit in ("<img ", "![", "`", "` ", "<!--", '<img src="https://a" ', "![a](https://"):
+            with self.subTest(unit):
+                start = time.monotonic()
+                cli.has_screenshots_or_waiver(_body(unit * (size // len(unit))))
+                self.assertLess(time.monotonic() - start, 5.0)
 
 
 class CheckPrScreenshotsTest(unittest.TestCase):
@@ -112,6 +156,7 @@ class CheckPrScreenshotsTest(unittest.TestCase):
         self.repo.mkdir()
         env = {
             "PATH": os.environ["PATH"],
+            "XMC_BYPASS_VENV": "1",
             "GIT_CONFIG_GLOBAL": os.devnull,
             "GIT_CONFIG_SYSTEM": os.devnull,
         }
@@ -152,10 +197,19 @@ class CheckPrScreenshotsTest(unittest.TestCase):
         self.assertEqual(result, {"required": True, "ui_files": ["cmd/ui/app/página.ts"]})
 
     def test_deleted_and_renamed_ui_files_count(self) -> None:
-        self._git("mv", "cmd/ui/app/old.ts", "moved.ts")
-        self._git("commit", "-q", "-m", "move")
-        with self.assertRaises(HandledError):
-            self._check("")
+        old, new = "cmd/ui/app/old.ts", "cmd/ui/app/new.ts"
+        for label, command, want in (
+            ("delete", ("rm", "-q", old), [old]),
+            ("move out", ("mv", old, "moved.ts"), [old]),
+            ("rename", ("mv", old, new), [new, old]),
+        ):
+            with self.subTest(label):
+                self._git("switch", "-q", "-C", "feature", "main")
+                self._git(*command)
+                self._git("commit", "-q", "-m", label)
+                with self.assertRaisesRegex(HandledError, "production UI file") as ctx:
+                    self._check("")
+                self.assertEqual(ctx.exception.details, {"ui_files": want})
 
     def test_test_only_and_backend_changes_are_exempt(self) -> None:
         self._commit("cmd/ui/app/page_test.ts")
@@ -170,17 +224,57 @@ class CheckPrScreenshotsTest(unittest.TestCase):
         self.assertFalse(self._check("")["required"])
 
     def test_unreadable_inputs_are_handled_errors(self) -> None:
-        with self.assertRaisesRegex(HandledError, "Cannot list files changed since missing"):
+        with self.assertRaisesRegex(HandledError, "bad revision"):
             cli.changed_files("missing")
         self._commit("cmd/ui/app/page.ts")
         args = argparse.Namespace(body_file=str(self.repo / "absent.md"), base_ref="main")
         with self.assertRaisesRegex(HandledError, "Cannot read PR body file"):
             cli.check_pr_screenshots(args)
 
+    def test_rejects_refs_that_git_could_read_as_options(self) -> None:
+        for ref in (f"--output={self.repo}/pwned", "-z", "", "a\0b", "main\n", "a b"):
+            with self.subTest(ref), self.assertRaisesRegex(HandledError, "Invalid base ref"):
+                cli.changed_files(ref)
+        self.assertEqual(list(self.repo.glob("pwned*")), [])
+        self._commit("docs/a.md")
+        self.assertEqual(cli.changed_files("HEAD^1"), ["docs/a.md"])
+
+    def test_undecodable_file_names_do_not_crash(self) -> None:
+        with open(os.fsencode(self.repo) + b"/\xff.ts", "wb"):
+            pass
+        self._git("add", "-A")
+        self._git("commit", "-q", "-m", "odd name")
+        self.assertEqual(cli.changed_files("main"), ["\ufffd.ts"])
+
+    def _run_main(self, stdin: str) -> tuple[int, dict]:
+        out, err = io.StringIO(), io.StringIO()
+        argv = ["check_pr_screenshots.py", "--body-file", "-", "--base-ref", "main"]
+        with (
+            mock.patch("sys.argv", argv),
+            mock.patch("sys.stdin", io.StringIO(stdin)),
+            mock.patch("sys.stdout", out),
+            mock.patch("sys.stderr", err),
+            self.assertRaises(SystemExit) as exit_ctx,
+        ):
+            cli.main()
+        return int(exit_ctx.exception.code or 0), json.loads(out.getvalue() or err.getvalue())
+
+    def test_main_reports_exit_code_and_json(self) -> None:
+        self._commit("cmd/ui/app/page.ts")
+
+        code, payload = self._run_main("## Summary\nText\n")
+        self.assertEqual((code, payload["error_type"]), (1, "handled"))
+        self.assertEqual(payload["details"], {"ui_files": ["cmd/ui/app/page.ts"]})
+        self.assertIn("None — <reason>", payload["instruction"])
+
+        code, payload = self._run_main(_body(_IMAGE))
+        self.assertEqual((code, payload["status"]), (0, "success"))
+        self.assertTrue(payload["result"]["required"])
+
     def test_missing_git_binary_is_a_handled_error(self) -> None:
         with (
-            mock.patch.object(cli.subprocess, "run", side_effect=FileNotFoundError("git")),
-            self.assertRaisesRegex(HandledError, "git"),
+            mock.patch.dict(os.environ, {"PATH": ""}),
+            self.assertRaisesRegex(HandledError, "Cannot run git"),
         ):
             cli.changed_files("main")
 

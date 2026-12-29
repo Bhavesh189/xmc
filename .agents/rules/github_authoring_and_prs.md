@@ -82,6 +82,9 @@ This document defines standards and policy rules for AI agents acting as **Code 
   - <Bulleted highlight of structural code adjustments>
   - <Targeted package, binary, or deployment modifications>
 
+  ## Screenshots
+  <Only when production UI files change; otherwise delete this section.>
+
   ## Assumptions
   - <Assumption made during development> — <why it was assumed> — <impact if wrong>
   - <Deferred scope or unresolved open question, if any>
