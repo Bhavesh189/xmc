@@ -27,6 +27,7 @@ py_library(
         "dex_authenticator.py",
         "helm_deployer.py",
         "hpo_deployer.py",
+        "hpo_s1_3.py",
         "image_builder.py",
         "infra_retry.py",
         "jobset_verifier.py",
@@ -96,6 +97,12 @@ py_test(
 py_test(
     name = "hpo_deployer_test",
     srcs = ["hpo_deployer_test.py"],
+    deps = [":orchestration_lib"],
+)
+
+py_test(
+    name = "hpo_s1_3_test",
+    srcs = ["hpo_s1_3_test.py"],
     deps = [":orchestration_lib"],
 )
 

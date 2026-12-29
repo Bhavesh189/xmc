@@ -170,7 +170,7 @@ python3 test/e2e/runner.py --db-backend postgres
 
 ### Opt-In HPO KinD E2E Suite (`test_hpo_e2e.py`)
 
-Run the walking-skeleton HPO scenarios (S1.1 and S1.2) on the preview [`stable-2026b`](../../deploy/profiles/stable-2026b/README.md) profile with in-KinD PostgreSQL, lightweight ClickHouse, and the dev-only Vizier fixture ([`testdata/vizier/vizier.yaml`](testdata/vizier/vizier.yaml)):
+Run the walking-skeleton HPO scenarios (S1.1, S1.2, and S1.3) on the preview [`stable-2026b`](../../deploy/profiles/stable-2026b/README.md) profile with in-KinD PostgreSQL, lightweight ClickHouse, and the dev-only Vizier fixture ([`testdata/vizier/vizier.yaml`](testdata/vizier/vizier.yaml)):
 
 ```bash
 python3 test/e2e/runner.py --hpo --allow-preview-profile --db-backend postgres
