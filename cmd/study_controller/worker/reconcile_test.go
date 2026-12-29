@@ -853,6 +853,103 @@ func TestESSReconciler_TrialDispatch(t *testing.T) {
 		}
 	}
 
+	makeActiveStudyWithAlgorithm := func(algorithm string, maxParallel, maxBudget int32) *spb.Experiment {
+		exp := makeActiveStudy(maxParallel, maxBudget)
+		exp.GetStudyConfig().Algorithm = algorithm
+		return exp
+	}
+
+	t.Run("DEFAULT requests at most one suggestion per tick while other algorithms keep full batch size", func(t *testing.T) {
+		t.Parallel()
+		tests := []struct {
+			name            string
+			exp             *spb.Experiment
+			workUnits       []*spb.WorkUnit
+			wantCount       int32
+			wantClient      string
+			wantCloseLaunch bool
+		}{
+			{
+				name:       "DEFAULT caps multiple open parallel slots to one suggestion",
+				exp:        makeActiveStudyWithAlgorithm("DEFAULT", 5, 10),
+				wantCount:  1,
+				wantClient: "study-42-trial-0",
+			},
+			{
+				name:       "DEFAULT fills remaining parallel slots one per tick",
+				exp:        makeActiveStudyWithAlgorithm("DEFAULT", 5, 10),
+				workUnits:  makeWorkUnitsWithStates(spb.WorkUnitStatus_RUNNING),
+				wantCount:  1,
+				wantClient: "study-42-trial-1",
+			},
+			{
+				name:      "DEFAULT is a no-op when parallel slots are full",
+				exp:       makeActiveStudyWithAlgorithm("DEFAULT", 2, 10),
+				workUnits: makeWorkUnitsWithStates(spb.WorkUnitStatus_RUNNING, spb.WorkUnitStatus_SCHEDULING),
+			},
+			{
+				name:            "DEFAULT closes launching after final single-trial batch reaches budget",
+				exp:             makeActiveStudyWithAlgorithm("DEFAULT", 5, 2),
+				workUnits:       makeWorkUnitsWithStates(spb.WorkUnitStatus_RUNNING),
+				wantCount:       1,
+				wantClient:      "study-42-trial-1",
+				wantCloseLaunch: true,
+			},
+			{
+				name:       "RANDOM_SEARCH keeps full batch size",
+				exp:        makeActiveStudyWithAlgorithm("RANDOM_SEARCH", 5, 10),
+				wantCount:  5,
+				wantClient: "study-42-trial-0",
+			},
+			{
+				name:       "QUASI_RANDOM_SEARCH keeps full batch size",
+				exp:        makeActiveStudyWithAlgorithm("QUASI_RANDOM_SEARCH", 4, 10),
+				wantCount:  4,
+				wantClient: "study-42-trial-0",
+			},
+			{
+				name:       "GRID_SEARCH keeps full batch size",
+				exp:        makeActiveStudyWithAlgorithm("GRID_SEARCH", 3, 10),
+				wantCount:  3,
+				wantClient: "study-42-trial-0",
+			},
+		}
+
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				reader := &fakeExperimentReader{exp: tc.exp, workUnits: tc.workUnits}
+				engine := &fakeStudyEngine{
+					suggestions: []study.TrialSuggestion{{TrialID: "suggested-1"}},
+				}
+				reconcile, err := NewESSReconciler(reader, engine, redisclient.NewFakeClient(), defaultTestMetrics())
+				if err != nil {
+					t.Fatalf("NewESSReconciler() = %v", err)
+				}
+				delay, err := reconcile(context.Background(), 42)
+				if err != nil || delay != defaultReconcileTickDelay {
+					t.Fatalf("reconcile() = (%v, %v), want (%v, nil)", delay, err, defaultReconcileTickDelay)
+				}
+				if tc.wantCount == 0 {
+					if len(engine.suggestCalls) != 0 || len(reader.batchReqs) != 0 {
+						t.Fatalf("expected no-op, got suggest=%v batch=%v", engine.suggestCalls, reader.batchReqs)
+					}
+					return
+				}
+				if len(engine.suggestCalls) != 1 || engine.suggestCalls[0].count != tc.wantCount || engine.suggestCalls[0].clientID != tc.wantClient {
+					t.Fatalf("suggestCalls = %+v, want count=%d clientID=%q", engine.suggestCalls, tc.wantCount, tc.wantClient)
+				}
+				wantLaunchCalls := []spb.ExperimentStatus_LaunchState(nil)
+				if tc.wantCloseLaunch {
+					wantLaunchCalls = []spb.ExperimentStatus_LaunchState{spb.ExperimentStatus_COMPLETED}
+				}
+				if diff := cmp.Diff(wantLaunchCalls, reader.updateLaunchCalls); diff != "" {
+					t.Fatalf("updateLaunchCalls mismatch (-want +got):\n%s", diff)
+				}
+			})
+		}
+	})
+
 	t.Run("slot math, terminal states, and 500 batch cap", func(t *testing.T) {
 		t.Parallel()
 		tests := []struct {

@@ -215,13 +215,27 @@ search-space exhaustion, and durably finalizes the study once all work units fin
 3. **Slot accounting & deterministic `SuggestTrials` LRO polling (`launch_state == LAUNCHING`)**:
    Computes `total_trials = len(work_units)`, `active_trials` (non-terminal work units plus
    `COMPLETED` trials still awaiting their objectives), and `existing_trial_ids`. Open slots are
-   `M = min(max_parallel_trials - active_trials, effective_budget - total_trials, 500)`. When
-   `M > 0`, calls `SuggestTrials` with `client_id = "study-{xid}-trial-{total_trials}"` and polls
+   `M = min(max_parallel_trials - active_trials, effective_budget - total_trials, max_batch)`, where
+   `max_batch` is `1` when `algorithm == "DEFAULT"` and `500` for `RANDOM_SEARCH`,
+   `QUASI_RANDOM_SEARCH`, and `GRID_SEARCH`. Capping `DEFAULT` to at most one suggestion per tick
+   keeps each Bayesian suggestion within the `60s` reconcile timeout and `70s` lease, so filling
+   many parallel slots on `DEFAULT` is slow by design (one new trial per `10s` tick). When `M > 0`,
+   calls `SuggestTrials` with `client_id = "study-{xid}-trial-{total_trials}"` and polls
    `GetOperation` with bounded exponential backoff (`50ms`–`2s`). Anchoring `client_id` to
    `(xid, total_trials)` ensures crash retries before `BatchCreateWorkUnits` recover the same
    assigned `ACTIVE` trials instead of leaking orphaned Vizier trials. Response decoding handles
    both `anypb.Any` (`type_url != ""`) and OSS Vizier `0.1.24`'s raw serialized payload
    (`type_url == ""`).
+   - **BYO Vizier requirements & upstream `0.1.24` limitation for `DEFAULT`**: A user-provided
+     Vizier server running `DEFAULT` (Bayesian search) must install the same extra Python packages
+     as the [dev/test Vizier fixture](../../test/e2e/testdata/vizier/requirements.txt)
+     (`tensorflow-probability==0.25.0`, `jaxopt==0.8.5`, and `typeguard==2.13.3`), clear JAX caches
+     after each suggestion (to avoid ~100 MB/suggestion growth), and run with enough memory
+     (at least `2Gi`) without a tight CPU limit. In upstream OSS Vizier `0.1.24`, if the designer
+     raises an exception or the Vizier server process is killed mid-suggestion, the persisted
+     suggestion operation stays `done = false` and retrying with the deterministic `client_id`
+     continues returning that unfinished operation; XMC intentionally keeps the deterministic
+     `client_id` to preserve duplicate-free crash recovery.
 4. **Defensive dedup & `BatchCreateWorkUnits` dispatch**: Filters out any `trial_id` already
    present in `existing_trial_ids` or duplicated within the batch, builds `WorkUnit_STANDARD`
    requests with `work_unit_id` unset, deep-cloned `trial_template.executable`, `priority`,
