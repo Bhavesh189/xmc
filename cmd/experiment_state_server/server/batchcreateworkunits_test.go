@@ -484,6 +484,12 @@ func TestBatchCreateWorkUnits_OperationInsertFailureAbortsBeforeEnqueue(t *testi
 	if resp != nil || status.Code(err) != codes.Internal || actuator.EnqueueBatchCalls != 0 || st.UpdateWorkUnitOperationCalls != 0 {
 		t.Fatalf("got (%v, %v, enqueues=%d, stopped=%d), want Internal with 0 enqueues and 0 stops", resp, err, actuator.EnqueueBatchCalls, st.UpdateWorkUnitOperationCalls)
 	}
+
+	if err := newBatchServer(t, newBatchStorage("test@example.com"), actuator).WorkUnitHandler.actuateCreatedWorkUnits(
+		context.Background(), 123, msgpb.Priority_HIGH, []*msgpb.WorkUnit{{Name: "experiments/123/workUnits/1"}}, nil, "test@example.com",
+	); !errors.Is(err, grpcerr.ErrInternal) {
+		t.Errorf("actuateCreatedWorkUnits(mismatched ops) = %v, want %v", err, grpcerr.ErrInternal)
+	}
 }
 
 func TestBatchCreateWorkUnits_CompensatesAfterCallerCancels(t *testing.T) {

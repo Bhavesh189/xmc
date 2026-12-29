@@ -160,13 +160,13 @@ func batchCreateError(err error) error {
 // already committed in the creation transaction) in one round trip. Work units whose task cannot be
 // enqueued are compensated (see compensateFailedWorkUnits) and named in the returned Internal error.
 func (h *WorkUnitHandler) actuateCreatedWorkUnits(ctx context.Context, xid int64, priority msgpb.Priority, created []*msgpb.WorkUnit, operations []*lropb.Operation, email string) error {
+	if len(operations) != len(created) {
+		return fmt.Errorf("mismatch between created work units (%d) and operations (%d): %w", len(created), len(operations), grpcerr.ErrInternal)
+	}
 	var failed []failedWorkUnit
 	var queued []createdWorkUnit
 	for i, wu := range created {
-		cwu := createdWorkUnit{wu: wu}
-		if i < len(operations) {
-			cwu.operation = operations[i]
-		}
+		cwu := createdWorkUnit{wu: wu, operation: operations[i]}
 		_, wid, err := validator.ValidateWorkUnitName(wu.GetName())
 		if err != nil {
 			failed = append(failed, failedWorkUnit{createdWorkUnit: cwu, cause: fmt.Errorf("failed to validate work unit name: %w", err)})
