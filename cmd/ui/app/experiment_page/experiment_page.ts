@@ -73,27 +73,20 @@ import { StudyConfigSummary } from './study_scorecards/study_config_summary';
 import { StudySearchSpaceScorecard } from './study_scorecards/study_search_space_scorecard';
 import { WorkUnitsTable } from './work_units_table/work_units_table';
 
-interface StopOperationCopy {
-  readonly operationName: string;
-  readonly confirmTitle: string;
-  readonly confirmMessage: string;
-  readonly successMessage: string;
-}
-
-const STANDARD_STOP_COPY: StopOperationCopy = {
-  operationName: 'stop experiment',
-  confirmTitle: 'Stop Experiment',
-  confirmMessage: 'Are you sure you want to stop all of the work units in this experiment?',
-  successMessage: 'Stopping experiment.',
-};
-
-const STUDY_STOP_COPY: StopOperationCopy = {
-  operationName: 'stop current trials',
-  confirmTitle: 'Stop Current Trials',
-  confirmMessage:
+const STOP_COPY = {
+  standard: [
+    'stop experiment',
+    'Stop Experiment',
+    'Are you sure you want to stop all of the work units in this experiment?',
+    'Stopping experiment.',
+  ],
+  study: [
+    'stop current trials',
+    'Stop Current Trials',
     'This stops the current trials, does not cancel the study, and the study may launch more trials until its budget is used. Continue?',
-  successMessage: 'Stopping current trials.',
-};
+    'Stopping current trials.',
+  ],
+} as const;
 
 const EXPERIMENT_TABS = ['work-units', 'artifacts', 'status-history'] as const;
 
@@ -174,27 +167,32 @@ export class ExperimentPage {
       if (idx >= 0) this.selectedTabIndex.set(idx);
     });
 
-    this.reloader.reloader$.pipe(takeUntilDestroyed(this.destroyRef)).subscribe(() => {
-      this.refresh();
-    });
+    this.reloader.reloader$
+      .pipe(takeUntilDestroyed(this.destroyRef))
+      .subscribe(() => this.refresh());
     this.reloader.start();
-    this.destroyRef.onDestroy(() => {
-      this.reloader.stop();
-    });
+    this.destroyRef.onDestroy(() => this.reloader.stop());
   }
 
   protected onTabIndexChange(index: number): void {
     this.selectedTabIndex.set(index);
     const tab = EXPERIMENT_TABS[index];
-    if (!tab || !this.route.snapshot) return;
-    const currentTab = this.route.snapshot.queryParamMap?.get('tab') ?? null;
-    if (currentTab === tab || (currentTab === null && tab === 'work-units')) return;
-    void this.router.navigate([], {
+    const currentTab = this.route.snapshot?.queryParamMap?.get('tab') ?? null;
+    if (
+      !tab ||
+      !this.route.snapshot ||
+      currentTab === tab ||
+      (!currentTab && tab === 'work-units')
+    ) {
+      return;
+    }
+    const opts = {
       relativeTo: this.route,
       queryParams: { tab },
-      queryParamsHandling: 'merge',
+      queryParamsHandling: 'merge' as const,
       replaceUrl: true,
-    });
+    };
+    void this.router.navigate([], opts);
   }
 
   refresh() {
@@ -204,14 +202,16 @@ export class ExperimentPage {
   }
 
   stopExperiment(experiment?: Experiment | null) {
-    const copy = this.isStudyExperiment(experiment) ? STUDY_STOP_COPY : STANDARD_STOP_COPY;
+    const [op, title, msg, ok] = this.isStudyExperiment(experiment)
+      ? STOP_COPY.study
+      : STOP_COPY.standard;
     this.executeBatchOperation(
-      /* operationName= */ copy.operationName,
-      /* confirmTitle= */ copy.confirmTitle,
-      /* confirmMessage= */ copy.confirmMessage,
-      /* loadingSubject$= */ this.isStopping$,
-      /* batchAction= */ (xid) => this.workUnitsService.batchStopWorkUnits(xid),
-      /* successMessage= */ copy.successMessage,
+      op,
+      title,
+      msg,
+      this.isStopping$,
+      (xid) => this.workUnitsService.batchStopWorkUnits(xid),
+      ok,
     );
   }
 
@@ -230,15 +230,9 @@ export class ExperimentPage {
     this.sidePanelService.openSidePanel(
       new EditExperimentFormData(
         xid,
-        /* onUpdateSuccess= */ () => {
-          this.refresh();
-        },
-        /* onUpdateStart= */ () => {
-          this.isEditing$.next(true);
-        },
-        /* onUpdateFinish= */ () => {
-          this.isEditing$.next(false);
-        },
+        () => this.refresh(),
+        () => this.isEditing$.next(true),
+        () => this.isEditing$.next(false),
       ),
     );
   }

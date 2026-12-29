@@ -98,25 +98,22 @@ describe('ExperimentPage Component', () => {
     workUnitsService.searchWorkUnits.mockReturnValue(of({ workUnits: [] }));
     artifactService.listArtifacts.mockReturnValue(of({ artifacts: [] }));
     statusMessageService.listStatusMessages.mockReturnValue(of({ statusMessages: [] }));
-    dashboardService.getChartData.mockReturnValue(
-      of({
-        plotsData: [
-          {
-            plotId: 'parallel',
-            type: PlotType.PARALLEL_COORDINATES,
-            parallelCoordinatesData: { axes: [], trajectories: [] },
-          },
-        ],
-      }),
-    );
+    const emptyParallelPlot = {
+      plotId: 'parallel',
+      type: PlotType.PARALLEL_COORDINATES,
+      parallelCoordinatesData: { axes: [], trajectories: [] },
+    };
+    dashboardService.getChartData.mockReturnValue(of({ plotsData: [emptyParallelPlot] }));
 
     const paramMap = new BehaviorSubject<ParamMap>(convertToParamMap({ xid: '123' }));
     const queryParamMap = new BehaviorSubject<ParamMap>(convertToParamMap({}));
     const mockActivatedRoute = {
       paramMap: paramMap.asObservable(),
       queryParamMap: queryParamMap.asObservable(),
-      get snapshot() {
-        return { queryParamMap: queryParamMap.value };
+      snapshot: {
+        get queryParamMap() {
+          return queryParamMap.value;
+        },
       },
     };
 
@@ -127,10 +124,7 @@ describe('ExperimentPage Component', () => {
       ],
       providers: [
         provideRouter([]),
-        {
-          provide: AUTO_REFRESH_INTERVAL_MS,
-          useValue: DEFAULT_REFRESH_INTERVAL_MS,
-        },
+        { provide: AUTO_REFRESH_INTERVAL_MS, useValue: DEFAULT_REFRESH_INTERVAL_MS },
         { provide: ExperimentService, useValue: experimentService },
         { provide: WorkUnitsService, useValue: workUnitsService },
         { provide: SnackbarService, useValue: snackbarService },
@@ -689,19 +683,16 @@ describe('ExperimentPage Component', () => {
 
     it('syncs tabs bidirectionally with ?tab= query parameter', async () => {
       bootstrap(ExperimentPage);
-      const navigateSpy = vi.spyOn(TestBed.inject(Router), 'navigate').mockResolvedValue(true);
+      const navSpy = vi.spyOn(TestBed.inject(Router), 'navigate').mockResolvedValue(true);
       const harness = await getHarness(ExperimentPageHarness);
-
       await harness.selectTab('Work Units');
-      expect(navigateSpy).not.toHaveBeenCalled();
-
+      expect(navSpy).not.toHaveBeenCalled();
       state.queryParamMap.next(convertToParamMap({ tab: 'artifacts' }));
       expect(await harness.getSelectedTabLabel()).toBe('Artifacts');
       state.queryParamMap.next(convertToParamMap({ tab: 'work-units' }));
       expect(await harness.getSelectedTabLabel()).toBe('Work Units');
-
       await harness.selectTab('Artifacts');
-      expect(navigateSpy).toHaveBeenCalledWith(
+      expect(navSpy).toHaveBeenCalledWith(
         [],
         expect.objectContaining({ queryParams: { tab: 'artifacts' }, replaceUrl: true }),
       );
