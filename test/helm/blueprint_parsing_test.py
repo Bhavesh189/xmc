@@ -148,6 +148,42 @@ class BlueprintParsingTest(unittest.TestCase):
             set_values.get("redisPassword"),
         )
 
+    def test_blueprint_exposes_configurable_helm_release_name(self) -> None:
+        """Verifies CTK v2 exposes helm_release_name while keeping the backward-compatible default."""
+        with open(find_repo_file(BLUEPRINT_PATH), encoding="utf-8") as blueprint_file:
+            blueprint = blueprint_file.read()
+        with open(find_repo_file(DEPLOYMENT_TEMPLATE_PATH), encoding="utf-8") as template_file:
+            template = template_file.read()
+
+        self.assertRegex(
+            blueprint,
+            re.compile(
+                r'^  helm_release_name:\s*"xmc-\$\(vars\.deployment_name\)-\$\(vars\.environment\)"',
+                re.MULTILINE,
+            ),
+        )
+        helm_block = extract_module_block(blueprint, "xmc_app_helm")
+        self.assertRegex(
+            helm_block,
+            re.compile(r"^\s+release_name:\s*\$\(vars\.helm_release_name\)\s*$", re.MULTILINE),
+        )
+        self.assertNotIn(
+            "release_name: xmc-$(vars.deployment_name)-$(vars.environment)", helm_block
+        )
+
+        cluster_block = extract_module_block(blueprint, "compute_cluster")
+        self.assertRegex(
+            cluster_block,
+            re.compile(
+                r"^\s+deployment_name:\s*xmc-\$\(vars\.deployment_name\)-\$\(vars\.environment\)\s*$",
+                re.MULTILINE,
+            ),
+        )
+        self.assertRegex(
+            template,
+            re.compile(r"^  #\s*helm_release_name:", re.MULTILINE),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
