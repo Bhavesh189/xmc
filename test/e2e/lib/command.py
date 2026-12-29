@@ -16,11 +16,15 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import signal
 import subprocess
+import tempfile
 import time
+from collections.abc import Iterator
+from typing import IO
 
 from test.e2e.lib import cancellation
 
@@ -53,6 +57,7 @@ def run_cmd(
     check: bool = True,
     capture_output: bool = False,
     stoppable: bool = True,
+    input_text: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Runs a subprocess command with structured logging and timeout bounds.
 
@@ -68,6 +73,7 @@ def run_cmd(
         capture_output: Whether to capture stdout and stderr as text.
         stoppable: Whether a halted harness skips or kills the command. Teardown commands
             pass False so that they still run after a stop.
+        input_text: Text to send to the command's stdin; None inherits the harness stdin.
 
     Returns:
         The finished process.
@@ -81,9 +87,19 @@ def run_cmd(
         cancellation.CONTROLLER.raise_if_halted()
     logger.info("Executing: %s", " ".join(cmd))
     pipe = subprocess.PIPE if capture_output else None
-    with subprocess.Popen(
-        cmd, cwd=cwd, env=env, stdout=pipe, stderr=pipe, text=True, start_new_session=True
-    ) as process:
+    with (
+        _stdin_file(input_text) as stdin,
+        subprocess.Popen(
+            cmd,
+            cwd=cwd,
+            env=env,
+            stdin=stdin,
+            stdout=pipe,
+            stderr=pipe,
+            text=True,
+            start_new_session=True,
+        ) as process,
+    ):
         try:
             stdout, stderr = _communicate(process, timeout, stoppable)
         except BaseException:
@@ -92,6 +108,22 @@ def run_cmd(
     if check and process.returncode:
         raise subprocess.CalledProcessError(process.returncode, cmd, stdout, stderr)
     return subprocess.CompletedProcess(cmd, process.returncode, stdout, stderr)
+
+
+@contextlib.contextmanager
+def _stdin_file(input_text: str | None) -> Iterator[IO[str] | None]:
+    """Yields a file holding ``input_text``, or None to inherit the harness stdin.
+
+    A file is used because ``Popen.communicate`` stops sending piped input after its first
+    timeout, which would hang a command that reads slower than the halt poll interval.
+    """
+    if input_text is None:
+        yield None
+        return
+    with tempfile.TemporaryFile("w+", encoding="utf-8") as handle:
+        handle.write(input_text)
+        handle.seek(0)
+        yield handle
 
 
 def _kill_process_group(process: subprocess.Popen[str]) -> None:

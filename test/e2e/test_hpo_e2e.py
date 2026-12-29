@@ -33,8 +33,8 @@ from test.e2e.lib.config import (
 )
 from test.e2e.lib.dev_token import fetch_dex_oidc_token
 from test.e2e.lib.hpo_deployer import CLICKHOUSE_SERVICE_HOST, PROFILE_RELEASE_NAME, XMC_NAMESPACE
-from test.e2e.lib.hpo_s1_3 import run_s1_3_scenarios, stop_study_launch
-from test.e2e.lib.jobset_verifier import DEFAULT_KUBE_CONTEXT, DEFAULT_QUEUE_NAME, E2E_IMAGE
+from test.e2e.lib.hpo_s1_3 import run_s1_3_scenarios, stop_study_launch, submit_study_config
+from test.e2e.lib.jobset_verifier import DEFAULT_KUBE_CONTEXT, E2E_IMAGE
 from test.e2e.lib.polling import TransientProbeError, poll_until
 
 logger = logging.getLogger("xmc_hpo_e2e")
@@ -218,24 +218,12 @@ def _submit_study_via_sdk(title: str, max_trial_budget: int) -> int:
         max_parallel_trials=1,
         algorithm="RANDOM_SEARCH",
     )
-    with xm_cloud.create_experiment(experiment_title=title) as experiment:
-        spec = xm_cloud.KubernetesJobExecutor.Spec()
-        [exe] = experiment.package([xm.container(image_path=E2E_IMAGE, executor_spec=spec)])
-        executor = xm_cloud.KubernetesJobExecutor(
-            requirements=xm.JobRequirements(cpu=0.1, ram=64 * xm.MiB)
-        )
-        job = xm.Job(
-            executable=exe,
-            executor=executor,
-            args=["sh", "-c", f"echo lr={xm_cloud.param('lr')}; sleep 30"],
-        )
-        settings = xm_cloud.WorkUnitSettings(
-            scheduling_constraints=xm_cloud.SchedulingConstraints(queue_name=DEFAULT_QUEUE_NAME)
-        )
-        experiment.add_and_wait(
-            xm_cloud.study(job=job, study_config=study_proto, settings=settings)
-        )
-        return int(experiment.experiment_id)
+    cmd = f"echo lr={xm_cloud.param('lr')}; sleep 30"
+    return submit_study_config(
+        title,
+        study_proto,
+        lambda exe, ex: xm.Job(executable=exe, executor=ex, args=["sh", "-c", cmd]),
+    )
 
 
 def assert_controller_identity_boundaries(ctx: str, grpc_endpoint: str, xid: int) -> None:
@@ -259,9 +247,14 @@ def assert_controller_identity_boundaries(ctx: str, grpc_endpoint: str, xid: int
 
     parent = f"experiments/{xid}"
     with experiment_state_api.ExperimentStateGRpcApi(endpoint=grpc_endpoint) as ess:
+        # Request validation runs before the STUDY check, so send an otherwise valid work unit.
+        study = ess.get_experiment(api_pb2.GetExperimentRequest(name=parent), timeout=15.0)
         req = api_pb2.CreateWorkUnitRequest(
             parent=parent,
-            work_unit=work_unit_pb2.WorkUnit(work_unit_type=work_unit_pb2.WorkUnit.STANDARD),
+            work_unit=work_unit_pb2.WorkUnit(
+                work_unit_type=work_unit_pb2.WorkUnit.STANDARD,
+                executable=study.study_config.trial_template.executable,
+            ),
         )
         _assert_grpc_error(
             lambda: ess.create_work_unit(req, timeout=15.0),
