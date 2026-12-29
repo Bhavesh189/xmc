@@ -33,6 +33,9 @@ CREATE PROTO BUNDLE (
   cloud.xmanager.v1.IntegerValueSpec,
   cloud.xmanager.v1.CategoricalValueSpec,
   cloud.xmanager.v1.DiscreteValueSpec,
+  cloud.xmanager.v1.StudyResult,
+  cloud.xmanager.v1.StudyResult.Outcome,
+  cloud.xmanager.v1.StudyResult.BestTrial,
 
   -- Protos used in StructuredMessages
   cloud.xmanager.v1.StructuredMessage,
@@ -161,6 +164,9 @@ CREATE TABLE Experiments (
   -- Storage-only heartbeat timestamp of the latest healthy reconcile tick for a STUDY experiment.
   -- Nullable with no DEFAULT: see migration 026.
   LastReconcileTime TIMESTAMP,
+
+  -- Experiment.study_result. NULL until study finalization writes an outcome.
+  StudyResult cloud.xmanager.v1.StudyResult,
 ) PRIMARY KEY (BitReversedXid);
 
 CREATE INDEX ExperimentsByCreator ON Experiments (Creator);

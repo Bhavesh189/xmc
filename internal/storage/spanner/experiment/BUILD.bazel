@@ -80,6 +80,7 @@ go_test(
         "//api/protos/experiment:messages_go_proto",
         "//internal/experiment/experimenttest",
         "//internal/grpcerr",
+        "//internal/logging",
         "//internal/storage",
         "//internal/storage/spanner",
         "//internal/storage/spanner/emulator",

@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"time"
 
+	longrunningpb "cloud.google.com/go/longrunning/autogen/longrunningpb"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -73,16 +74,37 @@ func stampNewWorkUnit(wu *essmsgpb.WorkUnit, now time.Time) {
 	wu.CurrentWorkUnitExecution.Status.UpdateTime, wu.CurrentWorkUnitExecution.Status.StateUpdateTime = timestamppb.New(now), timestamppb.New(now)
 }
 
-// insertWorkUnitAndSyncExperiment inserts the work unit and updates its parent experiment exp,
-// which the caller has already read in this transaction.
-func insertWorkUnitAndSyncExperiment(ctx context.Context, tx *storage.Transaction, localWU *essmsgpb.WorkUnit, exp *essmsgpb.Experiment, xid, wid int64, now time.Time) (*essmsgpb.Experiment, error) {
+func newCreateOperationMetadata(workUnitName, requester string) *essmsgpb.OperationMetadata {
+	return &essmsgpb.OperationMetadata{
+		Target:            workUnitName,
+		ActionType:        essmsgpb.OperationMetadata_CREATE,
+		OriginalRequester: requester,
+	}
+}
+
+// insertWorkUnitAndSyncExperiment inserts the work unit and its CREATE operation, records initial
+// execution history, and updates its parent experiment exp, which the caller has already read in
+// this transaction. The work unit is inserted before the operation to satisfy Spanner interleaving
+// and PostgreSQL foreign-key constraints.
+func insertWorkUnitAndSyncExperiment(ctx context.Context, tx *storage.Transaction, localWU *essmsgpb.WorkUnit, exp *essmsgpb.Experiment, xid, wid int64, requester string, now time.Time) (*essmsgpb.Experiment, *longrunningpb.Operation, error) {
 	if err := tx.WorkUnits.InsertWorkUnit(ctx, localWU); err != nil {
-		return nil, fmt.Errorf("failed to insert work unit: %w", err)
+		return nil, nil, fmt.Errorf("failed to insert work unit: %w", err)
+	}
+	if tx.Operations == nil {
+		return nil, nil, fmt.Errorf("operations repository must not be nil: %w", grpcerr.ErrInternal)
+	}
+	op, err := tx.Operations.AddWorkUnitOperation(ctx, xid, wid, newCreateOperationMetadata(localWU.GetName(), requester))
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to insert work unit operation: %w", err)
 	}
 	if err := RecordExecutionHistory(ctx, tx, xid, wid, 1, localWU.GetExecutable(), nil, localWU.GetCurrentWorkUnitExecution()); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return applyWorkUnitCreations(ctx, tx, exp, []*essmsgpb.WorkUnit{localWU}, now)
+	updatedExp, err := applyWorkUnitCreations(ctx, tx, exp, []*essmsgpb.WorkUnit{localWU}, now)
+	if err != nil {
+		return nil, nil, err
+	}
+	return updatedExp, op, nil
 }
 
 // applyWorkUnitCreations folds the creation of wus into the denormalized status and resources of
@@ -151,21 +173,23 @@ func fetchExperimentInTx(ctx context.Context, tx *storage.Transaction, xid int64
 	return exp, nil
 }
 
-// CreateWorkUnit creates a new work unit in storage. It rejects STUDY experiments with
-// ErrStudyWorkUnitCreation.
-func CreateWorkUnit(ctx context.Context, txRunner storage.TransactionRunner, wu *essmsgpb.WorkUnit) (*essmsgpb.WorkUnit, error) {
+// CreateWorkUnit creates a new work unit and its pending CREATE operation in a single transaction.
+// It rejects STUDY experiments with ErrStudyWorkUnitCreation.
+func CreateWorkUnit(ctx context.Context, txRunner storage.TransactionRunner, wu *essmsgpb.WorkUnit, requester string) (*essmsgpb.WorkUnit, *longrunningpb.Operation, error) {
 	if wu == nil {
-		return nil, fmt.Errorf("work unit cannot be nil: %w", grpcerr.ErrInvalidArgument)
+		return nil, nil, fmt.Errorf("work unit cannot be nil: %w", grpcerr.ErrInvalidArgument)
 	}
 	if txRunner == nil {
-		return nil, fmt.Errorf("transaction runner cannot be nil: %w", grpcerr.ErrInternal)
+		return nil, nil, fmt.Errorf("transaction runner cannot be nil: %w", grpcerr.ErrInternal)
 	}
 	ctx = logging.WithWorkUnitExecutionName(ctx, wu.GetCurrentWorkUnitExecution().GetName())
 	logging.Info(ctx, "Write work unit to storage", "work_unit", wu)
 
-	exp := &essmsgpb.Experiment{}
+	var exp *essmsgpb.Experiment
 	var committedWU *essmsgpb.WorkUnit
+	var committedOp *longrunningpb.Operation
 	err := txRunner.RunInTransaction(ctx, func(ctx context.Context, tx *storage.Transaction) error {
+		exp, committedWU, committedOp = nil, nil, nil
 		now := time.Now()
 		localWU := proto.Clone(wu).(*essmsgpb.WorkUnit)
 		xid, wid, err := parseNewWorkUnitName(localWU.GetName())
@@ -182,24 +206,23 @@ func CreateWorkUnit(ctx context.Context, txRunner storage.TransactionRunner, wu 
 		if err != nil {
 			return err
 		}
-		updatedExp, err := insertWorkUnitAndSyncExperiment(ctx, tx, localWU, parent, xid, wid, now)
+		updatedExp, op, err := insertWorkUnitAndSyncExperiment(ctx, tx, localWU, parent, xid, wid, requester, now)
 		if err != nil {
 			return err
 		}
-		exp = updatedExp
-		committedWU = localWU
+		exp, committedWU, committedOp = updatedExp, localWU, op
 		return nil
 	})
 	if err != nil {
 		logging.Error(ctx, "failed to create work unit", "work_unit", wu, "error", err)
-		return nil, err
+		return nil, nil, err
 	}
 
 	// Populate timestamps back onto caller's proto pointer (matching CreateExperiment behavior).
 	copyCommittedWorkUnitTimestamps(wu, committedWU)
 	logging.Info(ctx, "Written work unit to storage", "work_unit", committedWU)
 	logging.Info(ctx, "Updated experiment successfully", "experiment", exp)
-	return committedWU, nil
+	return committedWU, committedOp, nil
 }
 
 func ensureWorkUnitExecutionStatus(wu *essmsgpb.WorkUnit) {

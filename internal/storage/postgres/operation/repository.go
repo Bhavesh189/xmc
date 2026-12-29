@@ -54,42 +54,83 @@ VALUES (@xid, @workunitid, @operationid, @done, @status, @response, @operationme
 	updateOperationSQL = safesql.New(`UPDATE Operations SET Done = @done, Status = @status, Response = @response, OperationMetadata = @operationmetadata, UpdateTime = @updatetime WHERE Xid = @xid AND WorkUnitId = @workunitid AND OperationId = @operationid`)
 )
 
-var _ storage.OperationStore = (*Repository)(nil)
+var (
+	_ storage.OperationStore        = (*Repository)(nil)
+	_ storage.OperationTxRepository = (*TxRepository)(nil)
+)
 
 // Repository manages persistence for operation entities in PostgreSQL.
 type Repository struct {
 	pool *pgxpool.Pool
+	db   pgdb.DBTX
+}
+
+// TxRepository manages transactional persistence for operation entities in PostgreSQL.
+type TxRepository struct {
+	tx pgdb.DBTX
 }
 
 // NewRepository creates a new PostgreSQL Operation repository instance bound to pool.
 func NewRepository(pool *pgxpool.Pool) *Repository {
-	return &Repository{pool: pool}
+	return &Repository{pool: pool, db: pgdb.FromPool(pool)}
+}
+
+// WithTx returns a wrapper bound to the read-write transaction tx.
+func (r *Repository) WithTx(tx pgdb.DBTX) *TxRepository {
+	return &TxRepository{tx: tx}
 }
 
 // AddWorkUnitOperation adds an operation to a work unit.
 func (r *Repository) AddWorkUnitOperation(ctx context.Context, xid int64, wid int64, operationMetadata *essmsgpb.OperationMetadata) (*longrunningpb.Operation, error) {
-	if operationMetadata == nil {
-		return nil, pgdb.WrapStatusError("operationMetadata must not be nil", grpcerr.ErrInvalidArgument, nil)
-	}
 	ctx = logging.WithWorkUnitName(ctx, validator.ConstructWorkUnitName(xid, wid))
 	logging.Info(ctx, "Add work unit operation to storage", "operationMetadata", operationMetadata)
-	operation, row, err := buildNewOperationRow(xid, wid, uuid.NewString(), operationMetadata, time.Now())
+	operation, err := r.WithTx(r.db).AddWorkUnitOperation(ctx, xid, wid, operationMetadata)
 	if err != nil {
-		return nil, err
-	}
-	if _, err := r.pool.Exec(ctx, insertOperationSQL.String(), row.GetInsertArgs()); err != nil {
 		logging.Error(ctx, "Failed to add work unit operation", "error", err)
-		return nil, pgdb.TranslateError(err, entityName)
+		return nil, err
 	}
 	logging.Info(ctx, "Added work unit operation to storage", "operation", operation)
 	return operation, nil
+}
+
+// AddWorkUnitOperation inserts a new pending operation for a work unit within the transaction.
+func (r *TxRepository) AddWorkUnitOperation(ctx context.Context, xid int64, wid int64, operationMetadata *essmsgpb.OperationMetadata) (*longrunningpb.Operation, error) {
+	ops, err := r.AddWorkUnitOperations(ctx, []storage.WorkUnitOperationInput{{XID: xid, WID: wid, Metadata: operationMetadata}})
+	if err != nil {
+		return nil, err
+	}
+	return ops[0], nil
+}
+
+// AddWorkUnitOperations inserts new pending operations for work units within the transaction in a
+// single batch round trip. An empty inputs slice sends nothing.
+func (r *TxRepository) AddWorkUnitOperations(ctx context.Context, inputs []storage.WorkUnitOperationInput) ([]*longrunningpb.Operation, error) {
+	if len(inputs) == 0 {
+		return nil, nil
+	}
+	for _, input := range inputs {
+		if input.Metadata == nil {
+			return nil, pgdb.WrapStatusError("operationMetadata must not be nil", grpcerr.ErrInvalidArgument, nil)
+		}
+	}
+	if r.tx == nil {
+		return nil, pgdb.WrapStatusError("postgres database handle must not be nil", grpcerr.ErrFailedPrecondition, nil)
+	}
+	ops, batch, err := buildOperationInsertBatch(inputs, time.Now())
+	if err != nil {
+		return nil, err
+	}
+	if err := r.tx.SendBatch(ctx, batch).Close(); err != nil {
+		return nil, pgdb.TranslateError(err, entityName)
+	}
+	return ops, nil
 }
 
 // FetchWorkUnitOperation retrieves an operation by its unique ID.
 func (r *Repository) FetchWorkUnitOperation(ctx context.Context, xid int64, wid int64, operationID string) (*longrunningpb.Operation, error) {
 	ctx = logging.WithOperationName(ctx, validator.ConstructOperationName(xid, wid, operationID))
 	logging.Info(ctx, "Fetch work unit operation")
-	operation, err := queryOperation(ctx, r.pool, selectOperationSQL, xid, wid, operationID)
+	operation, err := queryOperation(ctx, r.db, selectOperationSQL, xid, wid, operationID)
 	if err != nil {
 		return nil, err
 	}
@@ -140,6 +181,20 @@ func validateUpdateRequest(u *storage.OperationUpdate) error {
 		return pgdb.WrapStatusError("operationUpdate, operation, and updateMask must not be empty", grpcerr.ErrInvalidArgument, nil)
 	}
 	return nil
+}
+
+func buildOperationInsertBatch(inputs []storage.WorkUnitOperationInput, now time.Time) ([]*longrunningpb.Operation, *pgx.Batch, error) {
+	ops := make([]*longrunningpb.Operation, len(inputs))
+	batch := &pgx.Batch{}
+	for i, input := range inputs {
+		op, row, err := buildNewOperationRow(input.XID, input.WID, uuid.NewString(), input.Metadata, now)
+		if err != nil {
+			return nil, nil, err
+		}
+		ops[i] = op
+		batch.Queue(insertOperationSQL.String(), row.GetInsertArgs())
+	}
+	return ops, batch, nil
 }
 
 func buildNewOperationRow(xid, wid int64, oid string, metadata *essmsgpb.OperationMetadata, now time.Time) (*longrunningpb.Operation, postgresdata.OperationRow, error) {

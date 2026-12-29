@@ -589,6 +589,29 @@ func TestCreateExperiment_StudyLimits(t *testing.T) {
 	}
 }
 
+func TestCreateExperiment_StripsCallerStudyResult(t *testing.T) {
+	ctx := context.Background()
+	st := &storage.MockStorage{}
+	srv := newTestServer(t,
+		withAuthorizer(&mockAuthenticator{email: "test@example.com"}),
+		withConfig(&config.Config{DefaultExecutionEnvironment: "gke"}),
+		withXidClient(&mockXidClient{createXidEntryResp: &xidmsgpb.XidEntry{Name: proto.String("xids/42")}}),
+		withStorage(st),
+	)
+	got, err := srv.CreateExperiment(ctx, &msgpb.CreateExperimentRequest{
+		Experiment: &msgpb.Experiment{
+			Title:       "exp",
+			StudyResult: &msgpb.StudyResult{Outcome: msgpb.StudyResult_NO_ELIGIBLE_TRIAL},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateExperiment() failed: %v", err)
+	}
+	if got.GetStudyResult() != nil || st.Experiment.GetStudyResult() != nil {
+		t.Errorf("StudyResult was not stripped: returned=%v persisted=%v", got.GetStudyResult(), st.Experiment.GetStudyResult())
+	}
+}
+
 func TestCreateExperiment_CreatorAuthorization(t *testing.T) {
 	ctx := context.Background()
 	creatorOwner := &xidmsgpb.XidAcls{Owners: []*xidmsgpb.XidAcls_Role{userRole("test@example.com")}}

@@ -64,7 +64,7 @@ The orchestrator tags every failure with the lifecycle phase that raised it ([`l
 | `spanner-setup` | `SpannerManager.setup()` | Infra |
 | `postgres-setup` | `KindClusterManager.wait_for_postgres()` | Infra |
 | `helm-deploy` | `HelmDeployer.deploy()`, including the JobSet and Kueue controller installation and the wait for workload readiness | Product |
-| `hpo-deploy` | `HpoDeployer.deploy()` (opt-in `--hpo` mode): ClickHouse, dev-only Vizier fixture, `study-controller-oidc` Secret, and `stable-2026b` profile | Product |
+| `hpo-deploy` | `HpoDeployer.deploy()` (opt-in `--hpo` mode): ClickHouse with the [`schema.sql`](../../deploy/clickhouse/schema.sql) metrics tables, dev-only Vizier fixture, `study-controller-oidc` Secret, and `stable-2026b` profile | Product |
 | `tests` | `PlaywrightTestExecutor.execute()`: virtualenv setup, the Dex token fetch, and the selected E2E scenario suite | Product |
 
 `runner.py` exits with the outcome of its last attempt (`Outcome` in [`lib/outcome.py`](lib/outcome.py)):
@@ -72,7 +72,7 @@ The orchestrator tags every failure with the lifecycle phase that raised it ([`l
 | Exit code | Outcome | Meaning |
 | :--- | :--- | :--- |
 | `0` | Pass | Every phase passed. |
-| `1` | Product failure | The `image-build`, `helm-deploy`, or `tests` phase failed. |
+| `1` | Product failure | The `image-build`, `helm-deploy`, `hpo-deploy`, or `tests` phase failed. |
 | `3` | Infra failure | An infra phase failed, or the [harness deadline](#harness-deadline) expired. |
 | `4` | Harness error | An unexpected error outside the lifecycle phases, for example when no `kind` binary can be found. |
 

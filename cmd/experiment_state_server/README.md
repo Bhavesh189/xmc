@@ -196,13 +196,31 @@ or clear `status.study_finalization_pending`
   `UpdateExperimentLaunchState` with `FAILED` or on a non-`STUDY` (`STANDARD`) experiment returns
   `PERMISSION_DENIED` even if the study controller also holds XID `WRITER` ACLs.
   Once `active_state == INACTIVE` and `launch_state == COMPLETED`, the study controller calls
-  `CompleteStudyFinalization` to clear `status.study_finalization_pending` to `false` (idempotent on
-  repeat calls; `FAILED_PRECONDITION` while `ACTIVE` or non-`COMPLETED`, `PERMISSION_DENIED` on
-  non-`STUDY` experiments or for non-controller callers).
+  `CompleteStudyFinalization` to clear `status.study_finalization_pending` to `false` and atomically
+  persist the optional `study_result` in the same transaction (idempotent on repeat calls without
+  overwriting an already-stored result; `FAILED_PRECONDITION` while `ACTIVE` or non-`COMPLETED`;
+  `INVALID_ARGUMENT` if `study_result` has an invalid outcome, non-finite objective, or a
+  `best_trial.work_unit` that does not belong to the study or is not `COMPLETED`; `PERMISSION_DENIED`
+  on non-`STUDY` experiments or for non-controller callers). When `BEST_TRIAL_FOUND` is supplied,
+  ESS populates `best_trial.trial_id` from the stored work unit; omitting `study_result` remains
+  valid for rolling-upgrade compatibility.
 - **Regular `WRITER` callers**: Calling `UpdateExperimentLaunchState(COMPLETED)` on a `STUDY`
   experiment is rejected with `FAILED_PRECONDITION`. `UpdateExperimentLaunchState(FAILED)` remains
-  allowed so clients can mark a study launch failed if setup exits with an error. `STANDARD`
-  experiments are unchanged.
+  allowed so clients can mark a study launch failed if setup exits with an error. `CreateExperiment`
+  strips any caller-supplied `study_result`, and `UpdateExperiment` rejects `study_result` in the
+  update mask with `INVALID_ARGUMENT`. `STANDARD` experiments are unchanged.
+
+##### Reading `Experiment.study_result`
+
+Readers of `Experiment.study_result` (an `OUTPUT_ONLY` field on `Experiment`) interpret its state
+jointly with `Experiment.status`:
+
+| Experiment state | `Experiment.study_result` | Meaning |
+| :--- | :--- | :--- |
+| `active_state == ACTIVE` or `status.study_finalization_pending == true` | Unset (`nil`) | **Pending** — trials are still running or finalization has not completed yet. |
+| `active_state == INACTIVE`, `launch_state == COMPLETED`, `study_finalization_pending == false` | Set (`BEST_TRIAL_FOUND` or `NO_ELIGIBLE_TRIAL`) | **Finalized with outcome** — authoritative winning trial (read parameters from the referenced `WorkUnit.parameters`) or no eligible trial. |
+| `active_state == INACTIVE`, `launch_state == COMPLETED`, `study_finalization_pending == false` | Unset (`nil`) | **Not recorded** — the study finished before `study_result` persistence was rolled out. |
+| `launch_state == FAILED` (or non-`STUDY` experiment) | Unset (`nil`) | **No result** — failed studies do not run finalization and never receive a `study_result`. |
 
 #### Reading Studies & Deployment Admission: `GetExperiment`
 

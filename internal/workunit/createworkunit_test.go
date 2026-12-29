@@ -27,6 +27,7 @@ import (
 	"xmanager_cloud/internal/storage"
 	"xmanager_cloud/internal/storage/spanner"
 	"xmanager_cloud/internal/storage/spanner/emulator"
+	"xmanager_cloud/internal/validator"
 	"xmanager_cloud/internal/workunit"
 )
 
@@ -76,9 +77,20 @@ func TestCreateWorkUnit(t *testing.T) {
 			},
 		},
 	})
-	createdWu, err := workunit.CreateWorkUnit(ctx, storageClient, wu)
+	createdWu, op, err := workunit.CreateWorkUnit(ctx, storageClient, wu, "test@example.com")
 	if err != nil {
 		t.Fatalf("CreateWorkUnit failed: %v", err)
+	}
+	xid, wid, oid, err := validator.ValidateOperationName(op.GetName())
+	if err != nil || xid != 123 || wid != 1 || op.GetDone() {
+		t.Fatalf("CreateWorkUnit op = (%q, done=%v, err=%v), want pending op for 123/1", op.GetName(), op.GetDone(), err)
+	}
+	storedOp, err := storageClient.FetchWorkUnitOperation(ctx, xid, wid, oid)
+	if err != nil {
+		t.Fatalf("FetchWorkUnitOperation() failed: %v", err)
+	}
+	if diff := cmp.Diff(op, storedOp, protocmp.Transform()); diff != "" {
+		t.Errorf("stored operation mismatch (-want +got):\n%s", diff)
 	}
 
 	if createdWu.GetCreateTime() == nil {
@@ -146,7 +158,7 @@ func TestCreateWorkUnit_InvalidName(t *testing.T) {
 
 	wu := spanner.BlankWorkUnitProto(123, 1)
 	wu.Name = "invalid-name"
-	_, err = workunit.CreateWorkUnit(ctx, storageClient, wu)
+	_, _, err = workunit.CreateWorkUnit(ctx, storageClient, wu, "test@example.com")
 	if !errors.Is(err, grpcerr.ErrInvalidArgument) {
 		t.Errorf("CreateWorkUnit with invalid name returned %v, want %v", err, grpcerr.ErrInvalidArgument)
 	}
@@ -163,7 +175,7 @@ func TestCreateWorkUnit_Duplicate(t *testing.T) {
 	spanner.CreateBlankExperiment(ctx, t, storageClient, 123)
 	spanner.CreateBlankWorkUnit(ctx, t, storageClient, 123, 1)
 
-	_, err = workunit.CreateWorkUnit(ctx, storageClient, spanner.BlankWorkUnitProto(123, 1))
+	_, _, err = workunit.CreateWorkUnit(ctx, storageClient, spanner.BlankWorkUnitProto(123, 1), "test@example.com")
 	if !errors.Is(err, grpcerr.ErrAlreadyExists) {
 		t.Errorf("CreateWorkUnit for duplicate work unit error = %v, want %v", err, grpcerr.ErrAlreadyExists)
 	}
@@ -210,9 +222,12 @@ func TestCreateWorkUnit_AutoID(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			wu := spanner.BlankWorkUnitProto(xid, tc.inputID)
-			createdWu, err := workunit.CreateWorkUnit(ctx, storageClient, wu)
+			createdWu, op, err := workunit.CreateWorkUnit(ctx, storageClient, wu, "test@example.com")
 			if err != nil {
 				t.Fatalf("CreateWorkUnit failed: %v", err)
+			}
+			if _, opWID, _, err := validator.ValidateOperationName(op.GetName()); err != nil || opWID != tc.wantID {
+				t.Errorf("CreateWorkUnit(inputID=%d) op name = %q (err %v), want WID %d", tc.inputID, op.GetName(), err, tc.wantID)
 			}
 
 			wantName := fmt.Sprintf("experiments/%d/workUnits/%d", xid, tc.wantID)
@@ -251,7 +266,7 @@ func TestCreateWorkUnit_WithUserMessage(t *testing.T) {
 		UserFacingText: "user-provided message",
 	}
 
-	createdWu, err := workunit.CreateWorkUnit(ctx, storageClient, wu)
+	createdWu, _, err := workunit.CreateWorkUnit(ctx, storageClient, wu, "test@example.com")
 	if err != nil {
 		t.Fatalf("CreateWorkUnit failed: %v", err)
 	}
@@ -310,6 +325,15 @@ func TestCreateWorkUnit_TransactionRetryAndErrorPaths(t *testing.T) {
 			storage: &storage.MockStorage{
 				Experiment:        &essmsgpb.Experiment{Name: "experiments/123"},
 				InsertWorkUnitErr: boomErr,
+			},
+			wantErr: boomErr,
+		},
+		{
+			name: "add_operation_error",
+			wid:  1,
+			storage: &storage.MockStorage{
+				Experiment:              &essmsgpb.Experiment{Name: "experiments/123"},
+				AddWorkUnitOperationErr: boomErr,
 			},
 			wantErr: boomErr,
 		},
@@ -393,10 +417,10 @@ func TestCreateWorkUnit_TransactionRetryAndErrorPaths(t *testing.T) {
 				},
 			}
 
-			got, err := workunit.CreateWorkUnit(ctx, tc.storage, wu)
+			got, op, err := workunit.CreateWorkUnit(ctx, tc.storage, wu, "test@example.com")
 			if tc.wantErr != nil {
-				if !errors.Is(err, tc.wantErr) {
-					t.Fatalf("CreateWorkUnit() error = %v, want %v", err, tc.wantErr)
+				if !errors.Is(err, tc.wantErr) || got != nil || op != nil {
+					t.Fatalf("CreateWorkUnit() = (%v, %v, %v), want nil WU/op and error %v", got, op, err, tc.wantErr)
 				}
 				return
 			}
@@ -405,6 +429,9 @@ func TestCreateWorkUnit_TransactionRetryAndErrorPaths(t *testing.T) {
 			}
 			if got.GetName() != "experiments/123/workUnits/7" {
 				t.Errorf("CreateWorkUnit() name = %q, want %q", got.GetName(), "experiments/123/workUnits/7")
+			}
+			if _, opWID, _, err := validator.ValidateOperationName(op.GetName()); err != nil || opWID != 7 {
+				t.Errorf("CreateWorkUnit() op name = %q (err %v), want WID 7", op.GetName(), err)
 			}
 			if gotCount := spanner.ChildStateCountInState(t, tc.storage.UpdatedExperiment, essmsgpb.WorkUnitStatus_INITIALIZING); gotCount != 1 {
 				t.Errorf("UpdatedExperiment INITIALIZING count = %d, want 1", gotCount)
@@ -415,10 +442,10 @@ func TestCreateWorkUnit_TransactionRetryAndErrorPaths(t *testing.T) {
 
 func TestCreateWorkUnit_NilInputs(t *testing.T) {
 	ctx := context.Background()
-	if _, err := workunit.CreateWorkUnit(ctx, nil, nil); !errors.Is(err, grpcerr.ErrInvalidArgument) {
+	if _, _, err := workunit.CreateWorkUnit(ctx, nil, nil, "test@example.com"); !errors.Is(err, grpcerr.ErrInvalidArgument) {
 		t.Errorf("CreateWorkUnit(nil work unit) error = %v, want %v", err, grpcerr.ErrInvalidArgument)
 	}
-	if _, err := workunit.CreateWorkUnit(ctx, nil, spanner.BlankWorkUnitProto(123, 1)); !errors.Is(err, grpcerr.ErrInternal) {
+	if _, _, err := workunit.CreateWorkUnit(ctx, nil, spanner.BlankWorkUnitProto(123, 1), "test@example.com"); !errors.Is(err, grpcerr.ErrInternal) {
 		t.Errorf("CreateWorkUnit(nil txRunner) error = %v, want %v", err, grpcerr.ErrInternal)
 	}
 }

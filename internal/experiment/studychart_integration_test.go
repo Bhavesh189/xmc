@@ -172,7 +172,7 @@ func advanceStudyToTerminal(ctx context.Context, t *testing.T, st storage.Storag
 	}); err != nil {
 		t.Fatalf("UpdateExperimentStatus(INACTIVE) failed: %v", err)
 	}
-	if _, err := experiment.CompleteStudyFinalization(ctx, st, xid); err != nil {
+	if _, err := experiment.CompleteStudyFinalization(ctx, st, xid, nil); err != nil {
 		t.Fatalf("CompleteStudyFinalization() failed: %v", err)
 	}
 }

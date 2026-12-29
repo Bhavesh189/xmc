@@ -85,12 +85,12 @@ func TestStorage(t *testing.T) {
 		{
 			name: "newTransaction",
 			check: func(t *testing.T) {
-				// Populating all 10 Transaction fields is verified here; binding the DBTX
+				// Populating all 11 Transaction fields is verified here; binding the DBTX
 				// handle into each wrapper's unexported tx field is covered by the
 				// per-subpackage TestNewRepository_BindsPoolAndTx tests.
 				tx := s.newTransaction(s.pool)
 				if tx.WorkUnits == nil || tx.Experiments == nil || tx.Artifacts == nil || tx.Charts == nil ||
-					tx.XIDs == nil || tx.StatusMessages == nil || tx.StatusHistory == nil ||
+					tx.XIDs == nil || tx.Operations == nil || tx.StatusMessages == nil || tx.StatusHistory == nil ||
 					tx.PauseState == nil || tx.PausedTasks == nil || tx.Components == nil {
 					t.Errorf("newTransaction() returned incomplete transaction: %+v", tx)
 				}
