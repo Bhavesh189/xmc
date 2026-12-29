@@ -17,7 +17,6 @@
 from __future__ import annotations
 
 import os
-import subprocess
 import tempfile
 import unittest
 from dataclasses import replace
@@ -72,54 +71,56 @@ class TestHpoDeployer(unittest.TestCase):
         with open(path, "w", encoding="utf-8") as handle:
             handle.write(sql)
 
-    @patch("test.e2e.lib.hpo_deployer.subprocess.run")
+    @patch("test.e2e.lib.hpo_deployer.run_cmd")
     def test_apply_clickhouse_schema_pipes_sql(self, mock_run: unittest.mock.MagicMock) -> None:
         self._write_schema("CREATE TABLE t (x Int64);")
-        mock_run.return_value = subprocess.CompletedProcess([], 0, "", "")
 
         self.deployer.apply_clickhouse_schema()
 
-        cmd = " ".join(mock_run.call_args.args[0])
-        self.assertTrue(
-            cmd.startswith("kubectl --context kind-c -n xmc exec -i deployment/clickhouse -- "), cmd
+        client = 'clickhouse-client --password "$CLICKHOUSE_PASSWORD" --multiquery'
+        prefix = [
+            "kubectl",
+            "--context",
+            "kind-c",
+            "-n",
+            "xmc",
+            "exec",
+            "-i",
+            "deployment/clickhouse",
+            "--",
+            "sh",
+            "-c",
+        ]
+        mock_run.assert_called_once_with(
+            [*prefix, client],
+            timeout=hd.CLICKHOUSE_SCHEMA_TIMEOUT_SECONDS,
+            input_text="CREATE TABLE t (x Int64);",
         )
-        self.assertIn("clickhouse-client", cmd)
-        self.assertNotIn(hd.CLICKHOUSE_PASSWORD, cmd)
-        self.assertEqual(mock_run.call_args.kwargs["input"], "CREATE TABLE t (x Int64);")
-
-    @patch("test.e2e.lib.hpo_deployer.subprocess.run")
-    def test_apply_clickhouse_schema_failure_reports_stderr(
-        self, mock_run: unittest.mock.MagicMock
-    ) -> None:
-        self._write_schema("BAD")
-        mock_run.return_value = subprocess.CompletedProcess([], 62, "", "Syntax error")
-
-        with self.assertRaisesRegex(RuntimeError, r"schema\.sql failed \(exit 62\): Syntax error"):
-            self.deployer.apply_clickhouse_schema()
 
     @patch("test.e2e.lib.hpo_deployer.run_cmd")
     def test_deploy_order(self, mock_run: unittest.mock.MagicMock) -> None:
-        with patch.object(
-            self.deployer,
-            "apply_clickhouse_schema",
-            side_effect=lambda: mock_run(["apply-clickhouse-schema"]),
-        ):
-            self.deployer.deploy()
+        self._write_schema("SELECT 1;")
+        self.deployer.deploy()
 
+        ws = self.tmp.name
         cmds = [" ".join(c.args[0]) for c in mock_run.call_args_list]
         ch = os.path.join(self.tmp.name, "clickhouse.yaml")
         oidc = os.path.join(self.tmp.name, "study_controller_oidc_secret.yaml")
         vals = os.path.join(self.tmp.name, "xmc_profile_values.yaml")
-        viz = os.path.join("/ws", "test", "e2e", "testdata", "vizier", "vizier.yaml")
-        chart = os.path.join("/ws", "deploy", "profiles", "stable-2026b")
+        viz = os.path.join(ws, "test", "e2e", "testdata", "vizier", "vizier.yaml")
+        chart = os.path.join(ws, "deploy", "profiles", "stable-2026b")
         k = "kubectl --context kind-c -n xmc"
+        schema = (
+            f"{k} exec -i deployment/clickhouse -- sh -c "
+            'clickhouse-client --password "$CLICKHOUSE_PASSWORD" --multiquery'
+        )
         helm = f"helm upgrade --install xmc-profile {chart} --kube-context kind-c -n xmc -f {vals}"
         self.assertEqual(
             cmds,
             [
                 f"{k} apply -f {ch}",
                 f"{k} rollout status deployment/clickhouse --timeout=180s",
-                "apply-clickhouse-schema",
+                schema,
                 f"{k} apply -f {viz}",
                 f"{k} rollout status deployment/vizier --timeout=180s",
                 f"{k} apply -f {oidc}",

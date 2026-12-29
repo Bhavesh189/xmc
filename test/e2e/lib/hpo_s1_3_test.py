@@ -20,6 +20,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import types
 import unittest
 from typing import Any
@@ -213,7 +214,7 @@ class TestHpoS13Validators(unittest.TestCase):
         env = {"XMC_XID": "7", "XMC_WORK_UNIT_ID": "2", "XMC_EXECUTION_ID": "3"}
         stub = 'wget() { for a in "$@"; do echo "$a"; done; return 1; }; '
         proc = subprocess.run(
-            ["/bin/sh", "-c", stub + s13.log_loss_command(0.5)],
+            ["/bin/sh", "-c", stub + s13.log_loss_command()],
             env=env,
             capture_output=True,
             text=True,
@@ -224,7 +225,8 @@ class TestHpoS13Validators(unittest.TestCase):
         self.assertEqual(args[-1], f"http://{s13.CLICKHOUSE_SERVICE_HOST}:8123/")
         sql = args[args.index("--post-data") + 1]
         self.assertTrue(sql.startswith("INSERT INTO xmc_metrics (xid, work_unit_id,"), sql)
-        self.assertIn("VALUES (7, 2, 3, 'worker', '0', 'loss', 0.5, 1, now64(6))", sql)
+        self.assertIn("VALUES (7, 2, 3, 'worker', '0', 'loss', 0.25, 1, now64(6))", sql)
+        self.assertEqual(args[args.index("-T") + 1], "15")
 
     def test_placeholder_mode_injection_and_no_implicit_env(self) -> None:
         params = {"lr": "0.01", "bs": "16"}
@@ -417,26 +419,18 @@ class TestHpoS13Orchestration(unittest.TestCase):
                 s13.list_study_jobsets("kind-xmc-e2e", 42), [{"metadata": {"name": "js-1"}}]
             )
 
-    def test_submit_study_config_uses_public_image_outside_git_checkout(self) -> None:
+    def _submit_with_fake_sdk(self, experiment: MagicMock) -> tuple[int, MagicMock]:
+        """Submits a study through a fake SDK and returns the XID and create_experiment mock."""
         ns = types.SimpleNamespace
-        launch_dirs: list[str] = []
-        # Without a spec entry, reading experiment_id or package raises AttributeError.
-        experiment = MagicMock(spec=["id", "add_and_wait"])
-        experiment.id = 42
-
-        def _create_experiment(experiment_title: str) -> MagicMock:
-            launch_dirs.append(os.getcwd())
-            ctx = MagicMock()
-            ctx.__enter__.return_value = experiment
-            ctx.__exit__.return_value = False
-            return ctx
-
+        create = MagicMock()
+        create.return_value.__enter__.return_value = experiment
+        create.return_value.__exit__.return_value = False
         xm_cloud = ns(
             KubernetesJobExecutor=lambda **kw: ns(**kw),
             WorkUnitSettings=lambda **kw: ns(**kw),
             SchedulingConstraints=lambda **kw: ns(**kw),
             study=lambda **kw: ns(**kw),
-            create_experiment=_create_experiment,
+            create_experiment=create,
         )
         executables = ns(GoogleContainerRegistryImage=lambda **kw: ns(**kw))
         modules = {
@@ -444,15 +438,76 @@ class TestHpoS13Orchestration(unittest.TestCase):
             "xmanager": ns(xm=ns(JobRequirements=lambda **kw: ns(**kw), MiB=1)),
             "xmanager.xm_local": ns(executables=executables),
         }
-        cwd = os.getcwd()
         with patch.dict(sys.modules, modules):
-            xid = s13.submit_study_config("t", "cfg", lambda exe, ex: exe)
+            return s13.submit_study_config("t", "cfg", lambda exe, ex: exe), create
+
+    def test_submit_study_config_uses_public_image_outside_git_checkout(self) -> None:
+        # Without a spec entry, reading experiment_id or package raises AttributeError.
+        experiment = MagicMock(spec=["id", "add_and_wait"])
+        experiment.id = 42
+        # The SDK creates the experiment and pushes its snapshot lazily, inside add_and_wait.
+        push_dirs: list[str] = []
+        experiment.add_and_wait.side_effect = lambda _: push_dirs.append(os.getcwd())
+        cwd = os.getcwd()
+
+        xid, create = self._submit_with_fake_sdk(experiment)
 
         self.assertEqual(xid, 42)
+        create.assert_called_once_with(experiment_title="t")
         study = experiment.add_and_wait.call_args.args[0]
         self.assertEqual((study.job.image_path, study.study_config), (s13.E2E_IMAGE, "cfg"))
-        self.assertNotEqual(launch_dirs, [cwd])
+        queue = study.settings.scheduling_constraints.queue_name
+        self.assertEqual(queue, s13.DEFAULT_QUEUE_NAME)
+        self.assertEqual(len(push_dirs), 1)
+        self.assertNotEqual(push_dirs, [cwd])
         self.assertEqual(os.getcwd(), cwd)
+
+    def test_submit_study_config_refuses_when_git_still_finds_a_repo(self) -> None:
+        experiment = MagicMock(spec=["id", "add_and_wait"])
+        with tempfile.TemporaryDirectory() as repo:
+            subprocess.run(["git", "init", "-q", repo], check=True)
+            for label, env, tmpdir in (
+                ("GIT_DIR", {"GIT_DIR": os.path.join(repo, ".git")}, None),
+                ("TMPDIR inside a checkout", {}, repo),
+            ):
+                with (
+                    self.subTest(label),
+                    patch.dict(os.environ, env),
+                    patch.object(tempfile, "tempdir", tmpdir),
+                    self.assertRaisesRegex(RuntimeError, "Refusing to submit"),
+                ):
+                    self._submit_with_fake_sdk(experiment)
+        experiment.add_and_wait.assert_not_called()
+
+    def test_every_s1_3_study_logs_its_loss_last(self) -> None:
+        jobs: list[Any] = []
+
+        def _capture(title: str, cfg: Any, build_job: Any) -> int:
+            del title
+            self.assertEqual([m.metric_id for m in cfg.metrics], ["loss"])
+            jobs.append(build_job("exe", "executor"))
+            raise InterruptedError  # Stops the scenario right after submission.
+
+        modules = _fake_sdk_modules(MagicMock())
+        study_pb2 = modules["xmanager_cloud.experiment_state_server.proto.study_pb2"]
+        study_pb2.MetricSpec = type("MetricSpec", (types.SimpleNamespace,), {"MINIMIZE": 1})
+        with (
+            patch.dict(sys.modules, modules),
+            patch.object(s13, "submit_study_config", side_effect=_capture),
+        ):
+            for verify in (
+                s13.verify_s1_3_budget_parallel_and_placeholders,
+                s13.verify_s1_3_append_mode,
+                s13.verify_s1_3_last_child_race,
+            ):
+                with self.assertRaises(InterruptedError):
+                    verify("kind-xmc-e2e", "127.0.0.1:50051")
+
+        self.assertEqual(len(jobs), 3)
+        for job in jobs:
+            command = getattr(job, "worker", job).args[2]
+            self.assertTrue(command.endswith(f"; {s13.log_loss_command()}"), command)
+        self.assertNotIn("xmc_metrics", jobs[0].eval.args[2])
 
     def test_list_all_work_units_paginates_and_wait_finalized_checks_concurrency(self) -> None:
         ns = types.SimpleNamespace

@@ -18,9 +18,7 @@ from __future__ import annotations
 
 import json
 import os
-import subprocess
 
-from test.e2e.lib import cancellation
 from test.e2e.lib.command import run_cmd
 from test.e2e.lib.config import (
     DEFAULT_STUDY_CONTROLLER_PASSWORD,
@@ -121,30 +119,18 @@ class HpoDeployer:
         self._kubectl("rollout", "status", "deployment/clickhouse", "--timeout=180s")
 
     def apply_clickhouse_schema(self) -> None:
-        """Applies ``deploy/clickhouse/schema.sql`` so ``xmc_metrics`` exists for objective queries.
-
-        Raises:
-            RuntimeError: If ``clickhouse-client`` rejects the schema.
-        """
+        """Applies ``deploy/clickhouse/schema.sql`` so ``xmc_metrics`` exists for objective queries."""
         path = os.path.join(self.cfg.workspace_root, CLICKHOUSE_SCHEMA_REL)
         with open(path, encoding="utf-8") as handle:
             schema = handle.read()
-        cancellation.CONTROLLER.raise_if_halted()
-        # The container's own CLICKHOUSE_PASSWORD keeps the credential out of the kubectl argv.
+        # The container's own CLICKHOUSE_PASSWORD keeps the credential out of the logged command.
         client = 'clickhouse-client --password "$CLICKHOUSE_PASSWORD" --multiquery'
         cmd = ["kubectl", "--context", self.cfg.kube_context, "-n", XMC_NAMESPACE]
-        proc = subprocess.run(
+        run_cmd(
             [*cmd, "exec", "-i", "deployment/clickhouse", "--", "sh", "-c", client],
-            input=schema,
-            capture_output=True,
-            text=True,
             timeout=CLICKHOUSE_SCHEMA_TIMEOUT_SECONDS,
-            check=False,
+            input_text=schema,
         )
-        if proc.returncode:
-            raise RuntimeError(
-                f"Applying {CLICKHOUSE_SCHEMA_REL} failed (exit {proc.returncode}): {proc.stderr}"
-            )
 
     def deploy_vizier_fixture(self) -> None:
         """Deploys the dev-only Vizier fixture in namespace ``xmc`` and waits for rollout."""

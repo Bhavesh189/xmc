@@ -72,7 +72,7 @@ The orchestrator tags every failure with the lifecycle phase that raised it ([`l
 | Exit code | Outcome | Meaning |
 | :--- | :--- | :--- |
 | `0` | Pass | Every phase passed. |
-| `1` | Product failure | The `image-build`, `helm-deploy`, or `tests` phase failed. |
+| `1` | Product failure | The `image-build`, `helm-deploy`, `hpo-deploy`, or `tests` phase failed. |
 | `3` | Infra failure | An infra phase failed, or the [harness deadline](#harness-deadline) expired. |
 | `4` | Harness error | An unexpected error outside the lifecycle phases, for example when no `kind` binary can be found. |
 

@@ -16,10 +16,13 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
+import sys
 import types
 import unittest
-from unittest.mock import patch
+from typing import Any
+from unittest.mock import MagicMock, patch
 
 from test.e2e import test_hpo_e2e as hpo
 from test.e2e.lib.jobset_verifier import E2E_IMAGE
@@ -125,6 +128,109 @@ class TestHpoE2EHelpers(unittest.TestCase):
             hpo.extract_allowed_emails_from_deployment(deploy),
             ["admin@xmc.local", "viewer@xmc.local"],
         )
+
+    def test_submit_study_via_sdk_delegates_to_shared_helper(self) -> None:
+        ns = types.SimpleNamespace
+        study_pb2 = ns(
+            ParameterSpec=type("ParameterSpec", (ns,), {"LOG": 1}),
+            DoubleValueSpec=ns,
+            MetricSpec=type("MetricSpec", (ns,), {"MINIMIZE": 1}),
+            StudyConfig=ns,
+        )
+        modules = {
+            "xm_cloud": ns(param=lambda p: f"${{trial.{p}}}"),
+            "xmanager": ns(xm=ns(Job=ns)),
+            "xmanager_cloud.experiment_state_server.proto": ns(study_pb2=study_pb2),
+        }
+        with (
+            patch.dict(sys.modules, modules),
+            patch.object(hpo, "submit_study_config", return_value=9) as submit,
+        ):
+            self.assertEqual(hpo._submit_study_via_sdk("t", 5000), 9)
+
+        title, cfg, build_job = submit.call_args.args
+        self.assertEqual((title, cfg.max_trial_budget), ("t", 5000))
+        job = build_job("exe", "executor")
+        self.assertEqual((job.executable, job.executor), ("exe", "executor"))
+        self.assertIn("lr=${trial.lr}", job.args[2])
+
+
+class _FakeRpcError(Exception):
+    """Stands in for ``grpc.RpcError`` with a fixed status code."""
+
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self._code = code
+
+    def code(self) -> str:
+        return self._code
+
+
+class TestControllerIdentityBoundaries(unittest.TestCase):
+    """Tests for assert_controller_identity_boundaries."""
+
+    def setUp(self) -> None:
+        self.ess = MagicMock()
+        self.ess.get_experiment.return_value = _fake_study()
+        self.ess.create_work_unit.side_effect = _FakeRpcError("FAILED_PRECONDITION")
+        self.ess.update_experiment_launch_state.side_effect = _FakeRpcError("FAILED_PRECONDITION")
+        self.stub = MagicMock()
+        self.stub.BatchCreateWorkUnits.side_effect = _FakeRpcError("PERMISSION_DENIED")
+
+    def _run(self, allowed_emails: str = "admin@xmc.local") -> None:
+        ns = types.SimpleNamespace
+        api = MagicMock()
+        api.ExperimentStateGRpcApi.return_value.__enter__.return_value = self.ess
+        api.ExperimentStateGRpcApi.return_value.__exit__.return_value = False
+        codes = ns(FAILED_PRECONDITION="FAILED_PRECONDITION", PERMISSION_DENIED="PERMISSION_DENIED")
+        proto = ns(
+            api_pb2=ns(
+                GetExperimentRequest=ns,
+                CreateWorkUnitRequest=ns,
+                UpdateExperimentLaunchStateRequest=ns,
+                BatchCreateWorkUnitsRequest=ns,
+            ),
+            api_pb2_grpc=ns(ExperimentStateServiceStub=lambda _: self.stub),
+            status_pb2=ns(ExperimentStatus=ns(COMPLETED=2)),
+            work_unit_pb2=ns(WorkUnit=type("WorkUnit", (ns,), {"STANDARD": 1})),
+        )
+        modules: dict[str, Any] = {
+            "grpc": ns(RpcError=_FakeRpcError, StatusCode=codes),
+            "google.protobuf": ns(struct_pb2=MagicMock()),
+            "xmanager_cloud.experiment_state_server": ns(
+                experiment_state_api=api, grpc_auth=MagicMock()
+            ),
+            "xmanager_cloud.experiment_state_server.proto": proto,
+        }
+        env = [{"name": "ALLOWED_EMAILS", "value": allowed_emails}]
+        deploy = {"spec": {"template": {"spec": {"containers": [{"env": env}]}}}}
+        proc = subprocess.CompletedProcess(["kubectl"], 0, json.dumps(deploy), "")
+        with patch.dict(sys.modules, modules), patch.object(hpo, "_kubectl", return_value=proc):
+            hpo.assert_controller_identity_boundaries("ctx", "127.0.0.1:50051", 7)
+
+    def test_sends_complete_work_unit_to_reach_study_rule(self) -> None:
+        self._run()
+
+        self.assertEqual(self.ess.get_experiment.call_args.args[0].name, "experiments/7")
+        req = self.ess.create_work_unit.call_args.args[0]
+        want = self.ess.get_experiment.return_value.study_config.trial_template.executable
+        self.assertEqual(req.parent, "experiments/7")
+        self.assertIs(req.work_unit.executable, want)
+        self.stub.BatchCreateWorkUnits.assert_called_once()
+
+    def test_rejects_controller_in_allowed_emails(self) -> None:
+        with self.assertRaisesRegex(AssertionError, "must be omitted"):
+            self._run(f"admin@xmc.local,{hpo.DEFAULT_STUDY_CONTROLLER_USER}")
+
+    def test_rejects_unexpected_status_code(self) -> None:
+        self.ess.create_work_unit.side_effect = _FakeRpcError("INVALID_ARGUMENT")
+        with self.assertRaisesRegex(AssertionError, "got INVALID_ARGUMENT"):
+            self._run()
+
+    def test_rejects_unexpected_success(self) -> None:
+        self.stub.BatchCreateWorkUnits.side_effect = None
+        with self.assertRaisesRegex(AssertionError, "but call succeeded"):
+            self._run()
 
 
 if __name__ == "__main__":

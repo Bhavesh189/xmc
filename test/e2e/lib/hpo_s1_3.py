@@ -74,8 +74,8 @@ VIZIER_TRIALS_PROBE_SCRIPT = (
 )
 
 
-def log_loss_command(loss: float = TRIAL_LOSS) -> str:
-    """Returns a shell command that writes ``loss`` for the running work unit to ClickHouse.
+def log_loss_command() -> str:
+    """Returns a shell command that writes ``TRIAL_LOSS`` for the running work unit to ClickHouse.
 
     The busybox trial image has no ``xmc`` SDK, so the row goes straight to the ClickHouse HTTP
     endpoint, keyed by the actuator-injected ``XMC_*`` IDs. Run it last: ``wget`` exits non-zero on
@@ -84,10 +84,10 @@ def log_loss_command(loss: float = TRIAL_LOSS) -> str:
     insert = (
         "INSERT INTO xmc_metrics (xid, work_unit_id, execution_id, job_name, replica_id, "
         "metric_name, metric_value, step, timestamp) VALUES ($XMC_XID, $XMC_WORK_UNIT_ID, "
-        f"$XMC_EXECUTION_ID, 'worker', '0', 'loss', {loss}, 1, now64(6))"
+        f"$XMC_EXECUTION_ID, 'worker', '0', 'loss', {TRIAL_LOSS}, 1, now64(6))"
     )
     return (
-        'wget -q -O - --header "X-ClickHouse-User: default" '
+        'wget -q -T 15 -O - --header "X-ClickHouse-User: default" '
         f'--header "X-ClickHouse-Key: {CLICKHOUSE_PASSWORD}" '
         f'--post-data "{insert}" http://{CLICKHOUSE_SERVICE_HOST}:8123/'
     )
@@ -442,6 +442,18 @@ def _wait_finalized(
     return poll_until(_probe, f"study {xid} finalization", timeout, 2.0)
 
 
+def _assert_outside_git_repo() -> None:
+    """Raises if git finds a repo from the working directory, through a parent or ``GIT_DIR``."""
+    proc = subprocess.run(
+        ["git", "rev-parse", "--git-dir"], capture_output=True, text=True, timeout=30, check=False
+    )
+    if proc.returncode == 0:
+        raise RuntimeError(
+            f"Refusing to submit: the SDK would push a snapshot of {proc.stdout.strip()} to its "
+            "origin. Unset GIT_DIR and point TMPDIR outside any git checkout."
+        )
+
+
 def submit_study_config(title: str, cfg: Any, build_job: Callable[[Any, Any], Any]) -> int:
     """Submits a STUDY experiment without side effects outside the cluster and returns its XID.
 
@@ -449,6 +461,9 @@ def submit_study_config(title: str, cfg: Any, build_job: Callable[[Any, Any], An
     the caller's GCP project, where KinD nodes cannot pull it, so the executable is built directly.
     Creating an experiment inside a git checkout force-pushes a source snapshot to ``origin``, so
     the submission runs from an empty directory.
+
+    Raises:
+        RuntimeError: If the empty directory still resolves to a git repo.
     """
     import xm_cloud
     from xmanager import xm
@@ -460,13 +475,11 @@ def submit_study_config(title: str, cfg: Any, build_job: Callable[[Any, Any], An
         scheduling_constraints=xm_cloud.SchedulingConstraints(queue_name=DEFAULT_QUEUE_NAME)
     )
     study = xm_cloud.study(job=build_job(exe, ex), study_config=cfg, settings=settings)
-    with (
-        tempfile.TemporaryDirectory() as non_repo_dir,
-        contextlib.chdir(non_repo_dir),
-        xm_cloud.create_experiment(experiment_title=title) as experiment,
-    ):
-        experiment.add_and_wait(study)
-        return int(experiment.id)
+    with tempfile.TemporaryDirectory() as non_repo_dir, contextlib.chdir(non_repo_dir):
+        _assert_outside_git_repo()
+        with xm_cloud.create_experiment(experiment_title=title) as experiment:
+            experiment.add_and_wait(study)
+            return int(experiment.id)
 
 
 def _submit_study(
