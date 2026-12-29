@@ -20,6 +20,7 @@ import (
 	"slices"
 	"time"
 
+	longrunningpb "cloud.google.com/go/longrunning/autogen/longrunningpb"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -52,28 +53,31 @@ var (
 	ErrStudyParallelTrialsExceeded = fmt.Errorf("study max_parallel_trials exceeded: %w", grpcerr.ErrResourceExhausted)
 )
 
-// BatchCreateWorkUnits creates wus as new work units of the STUDY experiment xid in a single
-// transaction, after checking within it that creator is the study controller (see
-// AuthorizeStudyController). The work units get the contiguous IDs that follow the experiment's
-// largest work unit ID, in order, and the Experiment row is read and written once. It returns the
-// created work units in the order of wus; wus is not modified. An empty wus or a nil work unit is
-// rejected with grpcerr.ErrInvalidArgument before any transaction starts.
-func BatchCreateWorkUnits(ctx context.Context, txRunner storage.TransactionRunner, xid int64, creator string, wus []*essmsgpb.WorkUnit) ([]*essmsgpb.WorkUnit, error) {
+// BatchCreateWorkUnits creates wus and their pending CREATE operations as new work units of the
+// STUDY experiment xid in a single transaction, after checking within it that creator is the study
+// controller (see AuthorizeStudyController). The work units get the contiguous IDs that follow the
+// experiment's largest work unit ID, in order, and the Experiment row is read and written once. It
+// returns the created work units and their corresponding CREATE operations in the order of wus; wus
+// is not modified. An empty wus or a nil work unit is rejected with grpcerr.ErrInvalidArgument
+// before any transaction starts.
+func BatchCreateWorkUnits(ctx context.Context, txRunner storage.TransactionRunner, xid int64, creator string, wus []*essmsgpb.WorkUnit) ([]*essmsgpb.WorkUnit, []*longrunningpb.Operation, error) {
 	if err := requireBatchWorkUnits(wus); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var created []*essmsgpb.WorkUnit
+	var operations []*longrunningpb.Operation
 	err := txRunner.RunInTransaction(ctx, func(ctx context.Context, tx *storage.Transaction) error {
+		created, operations = nil, nil
 		var err error
-		created, err = batchCreateWorkUnitsInTx(ctx, tx, xid, creator, wus, time.Now())
+		created, operations, err = batchCreateWorkUnitsInTx(ctx, tx, xid, creator, wus, time.Now())
 		return err
 	})
 	if err != nil {
 		logging.Error(ctx, "Failed to batch create work units", "count", len(wus), "error", err)
-		return nil, err
+		return nil, nil, err
 	}
 	logging.Info(ctx, "Batch created work units", "count", len(created))
-	return created, nil
+	return created, operations, nil
 }
 
 // requireBatchWorkUnits returns grpcerr.ErrInvalidArgument when wus is empty or holds a nil work
@@ -90,37 +94,60 @@ func requireBatchWorkUnits(wus []*essmsgpb.WorkUnit) error {
 
 // batchCreateWorkUnitsInTx is the body of the BatchCreateWorkUnits transaction. It only writes
 // through tx, so it is safe to re-run when the transaction is retried.
-func batchCreateWorkUnitsInTx(ctx context.Context, tx *storage.Transaction, xid int64, creator string, wus []*essmsgpb.WorkUnit, now time.Time) ([]*essmsgpb.WorkUnit, error) {
+func batchCreateWorkUnitsInTx(ctx context.Context, tx *storage.Transaction, xid int64, creator string, wus []*essmsgpb.WorkUnit, now time.Time) ([]*essmsgpb.WorkUnit, []*longrunningpb.Operation, error) {
 	if err := AuthorizeStudyController(ctx, tx.Components, creator); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	exp, err := fetchExperimentInTx(ctx, tx, xid)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if exp.GetExperimentType() != essmsgpb.Experiment_STUDY {
-		return nil, fmt.Errorf("experiment %d: %w", xid, ErrBatchCreateRequiresStudy)
+		return nil, nil, fmt.Errorf("experiment %d: %w", xid, ErrBatchCreateRequiresStudy)
 	}
 	if err := validateStudyBatchCommit(exp, len(wus)); err != nil {
-		return nil, fmt.Errorf("experiment %d: %w", xid, err)
+		return nil, nil, fmt.Errorf("experiment %d: %w", xid, err)
 	}
 	firstWID, err := tx.WorkUnits.FetchNextWorkUnitID(ctx, xid)
 	if err != nil {
-		return nil, fmt.Errorf("failed to fetch next work unit ID: %w", err)
+		return nil, nil, fmt.Errorf("failed to fetch next work unit ID: %w", err)
 	}
 	created := newBatchWorkUnits(wus, xid, firstWID, now)
 	if err := tx.WorkUnits.InsertWorkUnits(ctx, created); err != nil {
-		return nil, fmt.Errorf("failed to insert work units: %w", err)
+		return nil, nil, fmt.Errorf("failed to insert work units: %w", err)
+	}
+	operations, err := insertCreateOperations(ctx, tx.Operations, xid, firstWID, creator, created)
+	if err != nil {
+		return nil, nil, err
 	}
 	for i, wu := range created {
 		if err := RecordExecutionHistory(ctx, tx, xid, firstWID+int64(i), initialExecutionID, wu.GetExecutable(), nil, wu.GetCurrentWorkUnitExecution()); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 	if _, err := applyWorkUnitCreations(ctx, tx, exp, created, now); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return created, nil
+	return created, operations, nil
+}
+
+func insertCreateOperations(ctx context.Context, repo storage.OperationTxRepository, xid, firstWID int64, requester string, created []*essmsgpb.WorkUnit) ([]*longrunningpb.Operation, error) {
+	if repo == nil {
+		return nil, fmt.Errorf("operations repository must not be nil: %w", grpcerr.ErrInternal)
+	}
+	inputs := make([]storage.WorkUnitOperationInput, len(created))
+	for i, wu := range created {
+		inputs[i] = storage.WorkUnitOperationInput{
+			XID:      xid,
+			WID:      firstWID + int64(i),
+			Metadata: newCreateOperationMetadata(wu.GetName(), requester),
+		}
+	}
+	ops, err := repo.AddWorkUnitOperations(ctx, inputs)
+	if err != nil {
+		return nil, fmt.Errorf("failed to insert work unit operations: %w", err)
+	}
+	return ops, nil
 }
 
 // validateStudyBatchCommit revalidates inside the transaction that exp is still LAUNCHING and has

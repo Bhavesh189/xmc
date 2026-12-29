@@ -24,7 +24,10 @@ import (
 	"xmanager_cloud/internal/storage"
 )
 
-var _ storage.OperationStore = (*Repository)(nil)
+var (
+	_ storage.OperationStore        = (*Repository)(nil)
+	_ storage.OperationTxRepository = (*TxRepository)(nil)
+)
 
 type spannerTransaction interface {
 	ReadRow(ctx context.Context, table string, key spanner.Key, columns []string) (*spanner.Row, error)
@@ -36,6 +39,11 @@ type Repository struct {
 	client *spanner.Client
 }
 
+// TxRepository manages transactional persistence for operation entities in Cloud Spanner.
+type TxRepository struct {
+	tx *spanner.ReadWriteTransaction
+}
+
 // NewRepository creates a new Operation repository instance.
 func NewRepository(client *spanner.Client) (*Repository, error) {
 	if client == nil {
@@ -45,4 +53,9 @@ func NewRepository(client *spanner.Client) (*Repository, error) {
 	return &Repository{
 		client: client,
 	}, nil
+}
+
+// WithTx returns a wrapper bound to the given read-write transaction.
+func (r *Repository) WithTx(tx *spanner.ReadWriteTransaction) *TxRepository {
+	return &TxRepository{tx: tx}
 }

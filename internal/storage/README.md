@@ -78,6 +78,7 @@ type Transaction struct {
     WorkUnits      WorkUnitTxRepository
     Experiments    ExperimentTxRepository
     XIDs           XidTxRepository
+    Operations     OperationTxRepository
     StatusMessages StatusMessageTxRepository
     StatusHistory  StatusHistoryTxRepository
     PauseState     PauseStateTxRepository
