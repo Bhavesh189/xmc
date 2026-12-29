@@ -441,11 +441,6 @@ func ConstructDashboardChartName(dashboardID, chartID string) string {
 	return fmt.Sprintf("dashboards/%s/charts/%s", dashboardID, chartID)
 }
 
-// ConstructChartName constructs the name of a chart in the format "dashboards/{dashboard_id}/charts/{chart_id}".
-func ConstructChartName(dashboardID, chartID string) string {
-	return ConstructDashboardChartName(dashboardID, chartID)
-}
-
 // GetResourceType identifies the type of the given resource name.
 func GetResourceType(name string) ResourceType {
 	if _, err := ValidateXIDName(name); err == nil {

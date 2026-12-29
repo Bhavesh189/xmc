@@ -49,8 +49,6 @@ import (
 )
 
 const (
-	// SignatureHeader is the name of the header containing the task payload signature.
-	SignatureHeader = "signature"
 	// DefaultSignatureTTLSeconds is the default signature TTL in seconds.
 	DefaultSignatureTTLSeconds = 3600
 )
