@@ -26,7 +26,10 @@ import (
 	"xmanager_cloud/internal/storage/spanner/schema/artifactschema"
 )
 
-var _ storage.ArtifactStore = (*Repository)(nil)
+var (
+	_ storage.ArtifactStore        = (*Repository)(nil)
+	_ storage.ArtifactTxRepository = (*TxRepository)(nil)
+)
 
 type spannerTransaction interface {
 	ReadRow(ctx context.Context, table string, key spanner.Key, columns []string) (*spanner.Row, error)
@@ -37,6 +40,16 @@ type spannerTransaction interface {
 type Repository struct {
 	client            *spanner.Client
 	artifactsQueryGen querytools.QueryGenerator
+}
+
+// TxRepository manages transactional persistence for artifact entities in Cloud Spanner.
+type TxRepository struct {
+	tx *spanner.ReadWriteTransaction
+}
+
+// WithTx returns a wrapper bound to the given read-write transaction.
+func (r *Repository) WithTx(tx *spanner.ReadWriteTransaction) *TxRepository {
+	return &TxRepository{tx: tx}
 }
 
 // NewRepository creates a new Artifact repository instance with initialized query generator.

@@ -16,6 +16,8 @@ package artifact_test
 import (
 	"context"
 	"testing"
+
+	"xmanager_cloud/internal/storage"
 	"xmanager_cloud/internal/storage/spanner"
 
 	essmsgpb "xmanager_cloud/api/protos/experiment"
@@ -76,5 +78,36 @@ func TestCreateArtifact_InvalidName(t *testing.T) {
 	_, err = storage.CreateArtifact(ctx, art)
 	if err == nil {
 		t.Errorf("CreateArtifact with invalid name succeeded, want error")
+	}
+}
+
+func TestTxRepository_InsertArtifact(t *testing.T) {
+	ctx := context.Background()
+	_, essClient := emulator.Setup(ctx, t)
+	st, err := spanner.NewStorage(essClient)
+	if err != nil {
+		t.Fatalf("spanner.NewStorage failed: %v", err)
+	}
+	spanner.CreateBlankExperiment(ctx, t, st, 123)
+
+	art := &essmsgpb.Artifact{
+		Name:   "artifacts/789",
+		Parent: "experiments/123",
+		Url:    &essmsgpb.Url{Url: "http://artifact.com"},
+		Tags:   []string{"tag"},
+	}
+	if err := st.RunInTransaction(ctx, func(ctx context.Context, tx *storage.Transaction) error {
+		return tx.Artifacts.InsertArtifact(ctx, art)
+	}); err != nil {
+		t.Fatalf("InsertArtifact() failed: %v", err)
+	}
+	got, err := st.FetchArtifact(ctx, 789)
+	if err != nil || got.GetName() != art.GetName() || got.GetCreateTime() == nil {
+		t.Fatalf("FetchArtifact(789) = (%v, %v), want %q with timestamps", got, err, art.GetName())
+	}
+	if err := st.RunInTransaction(ctx, func(ctx context.Context, tx *storage.Transaction) error {
+		return tx.Artifacts.InsertArtifact(ctx, nil)
+	}); err == nil {
+		t.Error("InsertArtifact(nil) = nil, want error")
 	}
 }

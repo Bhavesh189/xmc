@@ -40,7 +40,7 @@ const (
 	vizierFixturePort = "7077/tcp"
 )
 
-var vizierFixtureFiles = []string{"Dockerfile", "requirements.txt", "server_env.py", "supported_algorithms.py", "vizier_server.py"}
+var vizierFixtureFiles = []string{"Dockerfile", "requirements.txt", "server_env.py", "suggest_cache.py", "supported_algorithms.py", "vizier_server.py"}
 
 func locateVizierFixtureDir(t *testing.T) string {
 	t.Helper()

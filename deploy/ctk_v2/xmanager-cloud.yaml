@@ -33,6 +33,10 @@ vars:
 
   namespace: xmc
   environment:
+  # Main XMC Helm release (deploy/helm) name. Defaults to
+  # xmc-$(vars.deployment_name)-$(vars.environment) to preserve in-place upgrades for
+  # existing deployments; new deployments may opt into a shorter name (e.g., "xmc-<environment>").
+  helm_release_name: "xmc-$(vars.deployment_name)-$(vars.environment)"
   gcp_public_cidrs_access_enabled: false
   authorized_cidr: 0.0.0.0/0
   deletion_protection: false
@@ -456,7 +460,7 @@ deployment_groups:
     source: community/modules/management/direct-helm-install
     use: [compute_cluster, redis]
     settings:
-      release_name: xmc-$(vars.deployment_name)-$(vars.environment)
+      release_name: $(vars.helm_release_name)
       chart_name: $(ghpc_stage("../helm"))
       values_yaml:
       - $(ghpc_stage("../helm/values.yaml"))

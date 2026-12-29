@@ -12,7 +12,7 @@ The **Experiment State Server (ESS)** is the central control plane service in XM
 - **Hyperparameter Optimization Studies**: Validates and persists `STUDY` experiments with their study definition, and pins the components a study requires (see [STUDY Experiments](#study-experiments)).
 - **Paused Task Resumption (`resumption/`)**: When `XMC_PAUSE_SCHEDULING_ENABLED` is enabled, runs a background consumer on `xmc-scheduling-resume-stream` (`ess-group`) that claims resumption triggers from the Health Service, fences concurrent workers via `PauseSchedulingState.ResumptionWorkerId`, filters obsolete/terminal tasks, and replays buffered `PausedTasks` back to `xmc-tasks-stream` with backlog throttling.
 - **Expired Row Sweeping (`retentionsweep/`)**: Every replica calls `storage.ExpiredRowStore.DeleteExpiredRows` at startup and then every 12 hours to delete expired status messages, status history, processed paused tasks, and CLI login codes. On PostgreSQL an advisory lock lets only one replica sweep at a time; on Cloud Spanner the call is a no-op because `ROW DELETION POLICY` deletes these rows (see [Expired Rows](../../internal/storage/README.md#expired-rows-expiredrowstore)).
-- **Study Liveness Sweeping (`studysweep/`)**: Every replica runs a periodic background sweeper (default every `15s`) that queries `ListStaleStudies` for `STUDY` experiments that are `ACTIVE` or have `study_finalization_pending = true` with `COALESCE(LastReconcileTime, CreateTime) < now - 30s`, skips studies whose `xmc:study-reconcile-lock:{xid}` Redis lease is held, and enqueues a deduplicated `delay == 0` recovery tick onto the Study Controller's delayed reconcile queue (see [Study Liveness Sweeper](#study-liveness-sweeper)).
+- **Study Liveness Sweeping (`studysweep/`)**: Every replica runs a periodic background sweeper (default every `15s`) that queries `ListStaleStudies` for `STUDY` experiments that are `ACTIVE` or have `study_finalization_pending = true` with `COALESCE(LastReconcileTime, CreateTime) < now - 5m`, skips studies whose `xmc:study-reconcile-lock:{xid}` Redis lease is held, and enqueues a deduplicated `delay == 0` recovery tick onto the Study Controller's delayed reconcile queue (see [Study Liveness Sweeper](#study-liveness-sweeper)).
 - **Authentication & Authorization**: Integrates OAuth2/OIDC token verification and Google Cloud IAM validation (`auth_dev.go` / `auth_prod.go`).
 
 ---
@@ -93,7 +93,9 @@ fails with `INVALID_ARGUMENT`. It cannot be used in list filters.
   `metric_id` matching `^[a-zA-Z0-9_.\-/]{1,255}$` (1 to 255 ASCII bytes: letters, digits, `_`,
   `.`, `-`, `/`), matching metrics ingestion. Existing stored studies are not revalidated on read
   or reconcile.
-- `algorithm` is `RANDOM_SEARCH`, `QUASI_RANDOM_SEARCH`, or `GRID_SEARCH`.
+- `algorithm` is `DEFAULT` (Bayesian search), `RANDOM_SEARCH`, `QUASI_RANDOM_SEARCH`, or
+  `GRID_SEARCH` (`GAUSSIAN_PROCESS_BANDIT`, `ALGORITHM_UNSPECIFIED`, and empty string are
+  rejected).
 - There are 1 to 100 parameters with unique IDs matching `^[A-Za-z_][A-Za-z0-9_.-]*$` (at most
   128 characters).
 - Double and integer bounds satisfy `min_value <= max_value` (equal bounds fix the parameter) and
@@ -150,31 +152,27 @@ naming it to the `xmc-study-reconcile-stream` Redis stream (on `-redis_addr`), w
 [Study Controller](../../cmd/study_controller) consumes; the tick is delivered at least once. The
 publish is bounded at 2s and survives a client cancelling the RPC. A failed publish does not fail
 the RPC: ESS logs it and increments the `xmc_ess_study_reconcile_enqueue_failures_total` counter,
-and the study stays created until the ESS `studysweep` liveness sweeper (`15s` interval / `30s`
+and the study stays created until the ESS `studysweep` liveness sweeper (`15s` interval / `5m`
 stale threshold) recovers it (see [Study Liveness Sweeper](#study-liveness-sweeper) and
 [Create Experiment](../../docs/flows/experiment_lifecycle.md#1-create-experiment)).
 
 When `ess_dashboard_service_addr` is configured (via environment variable or the `ess-config`
-ConfigMap), `CreateExperiment` also provisions the study's
-parallel-coordinates chart post-commit ([`server/studychart.go`](server/studychart.go)). On a
-background goroutine tracked by the server's shutdown wait group (so `CreateExperiment` returns right
-after commit), using a cancellation-detached context bounded at 10s that preserves the caller's
-incoming auth metadata, it
-creates a server-provisioned experiment-level `ChartArtifact` under `experiments/{xid}` (title and
-display name `"Parallel Coordinates"`, `metric_names` set to the study's objective metric ID,
-status `PROVISIONING`; external `CreateArtifact` calls continue to reject experiment-level
-`ChartArtifact` payloads with `INVALID_ARGUMENT`). The Dashboard artifact observer then
-asynchronously calls `DashboardService.CreateChart` with the creating user's forwarded credentials,
-`parent = experiments/{xid}`, deterministic `chart_id = study-{xid}-parallel-coordinates` (reserved
-by [`internal/validator/studychart.go`](../../internal/validator/studychart.go) for that experiment
-parent), and a single `PARALLEL_COORDINATES` plot, writing `SUCCESS` and the created `Chart` (or
-`FAILED` and `error_message`) back to the artifact. If `CreateChart` returns `ALREADY_EXISTS` or
-`DEADLINE_EXCEEDED` (the chart may have been committed), the observer reads the chart back with
-`GetChart` and records `SUCCESS` when it exists. Provisioning failures never fail
-`CreateExperiment`: ESS logs the error and increments
-`xmc_ess_study_chart_provisioning_failures_total` with `stage="artifact"` (artifact XID or storage
-creation failure) or `stage="chart"` (`CreateChart` or artifact status write-back failure). When
-`ess_dashboard_service_addr` is empty, ESS skips provisioning without incrementing the counter (see
+ConfigMap), `CreateExperiment` allocates a child artifact XID (parent `xids/{xid}`) after the root
+XID and before the creation transaction, then writes the study's experiment-level
+parallel-coordinates `Chart` (deterministic `chart_id = study-{xid}-parallel-coordinates`,
+reserved by [`internal/validator/studychart.go`](../../internal/validator/studychart.go) for
+`experiments/{xid}`, one `PARALLEL_COORDINATES` plot with ID `parallel_coordinates`, one-column
+`GRID` layout) and its `SUCCESS` `ChartArtifact` (title and display name `"Parallel Coordinates"`,
+`metric_names` set to the study's objective metric ID, embedded `Chart`) in the **same storage
+transaction** as the `STUDY` experiment ([`server/studychart.go`](server/studychart.go),
+[`internal/experiment/studychart.go`](../../internal/experiment/studychart.go)). External
+`CreateArtifact` calls continue to reject experiment-level `ChartArtifact` payloads with
+`INVALID_ARGUMENT`, and `DashboardService.CreateChart` is not called for study charts. If child XID
+allocation fails, ESS logs the error, increments
+`xmc_ess_study_chart_provisioning_failures_total{stage="artifact"}`, and fails `CreateExperiment`
+before committing anything or enqueueing a reconcile tick; any storage failure rolls back the entire
+transaction. When `ess_dashboard_service_addr` is empty, ESS skips the child XID call and chart
+creation without incrementing the counter (see
 [Study Lifecycle §3](../../docs/flows/study_lifecycle.md#3-study-visualization-parallel-coordinates-chart)).
 
 A study's work units are its trials, which only the study controller creates. `CreateWorkUnit` on a
@@ -308,12 +306,13 @@ wired in [`server/prod.go`](server/prod.go) reusing `studyReconcilePublisher.Cli
 publisher is `nil`):
 
 - **Stale-study query**: Every `15s`, queries `ExperimentStore.ListStaleStudies` with
-  `cutoff = now - 30s` (strict `<`), matching `STUDY` experiments where
+  `cutoff = now - 5m` (strict `<`), matching `STUDY` experiments where
   `active_state = ACTIVE OR study_finalization_pending = true` and
   `COALESCE(LastReconcileTime, CreateTime) < cutoff` in deterministic keyset-paginated batches.
 - **Lock-aware skip**: Checks `EXISTS xmc:study-reconcile-lock:{xid}` before enqueueing; if held,
-  records `locked` and skips enqueue so `30s–60s` slow reconciles do not trigger noisy `contended`
-  ticks, while pod crashes recover on the first sweep after the `70s` lease expires.
+  records `locked` and skips enqueue so in-flight reconciles do not trigger noisy `contended`
+  ticks, while pod crashes recover on the first sweep after the `70s` lease expires (once past the
+  stale threshold).
 - **Deduplicated delayed enqueue**: Enqueues `StudyReconcilePayload{Experiment: "experiments/{xid}"}`
   via `DelayedPublisherClient.AddDelayedMessage(..., 0, strconv.FormatInt(xid, 10))`. First-wins
   deduplication on `dedup:{xid}` preserves in-flight `75s` `PostponeDelayedMessage` retries and

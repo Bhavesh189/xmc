@@ -127,7 +127,7 @@ func TestSweeper_RealRedis_LockSkipsAndRecoversAfterExpiry(t *testing.T) {
 	store := &staticStore{xids: []int64{xid}}
 	s := newIntegrationSweeper(t, client, store, stream)
 
-	// While lock is held (simulating a slow 30s < t <= 60s reconcile), sweeper skips without enqueueing.
+	// While lock is held (simulating an in-flight reconcile), sweeper skips without enqueueing.
 	beforeLocked := testutil.ToFloat64(studiesTotal.WithLabelValues(outcomeLocked))
 	beforeEnq := testutil.ToFloat64(studiesTotal.WithLabelValues(outcomeEnqueued))
 	if err := s.sweepOnce(ctx); err != nil {

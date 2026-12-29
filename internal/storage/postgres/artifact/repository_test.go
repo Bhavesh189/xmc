@@ -479,6 +479,35 @@ func TestExtractArtifactCursor(t *testing.T) {
 	}
 }
 
+func TestTxRepository_InsertArtifact(t *testing.T) {
+	ctx := t.Context()
+	repo, pool := newTestRepository(t)
+	postgrestest.SeedExperiment(ctx, t, pool, testXID)
+
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("Begin() failed: %v", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	art := blankArtifactProto(testXID, 901)
+	if err := repo.WithTx(tx).InsertArtifact(ctx, art); err != nil {
+		t.Fatalf("InsertArtifact() failed: %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("Commit() failed: %v", err)
+	}
+	got, err := repo.FetchArtifact(ctx, 901)
+	if err != nil || got.GetName() != art.GetName() || got.GetCreateTime() == nil {
+		t.Fatalf("FetchArtifact(901) = (%v, %v), want %q with timestamps", got, err, art.GetName())
+	}
+	if err := (*TxRepository)(nil).InsertArtifact(ctx, art); !errors.Is(err, grpcerr.ErrFailedPrecondition) {
+		t.Errorf("nil TxRepository.InsertArtifact() = %v, want ErrFailedPrecondition", err)
+	}
+	if err := repo.WithTx(pool).InsertArtifact(ctx, nil); !errors.Is(err, grpcerr.ErrInvalidArgument) {
+		t.Errorf("InsertArtifact(nil) = %v, want ErrInvalidArgument", err)
+	}
+}
+
 func extractAIDs(artifacts []*essmsgpb.Artifact) []int64 {
 	var aids []int64
 	for _, art := range artifacts {

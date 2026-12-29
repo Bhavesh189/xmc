@@ -19,7 +19,6 @@ sequenceDiagram
     participant Storage as Storage (Spanner/Postgres)
     participant Redis as Redis (xmc-study-reconcile-stream)
     participant SC as Study Controller
-    participant DS as Dashboard Service
 
     Client->>ESS: 1. CreateExperiment(req)
     ESS->>ESS: 2. Authenticate & Validate (incl. study_config)
@@ -31,21 +30,19 @@ sequenceDiagram
     ESS->>XID: 5. CreateXidEntry
     XID-->>ESS: 6. XidEntry (XID)
     ESS->>ESS: 7. Assemble Experiment
-    ESS->>Storage: 8. One transaction: resolve components, clamp study budget, insert experiment, pin components, record status history
+    opt STUDY with Dashboard configured
+        ESS->>XID: 7b. CreateXidEntry (child chart artifact XID, pre-commit)
+        XID-->>ESS: Child XidEntry (artifact ID)
+    end
+    ESS->>Storage: 8. One transaction: resolve components, clamp study budget, insert experiment, pin components, record status history, insert study chart & SUCCESS artifact (when configured)
     Storage-->>ESS: 9. Success
     opt STUDY
-        ESS->>Redis: 10a. Enqueue StudyReconcilePayload (best effort)
+        ESS->>Redis: 10. Enqueue StudyReconcilePayload (best effort)
     end
     ESS-->>Client: 11. Experiment
     opt STUDY
-        Note over ESS,DS: Asynchronously, after the RPC returns (best effort)
+        Note over Redis,SC: Asynchronously, after the RPC returns (best effort)
         Redis-->>SC: Reconcile tick (per-study lease lock, register in Vizier)
-        opt Dashboard configured (10b, background goroutine)
-            ESS--)XID: CreateXidEntry (child artifact XID, 10s bound)
-            ESS->>Storage: Persist study ChartArtifact (PROVISIONING)
-            ESS--)DS: CreateChart(study-{xid}-parallel-coordinates) / GetChart read-back
-            ESS->>Storage: UpdateArtifact(status=SUCCESS/FAILED, chart)
-        end
     end
 ```
 
@@ -95,16 +92,23 @@ runs one storage transaction, serializable for experiment types with component r
 4. **Pin components**: write each resolved component as an `ExperimentComponentSnapshots` row at its
    current generation, after the experiment row it references.
 5. **Record the initial status message history**, including any clamp warnings.
+6. **Insert study chart and artifact (when `STUDY` and Dashboard Service is configured)**: insert
+   the deterministic experiment-level `PARALLEL_COORDINATES` chart
+   (`study-{xid}-parallel-coordinates`) with its plot row and the `SUCCESS` `ChartArtifact`
+   referencing it, using the child artifact XID allocated in step 7b (pre-commit failure of step 7b
+   increments `xmc_ess_study_chart_provisioning_failures_total{stage="artifact"}` and aborts
+   `CreateExperiment` before entering step 8).
 
 The repeated check closes the window between the pre-check and the transaction: an unmet requirement
 found there still returns `FAILED_PRECONDITION` and leaves no experiment row, while other storage
 errors return `INTERNAL`. A retried transaction starts again from the requested status and study
-config, so limits are never clamped twice and warnings are not duplicated.
+config, so limits are never clamped twice and warnings are not duplicated, and reuses the same
+pre-built chart and artifact rows without re-allocating the child XID.
 
-**Study post-commit hooks (steps 10a–10b).** After the transaction commits, ESS runs two best-effort
-side effects for a `STUDY` (`STANDARD` experiments skip both):
+**Study post-commit hook (step 10).** After the transaction commits, ESS runs one best-effort side
+effect for a `STUDY` (`STANDARD` experiments skip it):
 
-- **Reconcile tick enqueue (step 10a)**: ESS publishes one `StudyReconcilePayload`
+- **Reconcile tick enqueue (step 10)**: ESS publishes one `StudyReconcilePayload`
   (`{"experiment": "experiments/{xid}"}` as protojson,
   [`api/protos/task_queue/task.proto`](../../api/protos/task_queue/task.proto)) to the
   `xmc-study-reconcile-stream` Redis stream. The payload names the study only; the Study Controller
@@ -112,7 +116,7 @@ side effects for a `STUDY` (`STANDARD` experiments skip both):
   cancels the RPC: when it fails, ESS logs the error, increments
   `xmc_ess_study_reconcile_enqueue_failures_total`, and still returns the created experiment, because
   failing the RPC would make the client retry and create a duplicate study. Such a study is
-  recovered by the ESS `studysweep` liveness sweeper (`15s` interval / `30s` stale threshold). The Study Controller
+  recovered by the ESS `studysweep` liveness sweeper (`15s` interval / `5m` stale threshold). The Study Controller
   ([`cmd/study_controller`](../../cmd/study_controller)) consumes the stream asynchronously as the
   `study-controller-group` consumer group under a per-study Redis lease lock
   (`xmc:study-reconcile-lock:{xid}`), acknowledging contended duplicate ticks without reconciling; a
@@ -120,20 +124,7 @@ side effects for a `STUDY` (`STANDARD` experiments skip both):
   goes straight to the `xmc-study-reconcile-dlq-stream` dead-letter stream. Each submission enqueues
   an initial tick (delivered at least once), and for `ACTIVE` `STUDY` experiments the Study
   Controller schedules the next reconcile tick `10s` later in Redis (`delayed:xmc-study-reconcile-stream:*`)
-  until the study is cancelled or reaches a terminal state.
-- **Parallel-coordinates chart provisioning (step 10b)**: when a Dashboard Service observer is
-  configured (`ess_dashboard_service_addr` non-empty via environment variable or the `ess-config`
-  ConfigMap), ESS allocates a child artifact XID and persists a
-  server-provisioned experiment-level `ChartArtifact` (`parent = experiments/{xid}`, title `"Parallel
-  Coordinates"`, `PROVISIONING`, on a background goroutine bounded at 10s on a cancellation-detached
-  context so the RPC returns right after commit; client
-  `CreateArtifact` calls continue to reject experiment-level `ChartArtifact` payloads), which triggers
-  asynchronous `DashboardService.CreateChart` provisioning under the deterministic ID
-  `study-{xid}-parallel-coordinates` and writes the resulting `Chart` and status back to the artifact
-  (reading the chart back with `GetChart` when `CreateChart` returns `ALREADY_EXISTS` or
-  `DEADLINE_EXCEEDED`).
-  Failures log an error, increment `xmc_ess_study_chart_provisioning_failures_total`
-  (`stage="artifact"` or `stage="chart"`), and still return the created experiment. See
+  until the study is cancelled or reaches a terminal state. See
   [Study Lifecycle](study_lifecycle.md) for the end-to-end topology, per-tick flow, and
   [study visualization details](study_lifecycle.md#3-study-visualization-parallel-coordinates-chart).
 
