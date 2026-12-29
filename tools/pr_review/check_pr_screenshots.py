@@ -51,10 +51,10 @@ _REF_RE = re.compile(r"[A-Za-z0-9][\w./^~@{}+-]*")
 _COMMENT_RE = re.compile(r"<!--.*?(?:-->|\Z)", re.DOTALL)
 _IMAGE_RE = re.compile(
     r"!\[[^\[\]\n]{0,500}\]\([ \t]{0,10}<?https://[^\s<>()]{1,2000}>?[^()\n]{0,500}\)"
-    r"|<img\s[^<>]{0,2000}?\bsrc=([\"'])https://[^\s\"'<>]{1,2000}\1[^<>]{0,2000}>",
+    r"|<img\s[^<>]{0,2000}?(?<=\s)src=([\"'])https://[^\s\"'<>]{1,2000}\1[^<>]{0,2000}>",
     re.IGNORECASE,
 )
-_WAIVER_RE = re.compile(r"^(?:[-*+][ \t]+)?None — \S", re.MULTILINE)
+_WAIVER_RE = re.compile(r"^(?:[-*+][ \t]+)?None[ \t]+—[ \t]+\S", re.MULTILINE)
 
 
 def _is_visual(path: str) -> bool:
