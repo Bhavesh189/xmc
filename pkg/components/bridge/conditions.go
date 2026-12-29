@@ -305,3 +305,64 @@ func isCMSSynced(existingConditions []Condition) bool {
 	existingSynced := findCondition(existingConditions, ConditionTypeSynced)
 	return existingSynced == nil || existingSynced.Status == ConditionStatusTrue
 }
+
+const (
+	// ReasonDependenciesNotReady marks an enabled component waiting on unready spec.dependencies.
+	ReasonDependenciesNotReady = "DependenciesNotReady"
+	// ReasonDependencyCycle marks an enabled component that is part of a spec.dependencies cycle.
+	ReasonDependencyCycle = "DependencyCycle"
+	// ReasonStabilityInversion marks a STABLE or PREVIEW component that depends on an EXPERIMENTAL component.
+	ReasonStabilityInversion = "StabilityInversion"
+	// ReasonExperimentalNotAcknowledged marks an enabled EXPERIMENTAL component without acknowledgeExperimental: true.
+	ReasonExperimentalNotAcknowledged = "ExperimentalNotAcknowledged"
+)
+
+// preserveDependenciesReady carries an existing DependenciesReady condition over an error pass. The
+// status write replaces all conditions, and dropping it would make isActuated treat an actuated
+// component (e.g. a 3P wrapper that is not Ready) as never actuated on the next pass.
+func preserveDependenciesReady(res *ReconcileResult, existing []Condition) {
+	prev := findCondition(existing, ConditionTypeDependenciesReady)
+	if res == nil || prev == nil || findCondition(res.Conditions, ConditionTypeDependenciesReady) != nil {
+		return
+	}
+	res.Conditions = append(res.Conditions, *prev)
+}
+
+func isReadyAtGeneration(existing []Condition, generation int64) bool {
+	if generation <= 0 {
+		return false
+	}
+	for _, c := range existing {
+		if c.Type == ConditionTypeReady && c.Status == ConditionStatusTrue && c.ObservedGeneration == generation {
+			return true
+		}
+	}
+	return false
+}
+
+// healthConditionTypes are the conditions whose change makes a pass log at Info.
+var healthConditionTypes = []string{ConditionTypeReady, ConditionTypeReconciling, ConditionTypeStalled}
+
+// healthConditionsChanged reports whether the Ready, Reconciling, or Stalled condition in current
+// differs from existing in presence, status, or reason, or was last observed in existing at a
+// generation other than generation (a first evaluation, or the first one of a new custom resource generation).
+func healthConditionsChanged(existing, current []Condition, generation int64) bool {
+	return conditionsChanged(existing, current, generation, healthConditionTypes)
+}
+
+// conditionsChanged is healthConditionsChanged over the condition types condTypes.
+func conditionsChanged(existing, current []Condition, generation int64, condTypes []string) bool {
+	for _, condType := range condTypes {
+		prev, next := findCondition(existing, condType), findCondition(current, condType)
+		if (prev == nil) != (next == nil) {
+			return true
+		}
+		if prev == nil {
+			continue
+		}
+		if prev.Status != next.Status || prev.Reason != next.Reason || prev.ObservedGeneration != generation {
+			return true
+		}
+	}
+	return false
+}
