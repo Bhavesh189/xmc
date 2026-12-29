@@ -54,6 +54,21 @@ class NormalizeLcovPathsTest(unittest.TestCase):
         self.assertEqual(once, already_prefixed)
         self.assertEqual(twice, already_prefixed)
 
+    def test_resolves_parent_and_sibling_paths_and_stays_idempotent(self):
+        raw = "SF:../../shared/foo.ts\nSF:../other/bar.ts\nSF:app/home.ts\n"
+        expected = "SF:shared/foo.ts\nSF:cmd/other/bar.ts\nSF:cmd/ui/app/home.ts\n"
+        once = lcov_normalizer.normalize_lcov_paths(raw, "cmd/ui")
+        twice = lcov_normalizer.normalize_lcov_paths(once, "cmd/ui")
+        self.assertEqual(once, expected)
+        self.assertEqual(twice, expected)
+
+    def test_preserves_repo_root_sibling_paths_when_report_already_normalized(self):
+        already_normalized = "SF:shared/foo.ts\nSF:cmd/ui/app/home.ts\n"
+        self.assertEqual(
+            lcov_normalizer.normalize_lcov_paths(already_normalized, "cmd/ui"),
+            already_normalized,
+        )
+
     def test_handles_dot_slash_prefix_and_windows_separators(self):
         cases = [
             ("SF:./app/a.ts\n", "cmd/ui", "SF:cmd/ui/app/a.ts\n"),
@@ -67,13 +82,12 @@ class NormalizeLcovPathsTest(unittest.TestCase):
             with self.subTest(raw=raw, prefix=prefix):
                 self.assertEqual(lcov_normalizer.normalize_lcov_paths(raw, prefix), expected)
 
-    def test_leaves_absolute_external_empty_and_malformed_lines_unchanged(self):
+    def test_leaves_absolute_sentinel_empty_and_malformed_lines_unchanged(self):
         cases = [
             "SF:/workspace/cmd/ui/app/a.ts\n",
             "SF:\\\\server\\share\\a.ts\n",
             "SF:C:\\work\\cmd\\ui\\app\\a.ts\n",
             "SF:C:/work/cmd/ui/app/a.ts\n",
-            "SF:../shared/a.ts\n",
             "SF:..\n",
             "SF:.\n",
             "SF:\n",
