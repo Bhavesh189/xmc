@@ -21,7 +21,7 @@ This runbook guides platform operators through the one-time, zero-downtime migra
 
 ### Step 1: Generate and Validate `profile-values.yaml`
 
-Extract your live umbrella Helm values into a `stable-2026a` profile values file and validate it against [`deploy/profiles/stable-2026a/values.schema.json`](../../deploy/profiles/stable-2026a/values.schema.json) (replace `-r xmc` throughout with `xmc-<deployment_name>-<environment>` when your deployment was created via Cluster Toolkit):
+Extract your live umbrella Helm values into a `stable-2026a` profile values file and validate it against [`deploy/profiles/stable-2026a/values.schema.json`](../../deploy/profiles/stable-2026a/values.schema.json) (replace `-r xmc` throughout with `xmc-<deployment_name>-<environment>`, or the release name shown by `helm list -n xmc`, when your deployment was created via Cluster Toolkit):
 
 ```bash
 ./tools/migrations/components/migrate.py prepare \
@@ -81,8 +81,7 @@ If you upgraded via standalone `gcluster` or direct Helm in Step 3 (rather than 
 ```bash
 helm upgrade --install --reset-then-reuse-values xmc-profile ./deploy/profiles/stable-2026a \
   -n xmc \
-  -f profile-values.yaml \
-  --wait
+  -f profile-values.yaml
 ```
 
 ### Step 5: Finalize Cutover and Verify Ingestion
@@ -146,8 +145,7 @@ To revert back to legacy umbrella ownership on XMC `<= 0.18.x` without dropping 
      --set components.ingestion-gateway.deletionPolicy=Orphan \
      --set components.ingestion-gateway.deletionProtection=false \
      --set components.redpanda.deletionProtection=false \
-     --set components.clickhouse.deletionProtection=false \
-     --wait
+     --set components.clickhouse.deletionProtection=false
    helm uninstall xmc-profile -n xmc --wait
    ```
 

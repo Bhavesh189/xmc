@@ -1,0 +1,200 @@
+<!--
+Copyright 2026 Google LLC
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+     http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+-->
+@if (!isDashboardEnabled) {
+  <div
+    class="dashboard-disabled-notice"
+    data-testid="study-dashboard-disabled-notice"
+    role="status"
+  >
+    <mat-icon aria-hidden="true">info</mat-icon>
+    <span>Performance dashboards are disabled. Showing the standard work units table.</span>
+  </div>
+  <xmc-work-units-table [xid]="xid()" />
+} @else {
+  @if (isLoading()) {
+    <xmc-loading-bar [isRefreshing]="!!parallelData() || !!fallbackNotice()" />
+  }
+  @if (fallbackNotice(); as notice) {
+    <div class="fallback-container">
+      <xmc-error-banner [message]="notice" [showRetry]="true" (retry)="refresh()" />
+      <xmc-work-units-table [xid]="xid()" />
+    </div>
+  } @else if (parallelData(); as data) {
+    <div class="study-dashboard-container">
+      <div
+        #chartCanvas
+        class="parallel-chart-canvas"
+        data-testid="parallel-coordinates-canvas"
+      ></div>
+      @let st = view.view();
+      <div class="bar-row">
+        <span class="pill" data-testid="trial-count-badge" role="status">
+          Showing {{ st.filteredCount }} of {{ data.trajectories.length }} trials
+        </span>
+        @for (b of st.brushes; track b.dim) {
+          <span class="pill" data-testid="active-brush-chip">
+            {{ formatBrushLabel(b) }}
+            <button
+              type="button"
+              class="inline-btn"
+              data-testid="clear-axis-brush-btn"
+              [attr.aria-label]="'Clear filter on ' + b.label"
+              (click)="clearBrush(b.dim)"
+            >
+              <mat-icon aria-hidden="true">close</mat-icon>
+            </button>
+          </span>
+        }
+        @if (st.brushes.length) {
+          <button
+            type="button"
+            mat-button
+            data-testid="clear-all-brushes-btn"
+            (click)="clearBrush()"
+          >
+            Clear all filters
+          </button>
+        }
+      </div>
+      <table class="trajectories-table" mat-table [dataSource]="st.page.rows">
+        <ng-container matColumnDef="pin">
+          <th *matHeaderCellDef mat-header-cell class="pin-col"></th>
+          <td *matCellDef="let row" mat-cell class="pin-col">
+            @let pinMeta = view.pinMeta(row.wid, xid());
+            <button
+              type="button"
+              data-testid="pin-row-btn"
+              [class]="pinMeta.cssClass"
+              [attr.aria-pressed]="view.isPinned(row.wid, xid())"
+              [attr.aria-label]="pinMeta.verb + ' trial ' + row.wid"
+              (click)="view.handlePinButtonClick($event, xid(), row.wid)"
+            >
+              <mat-icon aria-hidden="true">push_pin</mat-icon>
+            </button>
+          </td>
+        </ng-container>
+        <ng-container matColumnDef="wid">
+          <th *matHeaderCellDef mat-header-cell>WID</th>
+          <td *matCellDef="let row" mat-cell>
+            <a
+              class="work-unit-link"
+              [routerLink]="['/experiments', xid(), 'workUnits', row.wid]"
+              >{{ row.wid }}</a
+            >
+          </td>
+        </ng-container>
+        <ng-container matColumnDef="state">
+          <th *matHeaderCellDef mat-header-cell>Status</th>
+          <td *matCellDef="let row" mat-cell>
+            <xmc-status-chip [status]="getStatusOption(row.state)" />
+          </td>
+        </ng-container>
+        @for (axis of axes(); track axis.parameterId) {
+          <ng-container [matColumnDef]="'param_' + axis.parameterId">
+            <th *matHeaderCellDef mat-header-cell>{{ axis.parameterId }}</th>
+            <td *matCellDef="let row" mat-cell>
+              @let paramVal = formatParamValue(row, axis);
+              @if (paramVal !== null) {
+                <span class="param-value">{{ paramVal }}</span>
+              } @else {
+                <span class="absent-value">—</span>
+              }
+            </td>
+          </ng-container>
+        }
+        @if (data.objective; as objective) {
+          <ng-container matColumnDef="objective">
+            <th *matHeaderCellDef mat-header-cell [attr.aria-sort]="sortDisplay[st.sortDir].aria">
+              <button
+                type="button"
+                class="inline-btn"
+                data-testid="objective-sort-btn"
+                (click)="view.toggleSort()"
+              >
+                <span>{{ objective.metricId }}</span>
+                <mat-icon aria-hidden="true">{{ sortDisplay[st.sortDir].icon }}</mat-icon>
+              </button>
+            </th>
+            <td *matCellDef="let row" mat-cell>
+              @if (row.objectiveValue !== undefined) {
+                <span class="objective-value">{{ row.objectiveValue }}</span>
+              } @else {
+                <span class="absent-value">—</span>
+              }
+            </td>
+          </ng-container>
+        }
+        <ng-container matColumnDef="created">
+          <th *matHeaderCellDef mat-header-cell>Created</th>
+          <td *matCellDef="let row" mat-cell>
+            {{ row.createTime ? (row.createTime | date: 'short') : '—' }}
+          </td>
+        </ng-container>
+        <ng-container matColumnDef="completed">
+          <th *matHeaderCellDef mat-header-cell>Completed</th>
+          <td *matCellDef="let row" mat-cell>
+            {{ row.completeTime ? (row.completeTime | date: 'short') : '—' }}
+          </td>
+        </ng-container>
+        <tr *matHeaderRowDef="displayedColumns()" mat-header-row></tr>
+        <tr
+          *matRowDef="let row; columns: displayedColumns()"
+          data-testid="trajectory-row"
+          mat-row
+          tabindex="0"
+          [class]="view.rowClass(row.wid, xid())"
+          [attr.aria-selected]="view.isPinned(row.wid, xid())"
+          [attr.data-wid]="row.wid"
+          (mouseenter)="view.setHover(xid(), row.wid)"
+          (mouseleave)="view.clearHover(xid(), row.wid)"
+          (focus)="view.setHover(xid(), row.wid)"
+          (blur)="view.clearHover(xid(), row.wid)"
+          (click)="view.handleRowClick($event, xid(), row.wid)"
+          (keydown)="view.handleRowKeydown($event, xid(), row.wid)"
+        ></tr>
+        <tr *matNoDataRow class="mat-row">
+          <td class="mat-cell no-trajectories-cell" [attr.colspan]="displayedColumns().length">
+            @if (data.trajectories.length) {
+              No trials match the active axis filters.
+            } @else {
+              No trials recorded for this study yet.
+            }
+          </td>
+        </tr>
+      </table>
+      <div class="bar-row paginator" data-testid="trajectories-paginator">
+        <xmc-page-size-selector
+          [pageSize]="view.pageSize()"
+          [pageSizeOptions]="[5, 10, 25, 50]"
+          (pageSizeChange)="view.setPage(view.pageIndex(), $event)"
+        />
+        <span data-testid="page-range-label">{{ st.page.rangeLabel }}</span>
+        @for (btn of st.page.nav; track btn.id) {
+          <button
+            type="button"
+            mat-icon-button
+            [attr.aria-label]="btn.label"
+            [attr.data-testid]="btn.id"
+            [disabled]="btn.off"
+            (click)="view.setPage(btn.p)"
+          >
+            <mat-icon aria-hidden="true">{{ btn.icon }}</mat-icon>
+          </button>
+        }
+      </div>
+    </div>
+  }
+}

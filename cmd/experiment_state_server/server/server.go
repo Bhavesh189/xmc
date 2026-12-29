@@ -26,6 +26,7 @@ import (
 	"xmanager_cloud/internal/auth"
 	"xmanager_cloud/internal/experiment"
 	"xmanager_cloud/internal/storage"
+	tq "xmanager_cloud/internal/task_queue"
 	"xmanager_cloud/internal/workunit"
 )
 
@@ -50,6 +51,8 @@ type Server struct {
 // WorkUnitActuator defines the interface for task actuation on work units.
 type WorkUnitActuator interface {
 	EnqueueWorkUnitTask(ctx context.Context, target string, workUnit *apipb.WorkUnit, action *actuatortaskpb.Action, operationName string) error
+	// EnqueueWorkUnitTasks enqueues tasks in one round trip and returns one error per task.
+	EnqueueWorkUnitTasks(ctx context.Context, tasks []tq.WorkUnitTask) []error
 }
 
 // baseHandler encapsulates common infrastructure dependencies shared across domain handlers.
@@ -65,6 +68,7 @@ type ExperimentHandler struct {
 	baseHandler
 	driftEvaluator          *experiment.DriftEvaluator
 	studyReconcilePublisher StudyReconcilePublisher
+	hasDashboardObserver    bool
 	server                  apipb.ExperimentStateServiceServer
 }
 
@@ -87,11 +91,12 @@ type WorkUnitHandler struct {
 	server          apipb.ExperimentStateServiceServer
 }
 
-func newExperimentHandler(base baseHandler, publisher StudyReconcilePublisher, server apipb.ExperimentStateServiceServer) *ExperimentHandler {
+func newExperimentHandler(base baseHandler, publisher StudyReconcilePublisher, hasDashboardObserver bool, server apipb.ExperimentStateServiceServer) *ExperimentHandler {
 	return &ExperimentHandler{
 		baseHandler:             base,
 		driftEvaluator:          experiment.NewDriftEvaluator(base.storage),
 		studyReconcilePublisher: publisher,
+		hasDashboardObserver:    hasDashboardObserver,
 		server:                  server,
 	}
 }
@@ -159,9 +164,9 @@ func New(p Params) (*Server, error) {
 	}
 
 	s := &Server{}
-	s.ExperimentHandler = newExperimentHandler(base, p.StudyReconcilePublisher, s)
-	s.WorkUnitHandler = newWorkUnitHandler(base, p.WorkUnitActuator, s)
 	s.ArtifactHandler = newArtifactHandler(base, p.ArtifactObservers...)
+	s.ExperimentHandler = newExperimentHandler(base, p.StudyReconcilePublisher, s.ArtifactHandler.hasDashboardObserver(), s)
+	s.WorkUnitHandler = newWorkUnitHandler(base, p.WorkUnitActuator, s)
 	s.StatusMessageHandler = newStatusMessageHandler(base)
 	return s, nil
 }

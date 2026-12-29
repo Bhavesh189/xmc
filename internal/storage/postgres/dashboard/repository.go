@@ -44,9 +44,12 @@ const (
 )
 
 var (
-	_ storage.DashboardStore = (*Repository)(nil)
+	_ storage.DashboardStore    = (*Repository)(nil)
+	_ storage.ChartTxRepository = (*TxRepository)(nil)
 
-	insertDashboardSQL             = safesql.New("INSERT INTO Dashboards (DashboardId, Title, Description, Owner, ChartLayout, CreatedAt, UpdatedAt) VALUES (@dashboardid, @title, @description, @owner, @chartlayout, @createdat, @updatedat) ON CONFLICT (DashboardId) DO UPDATE SET Title = EXCLUDED.Title, Description = EXCLUDED.Description, Owner = EXCLUDED.Owner, ChartLayout = EXCLUDED.ChartLayout, CreatedAt = EXCLUDED.CreatedAt, UpdatedAt = EXCLUDED.UpdatedAt")
+	// insertDashboardSQL is a strict insert: a duplicate DashboardId fails with a unique violation,
+	// which TranslateError maps to ErrAlreadyExists, instead of overwriting the existing dashboard.
+	insertDashboardSQL             = safesql.New("INSERT INTO Dashboards (DashboardId, Title, Description, Owner, ChartLayout, CreatedAt, UpdatedAt) VALUES (@dashboardid, @title, @description, @owner, @chartlayout, @createdat, @updatedat)")
 	insertDashboardChartSQL        = safesql.New("INSERT INTO DashboardCharts (DashboardId, DashboardChartId, ChartId, GridPosition, CreatedAt) VALUES (@dashboardid, @dashboardchartid, @chartid, @gridposition, @createdat) ON CONFLICT (DashboardId, DashboardChartId) DO UPDATE SET ChartId = EXCLUDED.ChartId, GridPosition = EXCLUDED.GridPosition, CreatedAt = EXCLUDED.CreatedAt")
 	selectDashboardSQL             = safesql.New("SELECT d.DashboardId, d.Title, d.Description, d.Owner, d.ChartLayout, d.CreatedAt, d.UpdatedAt, ARRAY(SELECT dc.ChartId FROM DashboardCharts dc WHERE dc.DashboardId = d.DashboardId ORDER BY dc.DashboardChartId ASC) AS chartids FROM Dashboards d WHERE d.DashboardId = $1")
 	lockDashboardSQL               = safesql.New("SELECT d.DashboardId, d.Title, d.Description, d.Owner, d.ChartLayout, d.CreatedAt, d.UpdatedAt FROM Dashboards d WHERE d.DashboardId = $1 FOR NO KEY UPDATE")
@@ -55,7 +58,9 @@ var (
 	deleteDashboardChartsByDashSQL = safesql.New("DELETE FROM DashboardCharts WHERE DashboardId = $1")
 	deleteDashboardSQL             = safesql.New("DELETE FROM Dashboards WHERE DashboardId = $1")
 
-	insertChartSQL                  = safesql.New("INSERT INTO Charts (ChartId, Title, Description, Xid, Wid, PlotLayout, Owner, CreatedAt, UpdatedAt) VALUES (@chartid, @title, @description, @xid, @wid, @plotlayout, @owner, @createdat, @updatedat) ON CONFLICT (ChartId) DO UPDATE SET Title = EXCLUDED.Title, Description = EXCLUDED.Description, Xid = EXCLUDED.Xid, Wid = EXCLUDED.Wid, PlotLayout = EXCLUDED.PlotLayout, Owner = EXCLUDED.Owner, CreatedAt = EXCLUDED.CreatedAt, UpdatedAt = EXCLUDED.UpdatedAt")
+	// insertChartSQL is a strict insert: a duplicate ChartId fails with a unique violation, which
+	// TranslateError maps to ErrAlreadyExists, instead of overwriting the existing chart.
+	insertChartSQL                  = safesql.New("INSERT INTO Charts (ChartId, Title, Description, Xid, Wid, PlotLayout, Owner, CreatedAt, UpdatedAt) VALUES (@chartid, @title, @description, @xid, @wid, @plotlayout, @owner, @createdat, @updatedat)")
 	insertChartPlotSQL              = safesql.New("INSERT INTO ChartPlots (ChartId, PlotId, Title, PlotType, PlotSpec) VALUES (@chartid, @plotid, @title, @plottype, @plotspec) ON CONFLICT (ChartId, PlotId) DO UPDATE SET Title = EXCLUDED.Title, PlotType = EXCLUDED.PlotType, PlotSpec = EXCLUDED.PlotSpec")
 	selectChartSQL                  = safesql.New("SELECT c.ChartId, c.Title, c.Description, c.Xid, c.Wid, c.PlotLayout, c.Owner, c.CreatedAt, c.UpdatedAt, ARRAY(SELECT cp.PlotSpec FROM ChartPlots cp WHERE cp.ChartId = c.ChartId ORDER BY cp.PlotId ASC) AS plotspecs FROM Charts c WHERE c.ChartId = $1")
 	lockChartForNoKeyUpdateSQL      = safesql.New("SELECT c.ChartId, c.Title, c.Description, c.Xid, c.Wid, c.PlotLayout, c.Owner, c.CreatedAt, c.UpdatedAt FROM Charts c WHERE c.ChartId = $1 FOR NO KEY UPDATE")
@@ -63,7 +68,6 @@ var (
 	updateChartSQL                  = safesql.New("UPDATE Charts SET Title = @title, Description = @description, Wid = @wid, PlotLayout = @plotlayout, UpdatedAt = @updatedat WHERE ChartId = @chartid")
 	deleteChartPlotsSQL             = safesql.New("DELETE FROM ChartPlots WHERE ChartId = $1")
 	lockChartForUpdateSQL           = safesql.New("SELECT ChartId FROM Charts WHERE ChartId = $1 FOR UPDATE")
-	deleteArtifactChartsByChartSQL  = safesql.New("DELETE FROM ArtifactCharts WHERE ChartId = $1")
 	deleteDashboardChartsByChartSQL = safesql.New("DELETE FROM DashboardCharts WHERE ChartId = $1")
 	deleteChartSQL                  = safesql.New("DELETE FROM Charts WHERE ChartId = $1")
 )
@@ -74,6 +78,11 @@ type Repository struct {
 	db                 pgdb.DBTX
 	dashboardsQueryGen querytools.QueryGenerator
 	chartsQueryGen     querytools.QueryGenerator
+}
+
+// TxRepository manages transactional persistence for chart entities in PostgreSQL.
+type TxRepository struct {
+	tx pgdb.DBTX
 }
 
 // NewRepository creates a new PostgreSQL Dashboard repository instance bound to pool.
@@ -89,7 +98,23 @@ func NewRepository(pool *pgxpool.Pool) *Repository {
 	return &Repository{pool: pool, db: pgdb.FromPool(pool), dashboardsQueryGen: dashGen, chartsQueryGen: chartGen}
 }
 
-// CreateDashboard creates a new dashboard and its associated charts in a single transaction.
+// WithTx returns a wrapper bound to the read-write transaction tx.
+func (r *Repository) WithTx(tx pgdb.DBTX) *TxRepository {
+	return &TxRepository{tx: tx}
+}
+
+// InsertChart inserts a new chart and its plot specifications within the bound read-write
+// transaction. A duplicate chart ID returns grpcerr.ErrAlreadyExists without overwriting.
+func (r *TxRepository) InsertChart(ctx context.Context, chart *dpb.Chart) error {
+	if r == nil || r.tx == nil {
+		return pgdb.WrapStatusError("postgres database handle must not be nil", grpcerr.ErrFailedPrecondition, nil)
+	}
+	return insertChartInTx(ctx, r.tx, chart, time.Now().UTC().Truncate(time.Microsecond))
+}
+
+// CreateDashboard creates a new dashboard and its associated charts in a single transaction. It
+// never overwrites an existing dashboard or chart: a duplicate dashboard or inline chart ID returns
+// ErrAlreadyExists and rolls back the transaction so nothing is written.
 func (r *Repository) CreateDashboard(ctx context.Context, dashboard *dpb.Dashboard, charts []*dpb.Chart) error {
 	if _, _, err := postgresdata.DashboardProtoToRow(dashboard, time.Time{}); err != nil {
 		return err
@@ -186,7 +211,8 @@ func (r *Repository) DeleteDashboard(ctx context.Context, dashboardID string) er
 	return nil
 }
 
-// CreateChart creates a new chart and its plot specifications in a single transaction.
+// CreateChart creates a new chart and its plot specifications in a single transaction. It never
+// overwrites an existing chart: a duplicate chart ID returns ErrAlreadyExists and writes nothing.
 func (r *Repository) CreateChart(ctx context.Context, chart *dpb.Chart) error {
 	if _, _, err := postgresdata.ChartProtoToRow(chart, time.Time{}); err != nil {
 		return err
@@ -258,7 +284,7 @@ func (r *Repository) UpdateChart(ctx context.Context, chart *dpb.Chart, updateMa
 	return updatedChart, err
 }
 
-// DeleteChart deletes a chart and its referencing ArtifactCharts and DashboardCharts rows.
+// DeleteChart deletes a chart and its referencing DashboardCharts rows.
 func (r *Repository) DeleteChart(ctx context.Context, chartID string) error {
 	if chartID == "" {
 		return fmt.Errorf("chartId must not be empty: %w", grpcerr.ErrInvalidArgument)
@@ -267,7 +293,7 @@ func (r *Repository) DeleteChart(ctx context.Context, chartID string) error {
 		if _, err := pgdb.QueryRow[postgresdata.ChartRow](ctx, tx, lockChartForUpdateSQL.String(), chartEntityName, chartID); err != nil {
 			return err
 		}
-		for _, sql := range []safesql.TrustedSQLString{deleteArtifactChartsByChartSQL, deleteDashboardChartsByChartSQL, deleteChartSQL} {
+		for _, sql := range []safesql.TrustedSQLString{deleteDashboardChartsByChartSQL, deleteChartSQL} {
 			if _, err := tx.Exec(ctx, sql.String(), chartID); err != nil {
 				return pgdb.TranslateError(err, chartEntityName)
 			}
@@ -318,7 +344,7 @@ func applyDashboardUpdate(ctx context.Context, tx pgx.Tx, merged *dpb.Dashboard,
 	return insertChildRowsInTx(ctx, tx, insertDashboardChartSQL, dashboardEntityName, chartRows)
 }
 
-func insertChartInTx(ctx context.Context, tx pgx.Tx, chart *dpb.Chart, now time.Time) error {
+func insertChartInTx(ctx context.Context, tx pgdb.DBTX, chart *dpb.Chart, now time.Time) error {
 	row, plotRows, err := postgresdata.ChartProtoToRow(chart, now)
 	if err != nil {
 		return err
@@ -357,7 +383,7 @@ func applyChartUpdate(ctx context.Context, tx pgx.Tx, merged *dpb.Chart, now tim
 	return insertChildRowsInTx(ctx, tx, insertChartPlotSQL, chartEntityName, plotRows)
 }
 
-func insertChildRowsInTx[Row interface{ GetInsertArgs() pgx.StrictNamedArgs }](ctx context.Context, tx pgx.Tx, sql safesql.TrustedSQLString, entity string, rows []Row) error {
+func insertChildRowsInTx[Row interface{ GetInsertArgs() pgx.StrictNamedArgs }](ctx context.Context, tx pgdb.DBTX, sql safesql.TrustedSQLString, entity string, rows []Row) error {
 	for _, r := range rows {
 		if _, err := tx.Exec(ctx, sql.String(), r.GetInsertArgs()); err != nil {
 			return pgdb.TranslateError(err, entity)

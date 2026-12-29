@@ -28,11 +28,17 @@ import (
 	essmsgpb "xmanager_cloud/api/protos/experiment"
 	"xmanager_cloud/cmd/experiment_state_server/toollibs"
 	"xmanager_cloud/internal/logging"
+	"xmanager_cloud/internal/prototest"
 	"xmanager_cloud/internal/storage"
 
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/protobuf/proto"
 )
+
+func newTestObserver(mockDash *mockDashboardClient, st storage.Storage) (ArtifactObserver, *sync.WaitGroup) {
+	var wg sync.WaitGroup
+	return NewDashboardObserver(toollibs.NewDashboardToolClient(mockDash), st, &wg), &wg
+}
 
 func chartArtifactFixture() *essmsgpb.Artifact {
 	return &essmsgpb.Artifact{
@@ -44,23 +50,6 @@ func chartArtifactFixture() *essmsgpb.Artifact {
 			},
 		},
 	}
-}
-
-type recordingStorage struct {
-	*storage.MockStorage
-	mu            sync.Mutex
-	updateUpdates []*storage.ArtifactUpdate
-	// updateCtxErrs records ctx.Err() as each write was attempted, so tests can tell a write
-	// that reached storage from one that was refused by an already-finished context.
-	updateCtxErrs []error
-}
-
-func (s *recordingStorage) UpdateArtifact(ctx context.Context, update *storage.ArtifactUpdate) (storage.UpdatedArtifacts, error) {
-	s.mu.Lock()
-	s.updateUpdates = append(s.updateUpdates, update)
-	s.updateCtxErrs = append(s.updateCtxErrs, ctx.Err())
-	s.mu.Unlock()
-	return s.MockStorage.UpdateArtifact(ctx, update)
 }
 
 func TestNewDashboardObserver(t *testing.T) {
@@ -647,4 +636,60 @@ func TestDashboardObserver_OnArtifactCreated_StorageUpdateError(t *testing.T) {
 	// Should not panic or block
 	obs.OnArtifactCreated(t.Context(), proto.Clone(artifact).(*essmsgpb.Artifact))
 	wg.Wait()
+}
+
+func TestDashboardObserver_ErrorAndPanicHandling(t *testing.T) {
+	dashErr, storeErr := errors.New("dashboard unavailable"), errors.New("storage unavailable")
+	for _, tc := range []struct {
+		name, artifactName, parent                string
+		nilStorage, panicCreateChart, panicUpdate bool
+		createChartErr, updateArtifactErr         error
+		wantDashCalls, wantUpdates                int
+		wantStatus                                essmsgpb.ChartArtifact_Status
+	}{
+		{name: "work_unit_create_chart_fails", artifactName: "artifacts/300", parent: "experiments/100/workUnits/200", createChartErr: dashErr, wantDashCalls: 1, wantUpdates: 1, wantStatus: essmsgpb.ChartArtifact_FAILED},
+		{name: "work_unit_write_back_fails", artifactName: "artifacts/300", parent: "experiments/100/workUnits/200", updateArtifactErr: storeErr, wantDashCalls: 1, wantUpdates: 1, wantStatus: essmsgpb.ChartArtifact_SUCCESS},
+		{name: "work_unit_invalid_artifact_name_skips_write_back", artifactName: "invalid-artifact-name", parent: "experiments/100/workUnits/200", wantDashCalls: 1, wantUpdates: 0, wantStatus: essmsgpb.ChartArtifact_SUCCESS},
+		{name: "work_unit_nil_storage_recovers_cleanly", artifactName: "artifacts/300", parent: "experiments/100/workUnits/200", nilStorage: true, wantDashCalls: 1, wantUpdates: 0, wantStatus: essmsgpb.ChartArtifact_SUCCESS},
+		{name: "work_unit_chart_panic_persists_failed", artifactName: "artifacts/300", parent: "experiments/100/workUnits/200", panicCreateChart: true, wantDashCalls: 1, wantUpdates: 1, wantStatus: essmsgpb.ChartArtifact_FAILED},
+		{name: "work_unit_write_back_panic_after_success_keeps_success", artifactName: "artifacts/300", parent: "experiments/100/workUnits/200", panicUpdate: true, wantDashCalls: 1, wantUpdates: 1, wantStatus: essmsgpb.ChartArtifact_SUCCESS},
+		{name: "work_unit_both_panics_recover_cleanly", artifactName: "artifacts/300", parent: "experiments/100/workUnits/200", panicCreateChart: true, panicUpdate: true, wantDashCalls: 1, wantUpdates: 1, wantStatus: essmsgpb.ChartArtifact_FAILED},
+		{name: "experiment_level_parent_marks_failed", artifactName: "artifacts/300", parent: "experiments/100", wantDashCalls: 0, wantUpdates: 1, wantStatus: essmsgpb.ChartArtifact_FAILED},
+		{name: "invalid_parent_marks_failed", artifactName: "artifacts/300", parent: "invalid-parent", wantDashCalls: 0, wantUpdates: 1, wantStatus: essmsgpb.ChartArtifact_FAILED},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mockDash := &mockDashboardClient{createChartErr: tc.createChartErr}
+			if tc.panicCreateChart {
+				mockDash.createChartFn = func(context.Context, *dashboard_apipb.CreateChartRequest) (*dashboard_apipb.Chart, error) {
+					panic("unexpected panic")
+				}
+			}
+			recStorage := &recordingStorage{MockStorage: &storage.MockStorage{UpdateArtifactErr: tc.updateArtifactErr}, panicUpdateArtifact: tc.panicUpdate}
+			var st storage.Storage = recStorage
+			if tc.nilStorage {
+				st = nil
+			}
+			obs, wg := newTestObserver(mockDash, st)
+			obs.OnArtifactCreated(t.Context(), prototest.Modify(chartArtifactFixture(), func(a *essmsgpb.Artifact) {
+				a.Name, a.Parent = tc.artifactName, tc.parent
+				a.GetPayload().GetChart().Status = essmsgpb.ChartArtifact_PROVISIONING
+			}))
+			wg.Wait()
+			if len(mockDash.reqs) != tc.wantDashCalls || len(recStorage.updateUpdates) != tc.wantUpdates {
+				t.Fatalf("dashCalls = %d (want %d), updates = %d (want %d)", len(mockDash.reqs), tc.wantDashCalls, len(recStorage.updateUpdates), tc.wantUpdates)
+			}
+			if tc.wantUpdates == 1 {
+				up, gotChart := recStorage.updateUpdates[0], recStorage.updateUpdates[0].Artifact.GetPayload().GetChart()
+				if up.AID != 300 || gotChart.GetStatus() != tc.wantStatus {
+					t.Errorf("persisted (AID, status) = (%d, %v), want (300, %v)", up.AID, gotChart.GetStatus(), tc.wantStatus)
+				}
+				if tc.wantStatus == essmsgpb.ChartArtifact_FAILED && gotChart.GetErrorMessage() == "" {
+					t.Error("persisted FAILED ChartArtifact has empty ErrorMessage, want non-empty")
+				}
+				if tc.panicCreateChart && gotChart.GetErrorMessage() != "chart provisioning failed: internal error" {
+					t.Errorf("panic ErrorMessage = %q, want %q", gotChart.GetErrorMessage(), "chart provisioning failed: internal error")
+				}
+			}
+		})
+	}
 }

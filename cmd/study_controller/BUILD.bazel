@@ -22,14 +22,23 @@ go_library(
     srcs = [
         "health.go",
         "main.go",
+        "metrics_reader.go",
     ],
     importpath = "xmanager_cloud/cmd/study_controller",
     deps = [
         "//cmd/study_controller/config",
+        "//cmd/study_controller/essclient",
         "//cmd/study_controller/worker",
+        "//internal/kubernetes/common/constants",
         "//internal/logging",
         "//internal/task_queue_redis/redisclient",
+        "//pkg/clickhouse",
+        "//pkg/clickhouse/componentconfig",
+        "//pkg/components/crreader",
+        "//pkg/metricsquery",
+        "//pkg/study/vizier",
         "@com_github_prometheus_client_golang//prometheus/promhttp",
+        "@org_golang_x_sync//errgroup",
     ],
 )
 
@@ -50,6 +59,7 @@ go_test(
     srcs = [
         "health_test.go",
         "main_test.go",
+        "metrics_reader_test.go",
     ],
     embed = [":study_controller_lib"],
     deps = [
@@ -57,5 +67,16 @@ go_test(
         "//cmd/study_controller/worker",
         "//internal/logging",
         "//internal/task_queue_redis/redisclient",
+        "//pkg/clickhouse",
+        "//pkg/components/crreader",
+        "//pkg/components/crreader/crreadertest",
+        "//pkg/metricsquery",
+        "//pkg/metricsquery/metricsquerytest",
+        "//pkg/study/vizier",
+        "@com_github_clickhouse_clickhouse_go_v2//lib/driver",
+        "@com_github_google_go_cmp//cmp",
+        "@com_github_redis_go_redis_v9//:go-redis",
+        "@io_k8s_apimachinery//pkg/apis/meta/v1/unstructured",
+        "@org_golang_google_grpc//:grpc",
     ],
 )

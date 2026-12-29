@@ -26,7 +26,6 @@ const (
 	DashboardChartsTableName = "DashboardCharts"
 	ChartsTableName          = "Charts"
 	ChartPlotsTableName      = "ChartPlots"
-	ArtifactChartsTableName  = "ArtifactCharts"
 
 	DashboardIDTableField      = querytools.TableField("dashboard_id")
 	DashboardChartIDTableField = querytools.TableField("dashboard_chart_id")
@@ -42,10 +41,6 @@ const (
 	CreatedTableField          = querytools.TableField("created")
 	UpdatedTableField          = querytools.TableField("updated")
 	PlotLayoutTableField       = querytools.TableField("plot_layout")
-	WorkUnitIDTableField       = querytools.TableField("work_unit_id")
-	ArtifactIDTableField       = querytools.TableField("artifact_id")
-	ArtifactChartIDTableField  = querytools.TableField("artifact_chart_id")
-	BitReversedXidTableField   = querytools.TableField("bit_reversed_xid")
 )
 
 var (
@@ -169,12 +164,15 @@ var (
 				Selectable:   true,
 				Indexed:      false,
 			},
+			// Experiment-level charts store a NULL Wid, which filters as wid 0 (never a work unit ID) but
+			// is still selected as NULL.
 			WidTableField: {
-				Name:         WidTableField,
-				QueryLiteral: safesql.New("c.Wid"),
-				Type:         filtervisitor.Integer,
-				Selectable:   true,
-				Indexed:      false,
+				Name:            WidTableField,
+				QueryLiteral:    safesql.New("IFNULL(c.Wid, 0)"),
+				SelectSQLString: safesql.New("c.Wid"),
+				Type:            filtervisitor.Integer,
+				Selectable:      true,
+				Indexed:         false,
 			},
 			PlotLayoutTableField: {
 				Name:         PlotLayoutTableField,
@@ -276,52 +274,6 @@ var (
 		},
 	}
 
-	artifactChartsTableView = querytools.TableView{
-		Name:       querytools.TableName(ArtifactChartsTableName),
-		NameClause: safesql.New("ArtifactCharts ac"),
-		Cost:       10,
-		Fields: map[querytools.TableField]querytools.Member{
-			BitReversedXidTableField: {
-				Name:         BitReversedXidTableField,
-				QueryLiteral: safesql.New("ac.BitReversedXid"),
-				Type:         filtervisitor.Integer,
-				Selectable:   true,
-				Indexed:      true,
-			},
-			WorkUnitIDTableField: {
-				Name:         WorkUnitIDTableField,
-				QueryLiteral: safesql.New("ac.WorkUnitId"),
-				Type:         filtervisitor.Integer,
-				Selectable:   true,
-				Indexed:      true,
-			},
-			ArtifactIDTableField: {
-				Name:         ArtifactIDTableField,
-				QueryLiteral: safesql.New("ac.ArtifactId"),
-				Type:         filtervisitor.Integer,
-				Selectable:   true,
-				Indexed:      true,
-			},
-			ArtifactChartIDTableField: {
-				Name:         ArtifactChartIDTableField,
-				QueryLiteral: safesql.New("ac.ArtifactChartId"),
-				Type:         filtervisitor.String,
-				Selectable:   true,
-				Indexed:      true,
-			},
-			ChartIDTableField: {
-				Name:         ChartIDTableField,
-				QueryLiteral: safesql.New("ac.ChartId"),
-				Type:         filtervisitor.String,
-				Selectable:   true,
-				Indexed:      true,
-			},
-		},
-		OrderedIndicesWithSortDirection: []querytools.UserOrderedIndex{
-			{TableField: BitReversedXidTableField, SortOrder: querytools.Asc},
-		},
-	}
-
 	dashboardChartsJoinedTableView = querytools.TableView{
 		Name:       querytools.TableName("DashboardChartsWithCharts"),
 		NameClause: safesql.New("DashboardCharts dc JOIN Charts c ON (dc.ChartId = c.ChartId)"),
@@ -369,12 +321,15 @@ var (
 				Selectable:   true,
 				Indexed:      false,
 			},
+			// Experiment-level charts store a NULL Wid, which filters as wid 0 (never a work unit ID) but
+			// is still selected as NULL.
 			WidTableField: {
-				Name:         WidTableField,
-				QueryLiteral: safesql.New("c.Wid"),
-				Type:         filtervisitor.Integer,
-				Selectable:   true,
-				Indexed:      false,
+				Name:            WidTableField,
+				QueryLiteral:    safesql.New("IFNULL(c.Wid, 0)"),
+				SelectSQLString: safesql.New("c.Wid"),
+				Type:            filtervisitor.Integer,
+				Selectable:      true,
+				Indexed:         false,
 			},
 			PlotLayoutTableField: {
 				Name:         PlotLayoutTableField,
@@ -445,9 +400,6 @@ var (
 
 	// ChartPlotsTables is the list of TableViews for ChartPlots queries.
 	ChartPlotsTables = []querytools.TableView{chartPlotsTableView}
-
-	// ArtifactChartsTables is the list of TableViews for ArtifactCharts queries.
-	ArtifactChartsTables = []querytools.TableView{artifactChartsTableView}
 
 	// ChartsSelectFields is the list of fields selected for Chart list queries.
 	ChartsSelectFields = []querytools.TableField{

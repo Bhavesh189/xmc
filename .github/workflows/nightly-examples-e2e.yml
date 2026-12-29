@@ -41,9 +41,29 @@ on:
         type: boolean
         default: false
       xmanager_version:
-        description: 'Optional xmanager PyPI version override (e.g. 0.8.5.post1; defaults to requirements.txt)'
+        description: 'Optional xmanager PyPI version override (e.g. 0.9.0rc1; defaults to install_xmanager.py)'
         required: false
         default: ''
+        type: string
+      environment:
+        description: 'Target XMC environment name (default: xmc-nightly)'
+        required: false
+        default: 'xmc-nightly'
+        type: string
+      deployment_name:
+        description: 'Target Cluster Toolkit deployment name (default: xmc-nightly)'
+        required: false
+        default: 'xmc-nightly'
+        type: string
+      github_environment:
+        description: 'GitHub Actions environment providing GCP/IAP secrets (default: xmc-nightly)'
+        required: false
+        default: 'xmc-nightly'
+        type: string
+      alert_profile:
+        description: 'Nightly failure alert profile (default: examples-e2e)'
+        required: false
+        default: 'examples-e2e'
         type: string
   workflow_call:
     inputs:
@@ -68,10 +88,43 @@ on:
         type: boolean
         default: false
       xmanager_version:
-        description: 'Optional xmanager PyPI version override (e.g. 0.8.5.post1; defaults to requirements.txt)'
+        description: 'Optional xmanager PyPI version override (e.g. 0.9.0rc1; defaults to install_xmanager.py)'
         required: false
         default: ''
         type: string
+      environment:
+        description: 'Target XMC environment name (default: xmc-nightly)'
+        required: false
+        default: 'xmc-nightly'
+        type: string
+      deployment_name:
+        description: 'Target Cluster Toolkit deployment name (default: xmc-nightly)'
+        required: false
+        default: 'xmc-nightly'
+        type: string
+      github_environment:
+        description: 'GitHub Actions environment providing GCP/IAP secrets (default: xmc-nightly)'
+        required: false
+        default: 'xmc-nightly'
+        type: string
+      alert_profile:
+        description: 'Nightly failure alert profile (default: examples-e2e)'
+        required: false
+        default: 'examples-e2e'
+        type: string
+    secrets:
+      GCP_PROJECT_ID:
+        required: false
+      GCP_REGION:
+        required: false
+      GCP_DOMAIN_NAME:
+        required: false
+      GCP_WORKLOAD_IDENTITY_PROVIDER:
+        required: false
+      GCP_SERVICE_ACCOUNT:
+        required: false
+      GCP_IAP_CLIENT_ID:
+        required: false
     outputs:
       launched_xids:
         description: 'A JSON string map of launched Example IDs to their XIDs / Dashboard IDs'
@@ -99,7 +152,7 @@ jobs:
   build-example-images:
     name: 'Build Example Container Images'
     runs-on: 'ubuntu-latest'
-    environment: xmc-nightly
+    environment: ${{ inputs.github_environment || 'xmc-nightly' }}
     timeout-minutes: 15
 
     permissions:
@@ -153,7 +206,7 @@ jobs:
     name: 'Run & Verify: ${{ matrix.example.name }}'
     needs: [build-example-images]
     runs-on: 'ubuntu-latest'
-    environment: xmc-nightly
+    environment: ${{ inputs.github_environment || 'xmc-nightly' }}
     timeout-minutes: ${{ fromJSON(format('{0}', inputs.timeout_minutes || 30)) }}
 
     permissions:
@@ -173,6 +226,7 @@ jobs:
             expected_queue: "${{ inputs.queue_name || 'cpu-queue' }}"
             expected_work_units: '3'
             expected_duration_sec: '60'
+            verify_ui: true
           - id: 'init_container_job'
             name: 'Init Container Job'
             example_path: 'examples/init_container_job'
@@ -240,6 +294,7 @@ jobs:
             verify_module: 'tools.nightly_tests.examples_verification.metrics_dashboard_job_test'
             expected_queue: "${{ inputs.queue_name || 'cpu-queue' }}"
             requires_clickhouse: true
+            requires_dashboard_grpc: true
             verify_ui: true
           - id: 'per_job_node_selector'
             name: 'Per-Job Node Selector Job'
@@ -262,7 +317,7 @@ jobs:
             args: '--endpoint="localhost:50051" --create-experiments'
             verify_module: 'tools.nightly_tests.examples_verification.xdash_dashboard_test'
             expected_queue: ''
-            requires_clickhouse: true
+            requires_dashboard_grpc: true
           - id: 'resource_dashboard_ui'
             name: 'Resource Observability Dashboard (Playwright UI)'
             example_path: 'examples/simple_job'
@@ -295,9 +350,9 @@ jobs:
       PROJECT_ID: '${{ secrets.GCP_PROJECT_ID }}'
       REGION: '${{ secrets.GCP_REGION }}'
       DOMAIN_NAME: '${{ secrets.GCP_DOMAIN_NAME }}'
-      XMC_DOMAIN: 'xmc-nightly.${{ secrets.GCP_DOMAIN_NAME }}'
-      XMANAGER_ENDPOINT: 'grpc.xmc-nightly.${{ secrets.GCP_DOMAIN_NAME }}:443'
-      XMANAGER_UI_URL: 'https://xmc-nightly.${{ secrets.GCP_DOMAIN_NAME }}'
+      XMC_DOMAIN: "${{ inputs.environment || 'xmc-nightly' }}.${{ secrets.GCP_DOMAIN_NAME }}"
+      XMANAGER_ENDPOINT: "grpc.${{ inputs.environment || 'xmc-nightly' }}.${{ secrets.GCP_DOMAIN_NAME }}:443"
+      XMANAGER_UI_URL: "https://${{ inputs.environment || 'xmc-nightly' }}.${{ secrets.GCP_DOMAIN_NAME }}"
       IAP_CLIENT_ID: '${{ secrets.GCP_IAP_CLIENT_ID }}'
       XMC_CLIENT_SA: '${{ secrets.GCP_SERVICE_ACCOUNT }}'
       QUEUE_NAME: ${{ inputs.queue_name || 'cpu-queue' }}
@@ -339,7 +394,7 @@ jobs:
         if: steps.filter-check.outputs.should_run == 'true'
         uses: 'google-github-actions/get-gke-credentials@64bc7249bbcf78056bb92f14d3cedc2da193946c' # v2.3.5
         with:
-          cluster_name: 'xmc-xmc-nightly-xmc-nightly'
+          cluster_name: "xmc-${{ inputs.deployment_name || 'xmc-nightly' }}-${{ inputs.environment || 'xmc-nightly' }}"
           location: '${{ secrets.GCP_REGION }}'
 
       - name: 'Set up Python 3.13'
@@ -383,31 +438,20 @@ jobs:
           fi
 
       - name: 'Start Service Port-Forwards'
-        if: steps.filter-check.outputs.should_run == 'true' && matrix.example.requires_clickhouse == true
+        if: steps.filter-check.outputs.should_run == 'true' && (matrix.example.requires_clickhouse == true || matrix.example.requires_dashboard_grpc == true)
+        env:
+          REQUIRES_CLICKHOUSE: '${{ matrix.example.requires_clickhouse }}'
+          REQUIRES_DASHBOARD_GRPC: '${{ matrix.example.requires_dashboard_grpc }}'
         run: |
           set -euo pipefail
-          # Bridge the external GitHub Actions runner to internal GKE ClusterIP services
-          # (Dashboard Service gRPC on 50051 and ClickHouse HTTP on 8123) via health-checked
-          # background port-forwards without exposing those services publicly.
-          start_port_forward() {
-            local name="$1" ns="$2" svc="$3" port="$4" log="/tmp/pf-$4.log"
-            if ! python3 -c "import socket; socket.create_connection(('127.0.0.1', ${port}), timeout=1).close()" >/dev/null 2>&1; then
-              echo "Starting ${name} port-forward on localhost:${port}..."
-              RUNNER_TRACKING_ID="" setsid kubectl port-forward "svc/${svc}" "${port}:${port}" -n "${ns}" >"${log}" 2>&1 </dev/null &
-              for _ in $(seq 1 15); do
-                if python3 -c "import socket; socket.create_connection(('127.0.0.1', ${port}), timeout=1).close()" >/dev/null 2>&1; then
-                  echo "${name} port-forward ready on localhost:${port}"
-                  return 0
-                fi
-                sleep 1
-              done
-              echo "::error::${name} port-forward failed to become ready on localhost:${port}"
-              cat "${log}" || true
-              exit 1
-            fi
-          }
-          start_port_forward "Dashboard Service gRPC" "xmc" "dashboard-service" 50051
-          start_port_forward "ClickHouse HTTP" "xmc-metrics" "clickhouse" 8123
+          pf_args=()
+          if [ "${REQUIRES_DASHBOARD_GRPC:-}" = "true" ]; then
+            pf_args+=("--target" "Dashboard Service gRPC=xmc/dashboard-service:50051")
+          fi
+          if [ "${REQUIRES_CLICKHOUSE:-}" = "true" ]; then
+            pf_args+=("--target" "ClickHouse HTTP=xmc-metrics/clickhouse:8123")
+          fi
+          python3 tools/nightly_tests/start_port_forwards.py "${pf_args[@]}"
 
       - name: 'Launch Example Workload'
         id: launch-example
@@ -574,7 +618,7 @@ jobs:
             echo "| **Verify Step** | \`${VERIFY_OUTCOME}\` |"
             echo "| **Experiment / Dashboard ID** | \`${XID:-N/A}\` |"
             if [ -n "${XID:-}" ] && [ "${XID}" != "skipped" ] && [ "${XID}" != "N/A" ]; then
-              echo "| **Web UI Link** | https://xmc-nightly.${DOMAIN_NAME}/experiments/${XID} |"
+              echo "| **Web UI Link** | https://${XMC_DOMAIN}/experiments/${XID} |"
             fi
             echo ""
           } >> "$GITHUB_STEP_SUMMARY"
@@ -638,6 +682,7 @@ jobs:
       - name: 'Alert Repository OWNERS on GitHub Issue'
         uses: 'actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea' # v7.0.1
         env:
+          ALERT_PROFILE: "${{ inputs.alert_profile || 'examples-e2e' }}"
           NEEDS_CONTEXT: ${{ toJson(needs) }}
           XID: '${{ needs.aggregate-results.outputs.launched_xids }}'
           ABSENCE_LIST: ${{ vars.ABSENCE_LIST }}

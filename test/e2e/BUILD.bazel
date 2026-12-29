@@ -51,10 +51,31 @@ py_test(
     ],
 )
 
+py_library(
+    name = "hpo_e2e_lib",
+    srcs = ["test_hpo_e2e.py"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":e2e_pkg",
+        "//test/e2e/examples:examples_e2e_pkg",
+        "//test/e2e/lib:orchestration_lib",
+    ],
+)
+
+py_test(
+    name = "test_hpo_e2e_test",
+    srcs = ["test_hpo_e2e_test.py"],
+    deps = [
+        ":hpo_e2e_lib",
+        "//test/e2e/lib:orchestration_lib",
+    ],
+)
+
 _KIND_3P_DEPS = [
     "//api/protos/components/v1alpha1",
     "//pkg/components/bridge",
     "//pkg/components/bridge/healthprobe",
+    "//pkg/components/bridge/healthprobe/healthprobetest",
     "//pkg/components/bridge/helm",
     "//pkg/components/bridge/statusdetector",
     "//pkg/components/cms",

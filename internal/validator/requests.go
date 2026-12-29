@@ -42,6 +42,8 @@ const (
 	maxURLs = 1000
 	// maxURLLen defines the maximum character length of a URL string.
 	maxURLLen = 51200 // 50 KiB
+	// maxBatchCreateWorkUnits is the maximum number of requests in a BatchCreateWorkUnitsRequest.
+	maxBatchCreateWorkUnits = 500
 )
 
 var (
@@ -200,8 +202,8 @@ func validateMetadataLimits(resource string, tags []string, notes string, urls [
 	return nil
 }
 
-// immutableExperimentPaths are the Experiment fields that only CreateExperiment sets.
-var immutableExperimentPaths = []string{"experiment_type", "study_config"}
+// immutableExperimentPaths are Experiment fields that clients cannot update via UpdateExperiment.
+var immutableExperimentPaths = []string{"experiment_type", "study_config", "study_result"}
 
 // ValidateUpdateExperimentRequest validates updates in UpdateExperimentRequest.
 func ValidateUpdateExperimentRequest(req *essmsgpb.UpdateExperimentRequest) error {
@@ -373,146 +375,200 @@ func ValidateCreateWorkUnitRequest(in *essmsgpb.CreateWorkUnitRequest) error {
 	if wu.GetWorkUnitType() == essmsgpb.WorkUnit_WORK_UNIT_TYPE_UNSPECIFIED {
 		return fmt.Errorf("work_unit.work_unit_type cannot be empty: %w", grpcerr.ErrInvalidArgument)
 	}
-	return validateJobSetExecutable(wu.GetExecutable())
+	return validateJobSetExecutable(wu.GetExecutable(), "work_unit.executable")
+}
+
+// ValidateBatchCreateWorkUnitsRequest validates the given BatchCreateWorkUnitsRequest and each of
+// its requests, and returns the XID of its parent. The parent of each request must be empty or the
+// batch parent, work_unit_id must be unset because the server assigns the IDs, and trial IDs must be
+// unique within the batch.
+func ValidateBatchCreateWorkUnitsRequest(in *essmsgpb.BatchCreateWorkUnitsRequest) (int64, error) {
+	xid, err := ValidateExperimentName(in.GetParent())
+	if err != nil {
+		return 0, fmt.Errorf("parent must be in the format experiments/{xid}: %v: %w", err, grpcerr.ErrInvalidArgument)
+	}
+	if n := len(in.GetRequests()); n == 0 || n > maxBatchCreateWorkUnits {
+		return 0, fmt.Errorf("requests must contain between 1 and %d requests, got %d: %w", maxBatchCreateWorkUnits, n, grpcerr.ErrInvalidArgument)
+	}
+	trialIDs := make(map[string]bool, len(in.GetRequests()))
+	for i, req := range in.GetRequests() {
+		if err := validateBatchedCreateWorkUnitRequest(in.GetParent(), req, trialIDs); err != nil {
+			return 0, fmt.Errorf("requests[%d]: %w", i, err)
+		}
+	}
+	return xid, nil
+}
+
+// validateBatchedCreateWorkUnitRequest validates one request of a batch with parent, and records
+// its trial ID, when set, in trialIDs. A nil request or a nil work_unit is rejected.
+func validateBatchedCreateWorkUnitRequest(parent string, req *essmsgpb.CreateWorkUnitRequest, trialIDs map[string]bool) error {
+	if req == nil {
+		return fmt.Errorf("request cannot be nil: %w", grpcerr.ErrInvalidArgument)
+	}
+	if req.GetParent() != "" && req.GetParent() != parent {
+		return fmt.Errorf("parent must be empty or %q: %w", parent, grpcerr.ErrInvalidArgument)
+	}
+	if req.GetWorkUnitId() != 0 {
+		return fmt.Errorf("work_unit_id must be unset, the server assigns work unit IDs: %w", grpcerr.ErrInvalidArgument)
+	}
+	if err := ValidateCreateWorkUnitRequest(&essmsgpb.CreateWorkUnitRequest{Parent: parent, WorkUnit: req.GetWorkUnit()}); err != nil {
+		return err
+	}
+	trialID := req.GetWorkUnit().GetTrialId()
+	if trialID == "" {
+		return nil
+	}
+	if trialIDs[trialID] {
+		return fmt.Errorf("work_unit.trial_id %q is not unique in the batch: %w", trialID, grpcerr.ErrInvalidArgument)
+	}
+	trialIDs[trialID] = true
+	return nil
 }
 
 func validateWorkUnitMetadata(wu *essmsgpb.WorkUnit) error {
 	return validateMetadataLimits("work_unit", wu.GetTags(), wu.GetNotes(), wu.GetUrls())
 }
 
-func validateJobSetExecutable(exec *essmsgpb.Executable) error {
+func validateJobSetExecutable(exec *essmsgpb.Executable, execPrefix string) error {
+	if exec == nil {
+		return fmt.Errorf("%s cannot be nil: %w", execPrefix, grpcerr.ErrInvalidArgument)
+	}
 	if exec.GetSchedulingConstraints() == nil {
-		return fmt.Errorf("work_unit.executable.scheduling_constraints cannot be nil: %w", grpcerr.ErrInvalidArgument)
+		return fmt.Errorf("%s.scheduling_constraints cannot be nil: %w", execPrefix, grpcerr.ErrInvalidArgument)
 	}
 	if exec.GetJobset() == nil {
-		return fmt.Errorf("work_unit.executable.jobset cannot be nil: %w", grpcerr.ErrInvalidArgument)
+		return fmt.Errorf("%s.jobset cannot be nil: %w", execPrefix, grpcerr.ErrInvalidArgument)
 	}
 	jobset := exec.GetJobset()
-	if err := validateJobSetNetwork(jobset.GetNetwork()); err != nil {
+	jobsetPrefix := execPrefix + ".jobset"
+	if err := validateJobSetNetwork(jobset.GetNetwork(), jobsetPrefix); err != nil {
 		return err
 	}
-	if err := validateJobSetSuccessPolicy(jobset.GetSuccessPolicy(), jobset.GetJobs()); err != nil {
+	if err := validateJobSetSuccessPolicy(jobset.GetSuccessPolicy(), jobset.GetJobs(), jobsetPrefix); err != nil {
 		return err
 	}
 	if len(jobset.Jobs) < 1 {
-		return fmt.Errorf("work_unit.executable.jobset.jobs cannot contain less than 1 job: %w", grpcerr.ErrInvalidArgument)
+		return fmt.Errorf("%s.jobs cannot contain less than 1 job: %w", jobsetPrefix, grpcerr.ErrInvalidArgument)
 	}
 	if len(jobset.Jobs) > 8 {
-		return fmt.Errorf("work_unit.executable.jobset.jobs cannot contain more than 8 jobs: %w", grpcerr.ErrInvalidArgument)
+		return fmt.Errorf("%s.jobs cannot contain more than 8 jobs: %w", jobsetPrefix, grpcerr.ErrInvalidArgument)
 	}
-	if err := validateJobSetJobs(jobset); err != nil {
+	if err := validateJobSetJobs(jobset, jobsetPrefix); err != nil {
 		return err
 	}
-	if queueName := exec.GetSchedulingConstraints().GetQueueName(); queueName == "" {
-		return fmt.Errorf("work_unit.executable.scheduling_constraints.queue_name cannot be empty: %w", grpcerr.ErrInvalidArgument)
-	} else if len(queueName) > maxQueueNameLen {
-		return fmt.Errorf("work_unit.executable.scheduling_constraints.queue_name cannot be longer than %d characters: %w", maxQueueNameLen, grpcerr.ErrInvalidArgument)
+	queueName := exec.GetSchedulingConstraints().GetQueueName()
+	if queueName == "" {
+		return fmt.Errorf("%s.scheduling_constraints.queue_name cannot be empty: %w", execPrefix, grpcerr.ErrInvalidArgument)
+	}
+	if len(queueName) > maxQueueNameLen {
+		return fmt.Errorf("%s.scheduling_constraints.queue_name cannot be longer than %d characters: %w", execPrefix, maxQueueNameLen, grpcerr.ErrInvalidArgument)
 	}
 	return nil
 }
 
-func validateJobSetJobs(jobset *essmsgpb.JobSetExecutable) error {
+func validateJobSetJobs(jobset *essmsgpb.JobSetExecutable, jobsetPrefix string) error {
 	jobNames := make(map[string]bool)
 	jobMap := make(map[string]*essmsgpb.KubernetesJob)
+	jobsPrefix := jobsetPrefix + ".jobs"
 	for _, job := range jobset.Jobs {
-		if err := validateJobSpecAndMetadata(job, jobNames); err != nil {
+		if err := validateJobSpecAndMetadata(job, jobNames, jobsPrefix); err != nil {
 			return err
 		}
 		jobNames[job.Name] = true
 		jobMap[job.Name] = job
 	}
-	return validateJobSetCoordinator(jobset.GetCoordinator(), jobMap)
+	return validateJobSetCoordinator(jobset.GetCoordinator(), jobMap, jobsetPrefix)
 }
 
-func validateJobSpecAndMetadata(job *essmsgpb.KubernetesJob, jobNames map[string]bool) error {
+func validateJobSpecAndMetadata(job *essmsgpb.KubernetesJob, jobNames map[string]bool, jobsPrefix string) error {
 	if job.GetReplicas() < 1 {
-		return fmt.Errorf("work_unit.executable.jobset.jobs.replicas must be greater than 0: %w", grpcerr.ErrInvalidArgument)
+		return fmt.Errorf("%s.replicas must be greater than 0: %w", jobsPrefix, grpcerr.ErrInvalidArgument)
 	}
 	if job.Spec == nil {
-		return fmt.Errorf("work_unit.executable.jobset.jobs.spec cannot be nil: %w", grpcerr.ErrInvalidArgument)
+		return fmt.Errorf("%s.spec cannot be nil: %w", jobsPrefix, grpcerr.ErrInvalidArgument)
 	}
 	if job.Name == "" {
-		return fmt.Errorf("work_unit.executable.jobset.jobs.name cannot be empty: %w", grpcerr.ErrInvalidArgument)
+		return fmt.Errorf("%s.name cannot be empty: %w", jobsPrefix, grpcerr.ErrInvalidArgument)
 	}
-	if err := validateDNSLabel(job.Name, "work_unit.executable.jobset.jobs.name"); err != nil {
+	if err := validateDNSLabel(job.Name, jobsPrefix+".name"); err != nil {
 		return err
 	}
 	if jobNames[job.Name] {
-		return fmt.Errorf("work_unit.executable.jobset.jobs.name must be unique: %w", grpcerr.ErrInvalidArgument)
+		return fmt.Errorf("%s.name must be unique: %w", jobsPrefix, grpcerr.ErrInvalidArgument)
 	}
-	if err := validateJobDependencyOrder(job.GetDependencyOrder(), job.Name, jobNames); err != nil {
+	if err := validateJobDependencyOrder(job.GetDependencyOrder(), job.Name, jobNames, jobsPrefix); err != nil {
 		return err
 	}
-	validVols, err := validateJobVolumes(job.GetVolumes(), "work_unit.executable.jobset.jobs.volumes")
+	validVols, err := validateJobVolumes(job.GetVolumes(), jobsPrefix+".volumes")
 	if err != nil {
 		return err
 	}
-	if err := validateExecutableSpec(job.Spec, "work_unit.executable.jobset.jobs.spec", validVols); err != nil {
+	if err := validateExecutableSpec(job.Spec, jobsPrefix+".spec", validVols); err != nil {
 		return err
 	}
 	for i, sidecar := range job.GetSidecars() {
-		prefix := fmt.Sprintf("work_unit.executable.jobset.jobs.sidecars[%d]", i)
+		prefix := fmt.Sprintf("%s.sidecars[%d]", jobsPrefix, i)
 		if err := validateExecutableSpec(sidecar, prefix, validVols); err != nil {
 			return err
 		}
 	}
 	for i, initContainer := range job.GetInitContainers() {
-		prefix := fmt.Sprintf("work_unit.executable.jobset.jobs.init_containers[%d]", i)
+		prefix := fmt.Sprintf("%s.init_containers[%d]", jobsPrefix, i)
 		if err := validateExecutableSpec(initContainer, prefix, validVols); err != nil {
 			return err
 		}
 	}
-	if err := validateContainerNamesUnique(job); err != nil {
+	if err := validateContainerNamesUnique(job, jobsPrefix); err != nil {
 		return err
 	}
-	if err := validateNodeSelector(job); err != nil {
+	if err := validateNodeSelector(job, jobsPrefix); err != nil {
 		return err
 	}
-	return validateJobSecurityAndDNS(job)
+	return validateJobSecurityAndDNS(job, jobsPrefix)
 }
 
-func validateJobSecurityAndDNS(job *essmsgpb.KubernetesJob) error {
+func validateJobSecurityAndDNS(job *essmsgpb.KubernetesJob, jobsPrefix string) error {
 	if sa := job.GetServiceAccount(); sa != "" {
 		if len(sa) > 253 {
-			return fmt.Errorf("work_unit.executable.jobset.jobs.service_account cannot be longer than 253 characters: %w", grpcerr.ErrInvalidArgument)
+			return fmt.Errorf("%s.service_account cannot be longer than 253 characters: %w", jobsPrefix, grpcerr.ErrInvalidArgument)
 		}
 		if !dnsSubdomainRegex.MatchString(sa) {
-			return fmt.Errorf("work_unit.executable.jobset.jobs.service_account %q must be a valid DNS subdomain (RFC 1123): %w", sa, grpcerr.ErrInvalidArgument)
+			return fmt.Errorf("%s.service_account %q must be a valid DNS subdomain (RFC 1123): %w", jobsPrefix, sa, grpcerr.ErrInvalidArgument)
 		}
 	}
 	if pcn := job.GetPriorityClassName(); pcn != "" {
 		if len(pcn) > 253 {
-			return fmt.Errorf("work_unit.executable.jobset.jobs.priority_class_name cannot be longer than 253 characters: %w", grpcerr.ErrInvalidArgument)
+			return fmt.Errorf("%s.priority_class_name cannot be longer than 253 characters: %w", jobsPrefix, grpcerr.ErrInvalidArgument)
 		}
 		if !dnsSubdomainRegex.MatchString(pcn) {
-			return fmt.Errorf("work_unit.executable.jobset.jobs.priority_class_name %q must be a valid DNS subdomain (RFC 1123): %w", pcn, grpcerr.ErrInvalidArgument)
+			return fmt.Errorf("%s.priority_class_name %q must be a valid DNS subdomain (RFC 1123): %w", jobsPrefix, pcn, grpcerr.ErrInvalidArgument)
 		}
 	}
 	if dp := job.GetDnsPolicy(); dp != "" {
 		switch dp {
 		case "ClusterFirst", "ClusterFirstWithHostNet", "Default", "None":
 		default:
-			return fmt.Errorf("work_unit.executable.jobset.jobs.dns_policy %q must be one of ClusterFirst, ClusterFirstWithHostNet, Default, or None: %w", dp, grpcerr.ErrInvalidArgument)
+			return fmt.Errorf("%s.dns_policy %q must be one of ClusterFirst, ClusterFirstWithHostNet, Default, or None: %w", jobsPrefix, dp, grpcerr.ErrInvalidArgument)
 		}
 	}
 	return nil
 }
 
-func validateJobDependencyOrder(dep *essmsgpb.KubernetesJob_DependencyOrder, jobName string, jobNames map[string]bool) error {
+func validateJobDependencyOrder(dep *essmsgpb.KubernetesJob_DependencyOrder, jobName string, jobNames map[string]bool, jobsPrefix string) error {
 	if dep == nil {
 		return nil
 	}
 	if dep.GetJobName() == "" {
-		return fmt.Errorf("work_unit.executable.jobset.jobs.dependency_order.job_name cannot be empty: %w", grpcerr.ErrInvalidArgument)
+		return fmt.Errorf("%s.dependency_order.job_name cannot be empty: %w", jobsPrefix, grpcerr.ErrInvalidArgument)
 	}
 	if dep.GetJobName() == jobName {
-		return fmt.Errorf("work_unit.executable.jobset.jobs.dependency_order.job_name cannot be the same as the job name: %w", grpcerr.ErrInvalidArgument)
+		return fmt.Errorf("%s.dependency_order.job_name cannot be the same as the job name: %w", jobsPrefix, grpcerr.ErrInvalidArgument)
 	}
 	if !jobNames[dep.GetJobName()] {
-		return fmt.Errorf("work_unit.executable.jobset.jobs.dependency_order.job_name %q must be defined before the dependent job: %w", dep.GetJobName(), grpcerr.ErrInvalidArgument)
+		return fmt.Errorf("%s.dependency_order.job_name %q must be defined before the dependent job: %w", jobsPrefix, dep.GetJobName(), grpcerr.ErrInvalidArgument)
 	}
 	if dep.GetJobDependencyState() == essmsgpb.KubernetesJob_DependencyOrder_JOB_DEPENDENCY_STATE_UNSPECIFIED {
-		return fmt.Errorf("work_unit.executable.jobset.jobs.dependency_order.job_dependency_state cannot be unspecified: %w", grpcerr.ErrInvalidArgument)
+		return fmt.Errorf("%s.dependency_order.job_dependency_state cannot be unspecified: %w", jobsPrefix, grpcerr.ErrInvalidArgument)
 	}
 	return nil
 }
@@ -667,32 +723,32 @@ func validateTPUTopology(topology string, prefix string) error {
 }
 
 // validateNodeSelector validates all key-value pairs in a Kubernetes job's node_selector map.
-func validateNodeSelector(job *essmsgpb.KubernetesJob) error {
+func validateNodeSelector(job *essmsgpb.KubernetesJob, jobsPrefix string) error {
 	for key, val := range job.GetNodeSelector() {
-		if err := validateNodeSelectorLabel(key, val); err != nil {
+		if err := validateNodeSelectorLabel(key, val, jobsPrefix); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func validateNodeSelectorLabel(key, val string) error {
+func validateNodeSelectorLabel(key, val, jobsPrefix string) error {
 	if key == "" {
-		return fmt.Errorf("work_unit.executable.jobset.jobs.node_selector key cannot be empty: %w", grpcerr.ErrInvalidArgument)
+		return fmt.Errorf("%s.node_selector key cannot be empty: %w", jobsPrefix, grpcerr.ErrInvalidArgument)
 	}
 	if len(key) > 316 {
-		return fmt.Errorf("work_unit.executable.jobset.jobs.node_selector key %q exceeds maximum 316 characters: %w", key, grpcerr.ErrInvalidArgument)
+		return fmt.Errorf("%s.node_selector key %q exceeds maximum 316 characters: %w", jobsPrefix, key, grpcerr.ErrInvalidArgument)
 	}
 	if len(val) > 63 {
-		return fmt.Errorf("work_unit.executable.jobset.jobs.node_selector value %q for key %q exceeds 63 characters: %w", val, key, grpcerr.ErrInvalidArgument)
+		return fmt.Errorf("%s.node_selector value %q for key %q exceeds 63 characters: %w", jobsPrefix, val, key, grpcerr.ErrInvalidArgument)
 	}
 	if val != "" && !labelNameRegex.MatchString(val) {
-		return fmt.Errorf("work_unit.executable.jobset.jobs.node_selector value %q for key %q must be a valid Kubernetes label value: %w", val, key, grpcerr.ErrInvalidArgument)
+		return fmt.Errorf("%s.node_selector value %q for key %q must be a valid Kubernetes label value: %w", jobsPrefix, val, key, grpcerr.ErrInvalidArgument)
 	}
 
 	parts := strings.Split(key, "/")
 	if len(parts) > 2 {
-		return fmt.Errorf("work_unit.executable.jobset.jobs.node_selector key %q cannot contain more than one slash: %w", key, grpcerr.ErrInvalidArgument)
+		return fmt.Errorf("%s.node_selector key %q cannot contain more than one slash: %w", jobsPrefix, key, grpcerr.ErrInvalidArgument)
 	}
 
 	name := key
@@ -700,24 +756,24 @@ func validateNodeSelectorLabel(key, val string) error {
 		prefix := parts[0]
 		name = parts[1]
 		if prefix == "" {
-			return fmt.Errorf("work_unit.executable.jobset.jobs.node_selector key %q prefix cannot be empty: %w", key, grpcerr.ErrInvalidArgument)
+			return fmt.Errorf("%s.node_selector key %q prefix cannot be empty: %w", jobsPrefix, key, grpcerr.ErrInvalidArgument)
 		}
 		if len(prefix) > 253 {
-			return fmt.Errorf("work_unit.executable.jobset.jobs.node_selector key %q prefix exceeds 253 characters: %w", key, grpcerr.ErrInvalidArgument)
+			return fmt.Errorf("%s.node_selector key %q prefix exceeds 253 characters: %w", jobsPrefix, key, grpcerr.ErrInvalidArgument)
 		}
 		if !dnsSubdomainRegex.MatchString(prefix) {
-			return fmt.Errorf("work_unit.executable.jobset.jobs.node_selector key %q prefix must be a valid DNS subdomain: %w", key, grpcerr.ErrInvalidArgument)
+			return fmt.Errorf("%s.node_selector key %q prefix must be a valid DNS subdomain: %w", jobsPrefix, key, grpcerr.ErrInvalidArgument)
 		}
 	}
 
 	if name == "" {
-		return fmt.Errorf("work_unit.executable.jobset.jobs.node_selector key %q name segment cannot be empty: %w", key, grpcerr.ErrInvalidArgument)
+		return fmt.Errorf("%s.node_selector key %q name segment cannot be empty: %w", jobsPrefix, key, grpcerr.ErrInvalidArgument)
 	}
 	if len(name) > 63 {
-		return fmt.Errorf("work_unit.executable.jobset.jobs.node_selector key %q name segment %q exceeds 63 characters: %w", key, name, grpcerr.ErrInvalidArgument)
+		return fmt.Errorf("%s.node_selector key %q name segment %q exceeds 63 characters: %w", jobsPrefix, key, name, grpcerr.ErrInvalidArgument)
 	}
 	if !labelNameRegex.MatchString(name) {
-		return fmt.Errorf("work_unit.executable.jobset.jobs.node_selector key %q name segment %q must be a valid Kubernetes label name: %w", key, name, grpcerr.ErrInvalidArgument)
+		return fmt.Errorf("%s.node_selector key %q name segment %q must be a valid Kubernetes label name: %w", jobsPrefix, key, name, grpcerr.ErrInvalidArgument)
 	}
 	return nil
 }
@@ -732,19 +788,19 @@ func validateDNSLabel(name, desc string) error {
 	return nil
 }
 
-func validateJobSetNetwork(net *essmsgpb.JobSetExecutable_Network) error {
+func validateJobSetNetwork(net *essmsgpb.JobSetExecutable_Network, jobsetPrefix string) error {
 	if net == nil {
 		return nil
 	}
 	if sub := net.GetSubdomain(); sub != "" {
-		if err := validateDNSLabel(sub, "work_unit.executable.jobset.network.subdomain"); err != nil {
+		if err := validateDNSLabel(sub, jobsetPrefix+".network.subdomain"); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func validateJobSetSuccessPolicy(policy *essmsgpb.JobSetExecutable_SuccessPolicy, jobs []*essmsgpb.KubernetesJob) error {
+func validateJobSetSuccessPolicy(policy *essmsgpb.JobSetExecutable_SuccessPolicy, jobs []*essmsgpb.KubernetesJob, jobsetPrefix string) error {
 	if policy == nil {
 		return nil
 	}
@@ -754,62 +810,62 @@ func validateJobSetSuccessPolicy(policy *essmsgpb.JobSetExecutable_SuccessPolicy
 	}
 	for i, target := range policy.GetTargetReplicatedJobs() {
 		if target == "" {
-			return fmt.Errorf("work_unit.executable.jobset.success_policy.target_replicated_jobs[%d] cannot be empty: %w", i, grpcerr.ErrInvalidArgument)
+			return fmt.Errorf("%s.success_policy.target_replicated_jobs[%d] cannot be empty: %w", jobsetPrefix, i, grpcerr.ErrInvalidArgument)
 		}
 		if !jobNames[target] {
-			return fmt.Errorf("work_unit.executable.jobset.success_policy.target_replicated_jobs[%d] %q does not match any job in work_unit.executable.jobset.jobs: %w", i, target, grpcerr.ErrInvalidArgument)
+			return fmt.Errorf("%s.success_policy.target_replicated_jobs[%d] %q does not match any job in %s.jobs: %w", jobsetPrefix, i, target, jobsetPrefix, grpcerr.ErrInvalidArgument)
 		}
 	}
 	return nil
 }
 
-func validateJobSetCoordinator(coord *essmsgpb.JobSetExecutable_Coordinator, jobs map[string]*essmsgpb.KubernetesJob) error {
+func validateJobSetCoordinator(coord *essmsgpb.JobSetExecutable_Coordinator, jobs map[string]*essmsgpb.KubernetesJob, jobsetPrefix string) error {
 	if coord == nil {
 		return nil
 	}
 	if coord.GetReplicatedJob() == "" {
-		return fmt.Errorf("work_unit.executable.jobset.coordinator.replicated_job cannot be empty: %w", grpcerr.ErrInvalidArgument)
+		return fmt.Errorf("%s.coordinator.replicated_job cannot be empty: %w", jobsetPrefix, grpcerr.ErrInvalidArgument)
 	}
 	job, ok := jobs[coord.GetReplicatedJob()]
 	if !ok {
-		return fmt.Errorf("work_unit.executable.jobset.coordinator.replicated_job %q must match a valid job name in the JobSet: %w", coord.GetReplicatedJob(), grpcerr.ErrInvalidArgument)
+		return fmt.Errorf("%s.coordinator.replicated_job %q must match a valid job name in the JobSet: %w", jobsetPrefix, coord.GetReplicatedJob(), grpcerr.ErrInvalidArgument)
 	}
 	if coord.GetJobIndex() < 0 {
-		return fmt.Errorf("work_unit.executable.jobset.coordinator.job_index cannot be negative: %w", grpcerr.ErrInvalidArgument)
+		return fmt.Errorf("%s.coordinator.job_index cannot be negative: %w", jobsetPrefix, grpcerr.ErrInvalidArgument)
 	}
 	if coord.GetJobIndex() >= job.GetReplicas() {
-		return fmt.Errorf("work_unit.executable.jobset.coordinator.job_index %d must be less than replicas (%d) for job %q: %w", coord.GetJobIndex(), job.GetReplicas(), job.GetName(), grpcerr.ErrInvalidArgument)
+		return fmt.Errorf("%s.coordinator.job_index %d must be less than replicas (%d) for job %q: %w", jobsetPrefix, coord.GetJobIndex(), job.GetReplicas(), job.GetName(), grpcerr.ErrInvalidArgument)
 	}
 	if coord.GetPodIndex() < 0 {
-		return fmt.Errorf("work_unit.executable.jobset.coordinator.pod_index cannot be negative: %w", grpcerr.ErrInvalidArgument)
+		return fmt.Errorf("%s.coordinator.pod_index cannot be negative: %w", jobsetPrefix, grpcerr.ErrInvalidArgument)
 	}
 	return nil
 }
 
-func validateContainerName(names map[string]bool, name, containerType string) error {
-	if err := validateDNSLabel(name, fmt.Sprintf("work_unit.executable.jobset.jobs %s container name", containerType)); err != nil {
+func validateContainerName(names map[string]bool, name, containerType, jobsPrefix string) error {
+	if err := validateDNSLabel(name, fmt.Sprintf("%s %s container name", jobsPrefix, containerType)); err != nil {
 		return err
 	}
 	if names[name] {
-		return fmt.Errorf("work_unit.executable.jobset.jobs %s container name %q must be unique within the pod: %w", containerType, name, grpcerr.ErrInvalidArgument)
+		return fmt.Errorf("%s %s container name %q must be unique within the pod: %w", jobsPrefix, containerType, name, grpcerr.ErrInvalidArgument)
 	}
 	return nil
 }
 
-func validateContainerNamesUnique(job *essmsgpb.KubernetesJob) error {
+func validateContainerNamesUnique(job *essmsgpb.KubernetesJob, jobsPrefix string) error {
 	names := make(map[string]bool)
 	names[jobsetutil.PrimaryContainerName(job)] = true
 
 	for i, sidecar := range job.GetSidecars() {
 		name := jobsetutil.SidecarContainerName(job, sidecar, i)
-		if err := validateContainerName(names, name, "sidecar"); err != nil {
+		if err := validateContainerName(names, name, "sidecar", jobsPrefix); err != nil {
 			return err
 		}
 		names[name] = true
 	}
 	for i, initContainer := range job.GetInitContainers() {
 		name := jobsetutil.InitContainerName(job, initContainer, i)
-		if err := validateContainerName(names, name, "init"); err != nil {
+		if err := validateContainerName(names, name, "init", jobsPrefix); err != nil {
 			return err
 		}
 		names[name] = true

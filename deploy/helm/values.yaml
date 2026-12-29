@@ -18,6 +18,14 @@
 projectId: "YOUR_GCP_PROJECT_ID"
 environment: "YOUR_ENVIRONMENT_NAME"
 domainSuffix: "YOUR_DOMAIN_SUFFIX"
+# Optional cluster identity injected as XMC_CLUSTER_NAME / XMC_CLUSTER_LOCATION into actuator and
+# reconciler. Leave empty on GKE to auto-detect from GCE metadata; distinct from
+# componentsDeployment.clusterName (the CMS ownership fence label used by xmc-bridge).
+# In non-dev mode, XMC_PROJECT_ID is only emitted alongside both clusterName and clusterLocation
+# (when projectId is non-empty and not "YOUR_GCP_PROJECT_ID"); setting projectId alone or with only
+# one cluster field omits XMC_PROJECT_ID to preserve GKE / CTK v2 GCE metadata auto-detection.
+clusterName: ""
+clusterLocation: ""
 # Top-level URL for the XMC deployment. If set, this automatically configures
 # gateway.uiHostname, gateway.apiHostname, gateway.grpcHostname, gateway.metricsIngestHostname, and ui.apiUrl.
 xmcUrl: ""
@@ -40,12 +48,16 @@ log_monitor_custom_image: "us-docker.pkg.dev/YOUR_GCP_PROJECT_ID/xmc/log-monitor
 # xmc-bridge image (mandatory controller in 1.0.0+). Empty derives
 # us-docker.pkg.dev/<projectId>/xmc/xmc-bridge-<environment>:<imageTag>; set it explicitly for any other registry or tag.
 xmc_bridge_custom_image: ""
+postgres_migrator_custom_image: "us-docker.pkg.dev/YOUR_GCP_PROJECT_ID/xmc/postgres-migrator-dev:latest"
 
 featureFlags:
   pause_scheduling_enabled: true
+  rod_resource_availability_screen: true
 
 componentsDeployment:
   cmsAddress: "grpc-service:50051"
+  # In-cluster ESS gRPC endpoint passed to 1P components as <component>Deployment.essAddr; defaults to cmsAddress / "grpc-service:50051".
+  essAddress: ""
   # Human-readable cluster label reported in CMS ownership fence declarations; defaults to release name when empty.
   clusterName: ""
   # Monotonic fencing epoch declared by xmc-bridge to CMS (>= 1).
@@ -57,6 +69,9 @@ componentsDeployment:
   reconcileTimeout: "60s"
   # Number of Components xmc-bridge reconciles in parallel.
   maxConcurrentReconciles: 1
+  # Optional Kubernetes imagePullPolicy override ("Always", "IfNotPresent", "Never") forwarded by
+  # xmc-bridge to actuated 1P component releases; empty leaves each chart's default ("Always").
+  defaultImagePullPolicy: ""
   rbac:
     # 3P wrapper custom resources that xmc-bridge may read (get, in the release namespace) through
     # spec.wrapperRef. Add an entry for every other wrapper kind a Component references.
@@ -83,8 +98,17 @@ metrics:
   # configure the release-namespace Secret holding clickhouse-password when ClickHouse CSI mode is
   # inactive (secrets.csi.enabled is false or secrets.csi.clickhousePasswordSecretName is empty).
   clickhouse:
-    # Name of the Kubernetes Secret holding clickhouse-password when ClickHouse CSI mode is inactive.
+    # Name of the chart-managed Kubernetes Secret holding clickhouse-password when ClickHouse CSI
+    # mode is inactive and existingSecret is empty. Ignored when existingSecret is set.
     secretName: "clickhouse-secret"
+    # Name of a pre-existing Kubernetes Secret in the release namespace holding the ClickHouse
+    # password (e.g., managed by External Secrets Operator, Vault, or kubectl). When non-empty and
+    # ClickHouse CSI mode is inactive, the chart skips rendering clickhouse-secret.yaml, takes
+    # precedence over secretName for dashboard-service RBAC, and rejects a non-empty password.
+    # Must match components.clickhouse.parameters.secretName in xmc-profile (and configure
+    # components.clickhouse.parameters.secretPasswordKey if the key is not "clickhouse-password").
+    existingSecret: ""
+    # Mutually exclusive with existingSecret when ClickHouse CSI mode is inactive.
     # Ignored when ClickHouse CSI mode is active (both secrets.csi.enabled and
     # secrets.csi.clickhousePasswordSecretName are set), in which case the password is read from
     # Secret Manager through the CSI mount rather than travelling through the release as a Helm value.
@@ -108,7 +132,6 @@ logMonitor:
 
 healthService:
   gcpServiceAccount: ""
-  logMonitorResourceName: "projects/YOUR_GCP_PROJECT_ID/locations/YOUR_GCP_REGION/services/xmc-log-monitor-YOUR_ENVIRONMENT_NAME"
   observabilityUrl: ""
   cacheTTL: "15s"
   forceRefreshMaxRequests: 5
@@ -135,15 +158,52 @@ reconciler:
     interval: 60s
 redisAddr: "YOUR_REDIS_IP:6379"
 redisPassword: "YOUR_REDIS_PASSWORD"
+redis:
+  inCluster:
+    # Deploy an in-cluster Redis fallback (Deployment/redis + Service/redis-service + NetworkPolicy)
+    # and automatically route XMC services to redis-service.<namespace>.svc.cluster.local:6379.
+    # Useful when the host GKE cluster runs on a VPC without Private Service Access
+    # peering to Cloud Memorystore (e.g., default VPC with deploy_redis: false).
+    # Outside development environments (isDevEnvironment: false), redisPassword must be set to
+    # a non-default secret (>= 16 chars, no control characters).
+    # For private/VPC-isolated clusters without Cloud NAT, mirror this image to Artifact Registry
+    # (e.g. us-docker.pkg.dev/<project>/...) and override redis.inCluster.image.
+    # Note: Redis 6.2 reaches EOL on April 1, 2027; plan migration to Valkey 8 or Redis 7.2+.
+    enabled: false
+    image: "redis:6.2.24-alpine@sha256:3f9c6e23ed6bea3b41d0ef709fc164c1a0b7c00d5a21a60e0e9c33ada5496881"
+    maxmemory: "384mb"
+    resources:
+      requests:
+        cpu: "100m"
+        memory: "128Mi"
+      limits:
+        cpu: "500m"
+        memory: "512Mi"
 gcpServiceAccount: "YOUR_GCP_SERVICE_ACCOUNT_EMAIL"
 managedXprofGcsBucket: ""
 
 certs:
+  # Gateway TLS certificate mode when gateway.enabled is true and gateway.certMap is empty:
+  # - "gts" (default): Google Trust Services ACME via cert-manager (requires gts.keyId and gts.hmacKey).
+  # - "letsencrypt": Let's Encrypt ACME via cert-manager.
+  # - "self-signed": Self-signed certificate via cert-manager.
+  # - "existing": Bring-your-own pre-existing kubernetes.io/tls Secret named by gateway.sslCertificateName
+  #   (skips cert-manager Certificate/Issuer templates and xmc-bootstrap-tls).
   type: "gts"
   email: "YOUR_EMAIL_FOR_CERTS"
   gts:
     keyId: "YOUR_GTS_KEY_ID"
     hmacKey: "YOUR_GTS_HMAC_KEY"
+  validator:
+    # Name of a pre-existing Secret in the release namespace holding the RSA signing/verification key pair
+    # for ess (tls.key) and actuator (tls.crt). When non-empty, skips rendering cert-manager validator-ca
+    # (and self-signed-issuer unless certs.type is "self-signed" with Gateway certs active).
+    # Contract: tls.key MUST be a >=2048-bit RSA private key in PKCS#8 PEM format
+    # (-----BEGIN PRIVATE KEY-----; internal/security/keyreloader parses strictly with
+    # x509.ParsePKCS8PrivateKey, NOT PKCS#1, and Tink RS256 enforces a 2048-bit RSA floor)
+    # and tls.crt MUST be a valid, currently active X.509 certificate PEM for the matching RSA public key.
+    # Both ess and actuator load keys eagerly at startup and hot-reload rotated Secret files natively.
+    existingSecret: ""
 
 experimentStateServer:
   iap:
@@ -195,6 +255,10 @@ xidService:
 
 gateway:
   enabled: true
+  # GKE-specific Gateway networking resources (e.g., networking.gke.io/v1 HealthCheckPolicy).
+  # Set to false on non-GKE clusters using a non-GKE Gateway API implementation.
+  gke:
+    enabled: true
   name: "xmc-gateway"
   className: "gke-l7-global-external-managed"
   lbProxyCidrs:
@@ -207,6 +271,11 @@ gateway:
   metricsIngestHostname: "YOUR_METRICS_INGEST_HOSTNAME"
   certMap: ""
   sslCertificateName: "xmc-grpc-tls"
+
+# VerticalPodAutoscaler resources for actuator and reconciler (autoscaling.k8s.io/v1).
+# Set to false on clusters without the VPA CRD installed.
+vpa:
+  enabled: true
 
 secrets:
   csi:
@@ -300,6 +369,11 @@ queues:
           nvidia.com/gpu: "100000000"
           cpu: "100000000"
           memory: "100000000Gi"
+  # The TPU queue's shape is fixed in templates/kueue-dev/tpu-queue.yaml; only
+  # `enabled` is read. A cluster with no TPU node pools can set it false to omit
+  # the TPU ResourceFlavor, ClusterQueue, LocalQueue and the tpu-queue Namespace.
+  tpu:
+    enabled: true
 
 # Pass configuration to Kueue sub-chart
 kueue:
@@ -318,19 +392,38 @@ remoteK8s:
 # Database settings, rendered into the db-config ConfigMap. The Spanner database names come from
 # experimentStateServer.spannerDatabaseName, xidService.spannerDatabaseName and projectId.
 database:
-  # "spanner" or "postgres". "postgres" also needs experimentalPostgres: true.
+  # "spanner" or "postgres".
   backend: "spanner"
-  # Opt-in for the experimental PostgreSQL backend.
-  experimentalPostgres: false
   postgres:
+    # When true (default), renders a batch/v1 Job that runs PostgreSQL schema migrations
+    # (--command=up for xid and ess) during Helm installs and upgrades.
+    # Set to false to skip the migration Job when managing PostgreSQL DDL out-of-band.
+    runMigrations: true
     # host, user, essDatabase and xidDatabase are required when backend is "postgres".
-    # No password in db-config: the password is delivered via the postgres-secret Secret.
+    # No password in db-config: the password is delivered via a Kubernetes Secret.
     host: ""
     port: 5432
     user: ""
-    # Delivered to workloads via the postgres-secret Secret (POSTGRES_PASSWORD).
+    # Delivered to workloads via the chart-managed postgres-secret Secret (POSTGRES_PASSWORD).
+    # Mutually exclusive with existingSecret when backend is "postgres".
     password: ""
+    # Name of a pre-existing Kubernetes Secret in the release namespace holding the PostgreSQL
+    # password. When non-empty, the chart skips rendering postgres-secret.yaml and references
+    # this Secret instead (mutually exclusive with a non-empty password).
+    existingSecret: ""
+    # Key inside existingSecret holding the PostgreSQL password.
+    existingSecretPasswordKey: "postgres-password"
     essDatabase: ""
     xidDatabase: ""
     # libpq sslmode. Plaintext ("disable") must be chosen explicitly.
     sslMode: "verify-full"
+    # Name of an existing ConfigMap in the release namespace containing a PEM CA certificate
+    # bundle for PostgreSQL TLS verification (mounted read-only at /etc/postgres-ca/ca.crt and
+    # exposed via PGSSLROOTCERT). Empty (default) uses the image's system root CAs.
+    # Requires sslMode to be "verify-full" or "verify-ca" and must exist before helm upgrade.
+    caCertConfigMap: ""
+    # Key inside caCertConfigMap holding the PEM CA certificate bundle.
+    caCertKey: "ca.crt"
+    # Per-pool POSTGRES_MAX_CONNS limit rendered into db-config when > 0.
+    # 0 (default) omits POSTGRES_MAX_CONNS and uses the pgxpool driver default.
+    maxConns: 0

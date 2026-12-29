@@ -62,15 +62,17 @@ The orchestrator tags every failure with the lifecycle phase that raised it ([`l
 | `kind-create` | `KindClusterManager.setup()` | Infra |
 | `image-load` | `KindClusterManager.load_images()` | Infra |
 | `spanner-setup` | `SpannerManager.setup()` | Infra |
+| `postgres-setup` | `KindClusterManager.wait_for_postgres()` | Infra |
 | `helm-deploy` | `HelmDeployer.deploy()`, including the JobSet and Kueue controller installation and the wait for workload readiness | Product |
-| `tests` | `PlaywrightTestExecutor.execute()`: virtualenv setup, the Dex token fetch, and the Playwright scenarios | Product |
+| `hpo-deploy` | `HpoDeployer.deploy()` (opt-in `--hpo` mode): ClickHouse with the [`schema.sql`](../../deploy/clickhouse/schema.sql) metrics tables, dev-only Vizier fixture, `study-controller-oidc` Secret, and `stable-2026b` profile | Product |
+| `tests` | `PlaywrightTestExecutor.execute()`: virtualenv setup, the Dex token fetch, and the selected E2E scenario suite | Product |
 
 `runner.py` exits with the outcome of its last attempt (`Outcome` in [`lib/outcome.py`](lib/outcome.py)):
 
 | Exit code | Outcome | Meaning |
 | :--- | :--- | :--- |
 | `0` | Pass | Every phase passed. |
-| `1` | Product failure | The `image-build`, `helm-deploy`, or `tests` phase failed. |
+| `1` | Product failure | The `image-build`, `helm-deploy`, `hpo-deploy`, or `tests` phase failed. |
 | `3` | Infra failure | An infra phase failed, or the [harness deadline](#harness-deadline) expired. |
 | `4` | Harness error | An unexpected error outside the lifecycle phases, for example when no `kind` binary can be found. |
 
@@ -156,16 +158,37 @@ In CI and developer containers where Playwright browser binaries are pre-install
 
 ### Basic Invocations
 
-Run the complete E2E flow:
+Run the complete E2E flow (uses `--db-backend spanner` by default, which provisions real GCP Spanner databases):
 ```bash
 python3 test/e2e/runner.py
 ```
 
+Run self-contained locally with in-KinD PostgreSQL (no GCP Spanner credentials required):
+```bash
+python3 test/e2e/runner.py --db-backend postgres
+```
+
+### Opt-In HPO KinD E2E Suite (`test_hpo_e2e.py`)
+
+Run the walking-skeleton HPO scenarios (S1.1, S1.2, and S1.3) on the preview [`stable-2026b`](../../deploy/profiles/stable-2026b/README.md) profile with in-KinD PostgreSQL, lightweight ClickHouse, and the dev-only Vizier fixture ([`testdata/vizier/vizier.yaml`](testdata/vizier/vizier.yaml)):
+
+```bash
+python3 test/e2e/runner.py --hpo --allow-preview-profile --db-backend postgres
+```
+
+- `--hpo` requires `--allow-preview-profile` because `stable-2026b` is a preview profile (`status: preview` in `profile.yaml`); running `--hpo` without `--allow-preview-profile` exits before mutating cluster state.
+- `--hpo` automatically selects `--tier workload`, defaults `--test-script` to [`test_hpo_e2e.py`](test_hpo_e2e.py) (unless `--test-script` is explicitly set), and builds the additional `study_controller_image:latest` and `xmc-vizier:0.1.24` images.
+- **Build prerequisite:** omit `--skip-build` on your first run (or whenever images change). `--skip-build` skips Bazel and Docker builds completely and does **not** build missing images (`study_controller_image:latest`, `xmc-vizier:0.1.24`, or core service images); it assumes all required tags are already loaded in the local Docker daemon.
+- `--db-backend postgres` is fully self-contained locally; `--db-backend spanner` (the default) uses a real GCP Spanner instance rather than the local emulator.
+
 ### Useful CLI Flags
 
+- `--db-backend <spanner|postgres>`: Selects the database backend (`postgres` is self-contained in KinD; `spanner` targets real GCP Spanner).
+- `--hpo`: Enables opt-in HPO KinD scenario mode (`stable-2026b` + ClickHouse + Vizier fixture + `study-controller`). Requires `--allow-preview-profile`.
+- `--allow-preview-profile`: Explicit opt-in required to deploy a preview component profile such as `stable-2026b`.
 - `--keep-cluster`: Prevents cluster teardown on exit for interactive debugging with `kubectl`. Also disables the [infra retry](#infra-retry).
-- `--skip-build`: Skips Bazel compilation and reuses existing container images.
-- `--custom-kind-node-image <image>`: Overrides the KinD node image (e.g. to test custom Kubernetes versions).
+- `--skip-build`: Skips Bazel and Docker image builds and reuses existing container images already present in Docker (does not build missing images).
+- `--kind-node-image <image>`: Overrides the KinD node image (e.g. to test custom Kubernetes versions).
 - `--spanner-instance <instance>`: Target specific Spanner instance for testing.
 
 ---

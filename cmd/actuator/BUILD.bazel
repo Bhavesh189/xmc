@@ -18,6 +18,7 @@ go_library(
         "//cmd/actuator/k8s_client",
         "//cmd/actuator/pausescheduling",
         "//cmd/actuator/workunittaskhandler",
+        "//internal/auth",
         "//internal/broadcast",
         "//internal/common/health",
         "//internal/configutil",
@@ -41,13 +42,16 @@ go_library(
 go_test(
     name = "actuator_test",
     srcs = [
+        "config_test.go",
         "health_test.go",
         "main_test.go",
         "prod_test.go",
     ],
     embed = [":actuator_lib"],
     deps = [
+        "//internal/auth",
         "//internal/common/health",
+        "//internal/kubernetes/common/constants",
         "//internal/task_queue_redis/redisclient",
         "@io_k8s_client_go//kubernetes",
         "@io_k8s_client_go//kubernetes/fake",
@@ -64,4 +68,5 @@ go_binary(
 oci_image_for_service(
     name = "actuator_image",
     binary = ":actuator",
+    schema_versions = {"ess": "//internal/storage/spanner/migrations/version:ess_version_txt"},
 )

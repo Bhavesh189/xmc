@@ -56,12 +56,20 @@ VALUES (@xid, @workunitid, @artifactid, @url, @icon, @displayname, @priority, @t
 	deleteArtifactSQL = safesql.New(`DELETE FROM Artifacts WHERE ArtifactId = $1`)
 )
 
-var _ storage.ArtifactStore = (*Repository)(nil)
+var (
+	_ storage.ArtifactStore        = (*Repository)(nil)
+	_ storage.ArtifactTxRepository = (*TxRepository)(nil)
+)
 
 // Repository manages persistence for artifact entities in PostgreSQL.
 type Repository struct {
 	pool              *pgxpool.Pool
 	artifactsQueryGen querytools.QueryGenerator
+}
+
+// TxRepository manages transactional persistence for artifact entities in PostgreSQL.
+type TxRepository struct {
+	tx pgdb.DBTX
 }
 
 // NewRepository creates a new PostgreSQL Artifact repository instance bound to pool.
@@ -71,6 +79,40 @@ func NewRepository(pool *pgxpool.Pool) *Repository {
 		panic(fmt.Sprintf("failed to initialize artifacts query generator: %v", err))
 	}
 	return &Repository{pool: pool, artifactsQueryGen: qgen}
+}
+
+// WithTx returns a wrapper bound to the read-write transaction tx.
+func (r *Repository) WithTx(tx pgdb.DBTX) *TxRepository {
+	return &TxRepository{tx: tx}
+}
+
+// InsertArtifact inserts a new artifact within the bound read-write transaction.
+func (r *TxRepository) InsertArtifact(ctx context.Context, artifact *essmsgpb.Artifact) error {
+	if r == nil || r.tx == nil {
+		return pgdb.WrapStatusError("postgres database handle must not be nil", grpcerr.ErrFailedPrecondition, nil)
+	}
+	if artifact == nil {
+		return pgdb.WrapStatusError("artifact must not be nil", grpcerr.ErrInvalidArgument, nil)
+	}
+	toInsert := artifact
+	if artifact.GetCreateTime() == nil || artifact.GetUpdateTime() == nil {
+		now := timestamppb.New(time.Now().UTC().Truncate(time.Microsecond))
+		toInsert = proto.Clone(artifact).(*essmsgpb.Artifact)
+		toInsert.CreateTime, toInsert.UpdateTime = now, now
+	}
+	return insertArtifact(ctx, r.tx, toInsert)
+}
+
+func insertArtifact(ctx context.Context, db pgdb.DBTX, artifact *essmsgpb.Artifact) error {
+	row, err := postgresdata.ArtifactProtoToRow(artifact)
+	if err != nil {
+		return pgdb.WrapStatusError("invalid Artifact", grpcerr.ErrInvalidArgument, err)
+	}
+	if _, err := db.Exec(ctx, insertArtifactSQL.String(), row.GetInsertArgs()); err != nil {
+		logging.Error(ctx, "Failed to insert artifact", "artifact_name", artifact.GetName(), "error", err)
+		return pgdb.TranslateError(err, entityName)
+	}
+	return nil
 }
 
 // CreateArtifact creates a new artifact.
@@ -87,13 +129,8 @@ func (r *Repository) CreateArtifact(ctx context.Context, artifact *essmsgpb.Arti
 	created := proto.Clone(artifact).(*essmsgpb.Artifact)
 	created.CreateTime = now
 	created.UpdateTime = now
-	row, err := postgresdata.ArtifactProtoToRow(created)
-	if err != nil {
-		return nil, pgdb.WrapStatusError("invalid Artifact", grpcerr.ErrInvalidArgument, err)
-	}
-	if _, err := r.pool.Exec(ctx, insertArtifactSQL.String(), row.GetInsertArgs()); err != nil {
-		logging.Error(ctx, "Failed to create artifact", "error", err)
-		return nil, pgdb.TranslateError(err, entityName)
+	if err := insertArtifact(ctx, pgdb.FromPool(r.pool), created); err != nil {
+		return nil, err
 	}
 	logging.Info(ctx, "Written artifact to storage")
 	return created, nil

@@ -26,13 +26,12 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/proto"
 	componentspb "xmanager_cloud/api/protos/components/v1alpha1"
 	essmsgpb "xmanager_cloud/api/protos/experiment"
 	"xmanager_cloud/internal/experiment"
 	"xmanager_cloud/internal/experiment/experimenttest"
 	"xmanager_cloud/internal/storage"
-	"xmanager_cloud/pkg/components/store"
+	storagetest "xmanager_cloud/internal/storage/testing"
 	dbstoretest "xmanager_cloud/pkg/components/store/dbstore/testing"
 )
 
@@ -40,48 +39,30 @@ const (
 	experimentalComponentsPrefix = "uses experimental components: "
 	// seededMaxTrialBudget is the maxTrialBudget parameter of the seeded hpo component.
 	seededMaxTrialBudget = 5
+	// seededMaxParallelTrials is the maxParallelTrials parameter of the seeded hpo component.
+	seededMaxParallelTrials = 3
 )
 
-// catalogRecord returns an ENABLED record at generation 1 that has observed that generation.
-func catalogRecord(id int64, name string, componentType componentspb.ComponentType, stability componentspb.ComponentStability, deps ...string) *store.ComponentRecord {
-	return &store.ComponentRecord{
-		ComponentID:        id,
-		Name:               name,
-		Spec:               &componentspb.ComponentSpec{Type: componentType, Version: "v1.0.0", Stability: stability, Dependencies: deps},
-		State:              componentspb.ComponentState_COMPONENT_STATE_ENABLED,
-		Generation:         1,
-		ObservedGeneration: proto.Int64(1),
-		Dependencies:       deps,
-	}
-}
-
 // seedHPOCatalog writes ready EXPERIMENTAL hpo and vizier components and a ready STABLE clickhouse
-// component, on which hpo depends, through the transaction-scoped component repository. hpo limits
-// study trial budgets to seededMaxTrialBudget.
-func seedHPOCatalog(ctx context.Context, t *testing.T, st storage.Storage) {
+// component, on which hpo depends, through the transaction-scoped component repository, and returns
+// the seeded vizier component ID. hpo limits study trial budgets to seededMaxTrialBudget and
+// parallel trials to seededMaxParallelTrials.
+func seedHPOCatalog(ctx context.Context, t *testing.T, st storage.Storage) int64 {
 	t.Helper()
-	hpo := catalogRecord(103, "hpo", componentspb.ComponentType_COMPONENT_TYPE_CUSTOM_1P_COMPONENT, componentspb.ComponentStability_COMPONENT_STABILITY_EXPERIMENTAL, "clickhouse", "vizier")
-	hpo.Spec.Parameters = map[string]string{"maxTrialBudget": strconv.Itoa(seededMaxTrialBudget)}
-	recs := []*store.ComponentRecord{
-		catalogRecord(101, "clickhouse", componentspb.ComponentType_COMPONENT_TYPE_CUSTOM_3P_WRAPPER, componentspb.ComponentStability_COMPONENT_STABILITY_STABLE),
-		catalogRecord(102, "vizier", componentspb.ComponentType_COMPONENT_TYPE_CUSTOM_3P_WRAPPER, componentspb.ComponentStability_COMPONENT_STABILITY_EXPERIMENTAL),
-		hpo,
+	recs := experimenttest.OrderedHPOCatalog(map[string]string{
+		"maxTrialBudget":    strconv.Itoa(seededMaxTrialBudget),
+		"maxParallelTrials": strconv.Itoa(seededMaxParallelTrials),
+	})
+	if err := storagetest.SeedComponentCatalog(ctx, st, recs...); err != nil {
+		t.Fatalf("SeedComponentCatalog() failed: %v", err)
 	}
-	depIDs := map[string]int64{"clickhouse": 101, "vizier": 102}
 	for _, rec := range recs {
-		_, err := st.RunInSerializableTransaction(ctx, func(ctx context.Context, tx *storage.Transaction) error {
-			return tx.Components.InsertComponent(ctx, rec, depIDs)
-		})
-		if err != nil {
-			t.Fatalf("InsertComponent(%q) failed: %v", rec.Name, err)
-		}
-		_, err = st.RunInSerializableTransaction(ctx, func(ctx context.Context, tx *storage.Transaction) error {
-			return tx.Components.UpdateComponentObservation(ctx, rec, false)
-		})
-		if err != nil {
-			t.Fatalf("UpdateComponentObservation(%q) failed: %v", rec.Name, err)
+		if rec.Name == "vizier" {
+			return rec.ComponentID
 		}
 	}
+	t.Fatal(`OrderedHPOCatalog() missing "vizier" record`)
+	return 0
 }
 
 func newStudy(xid int64) *essmsgpb.Experiment {
@@ -115,7 +96,7 @@ func TestCreateExperiment_StudyPinsComponentsOnEveryBackend(t *testing.T) {
 		t.Run(backend.Name, func(t *testing.T) {
 			ctx := t.Context()
 			st, _ := backend.Open(ctx, t)
-			seedHPOCatalog(ctx, t, st)
+			vizierID := seedHPOCatalog(ctx, t, st)
 
 			const xid = 501
 			if _, err := experiment.CreateExperiment(ctx, st, newStudy(xid)); err != nil {
@@ -127,7 +108,7 @@ func TestCreateExperiment_StudyPinsComponentsOnEveryBackend(t *testing.T) {
 			// vizier stops being ready while hpo stays ENABLED: the in-transaction check rejects the
 			// study and rolls back its experiment row.
 			_, err := st.RunInSerializableTransaction(ctx, func(ctx context.Context, tx *storage.Transaction) error {
-				return tx.Components.UpdateComponentState(ctx, 102, componentspb.ComponentState_COMPONENT_STATE_PENDING_RECONCILIATION, nil)
+				return tx.Components.UpdateComponentState(ctx, vizierID, componentspb.ComponentState_COMPONENT_STATE_PENDING_RECONCILIATION, nil)
 			})
 			if err != nil {
 				t.Fatalf("UpdateComponentState(vizier) failed: %v", err)
@@ -187,16 +168,23 @@ func assertExperimentalWarning(ctx context.Context, t *testing.T, st storage.Sto
 	}
 }
 
-func TestCreateExperiment_StudyTrialBudgetIsClampedOnEveryBackend(t *testing.T) {
-	const clampWarning = "max_trial_budget 10 exceeds the hpo component limit; clamped to 5"
+func TestCreateExperiment_StudyLimitsAreClampedOnEveryBackend(t *testing.T) {
+	const (
+		budgetWarning   = "max_trial_budget 10 exceeds the hpo component limit; clamped to 5"
+		parallelWarning = "max_parallel_trials 6 exceeds the hpo component limit; clamped to 3"
+		bothWarnings    = budgetWarning + "; " + parallelWarning
+	)
 	for _, backend := range dbstoretest.Backends() {
 		t.Run(backend.Name, func(t *testing.T) {
 			ctx := t.Context()
 			st, _ := backend.Open(ctx, t)
 			seedHPOCatalog(ctx, t, st)
+
 			const xid = 601
 			study := newStudy(xid)
-			study.TypeConfig = &essmsgpb.Experiment_StudyConfig{StudyConfig: experimenttest.StudyConfig()} // max_trial_budget 10.
+			cfg := experimenttest.StudyConfig() // max_trial_budget 10, max_parallel_trials 2.
+			cfg.MaxParallelTrials = 6
+			study.TypeConfig = &essmsgpb.Experiment_StudyConfig{StudyConfig: cfg}
 			if _, err := experiment.CreateExperiment(ctx, st, study); err != nil {
 				t.Fatalf("CreateExperiment(STUDY) failed: %v", err)
 			}
@@ -208,19 +196,41 @@ func TestCreateExperiment_StudyTrialBudgetIsClampedOnEveryBackend(t *testing.T) 
 			if budget := got.GetStudyConfig().GetMaxTrialBudget(); budget != seededMaxTrialBudget {
 				t.Errorf("stored max_trial_budget = %d, want %d", budget, seededMaxTrialBudget)
 			}
-			msg := got.GetStatus().GetStructuredStatusMessage()
-			if msg.GetSeverity() != essmsgpb.StructuredMessage_WARNING || msg.GetUserFacingText() != clampWarning {
-				t.Errorf("stored status message = %v, want WARNING %q", msg, clampWarning)
+			if parallel := got.GetStudyConfig().GetMaxParallelTrials(); parallel != seededMaxParallelTrials {
+				t.Errorf("stored max_parallel_trials = %d, want %d", parallel, seededMaxParallelTrials)
 			}
-			assertRecordedStatusMessages(ctx, t, st, xid, []string{clampWarning})
+			msg := got.GetStatus().GetStructuredStatusMessage()
+			if msg.GetSeverity() != essmsgpb.StructuredMessage_WARNING || msg.GetUserFacingText() != bothWarnings {
+				t.Errorf("stored status message = %v, want WARNING %q", msg, bothWarnings)
+			}
+			assertRecordedStatusMessages(ctx, t, st, xid, []string{bothWarnings})
 
-			// The read-time experimental components warning is merged into the stored warning.
+			// The read-time experimental components warning is merged into the stored warnings.
 			if err := experiment.NewDriftEvaluator(st).Evaluate(ctx, xid, got.GetStatus()); err != nil {
 				t.Fatalf("Evaluate(%d) failed: %v", xid, err)
 			}
 			text := got.GetStatus().GetStructuredStatusMessage().GetUserFacingText()
-			if strings.Count(text, clampWarning) != 1 || strings.Count(text, experimentalComponentsPrefix) != 1 {
-				t.Errorf("merged status message %q, want the clamp and experimental components warnings once each", text)
+			if strings.Count(text, budgetWarning) != 1 || strings.Count(text, parallelWarning) != 1 || strings.Count(text, experimentalComponentsPrefix) != 1 {
+				t.Errorf("merged status message %q, want each clamp warning and the experimental components warning once", text)
+			}
+
+			// max_parallel_trials > max_trial_budget remains accepted when each is within its own limit.
+			const xidExceedsBudget = 602
+			study2 := newStudy(xidExceedsBudget)
+			cfg2 := experimenttest.StudyConfig()
+			cfg2.MaxTrialBudget = 2
+			cfg2.MaxParallelTrials = seededMaxParallelTrials
+			study2.TypeConfig = &essmsgpb.Experiment_StudyConfig{StudyConfig: cfg2}
+			if _, err := experiment.CreateExperiment(ctx, st, study2); err != nil {
+				t.Fatalf("CreateExperiment(STUDY max_parallel_trials > max_trial_budget) failed: %v", err)
+			}
+			got2, err := st.FetchExperiment(ctx, xidExceedsBudget)
+			if err != nil {
+				t.Fatalf("FetchExperiment(%d) failed: %v", xidExceedsBudget, err)
+			}
+			if got2.GetStudyConfig().GetMaxTrialBudget() != 2 || got2.GetStudyConfig().GetMaxParallelTrials() != seededMaxParallelTrials {
+				t.Errorf("stored study limits = (%d, %d), want (2, %d)",
+					got2.GetStudyConfig().GetMaxTrialBudget(), got2.GetStudyConfig().GetMaxParallelTrials(), seededMaxParallelTrials)
 			}
 		})
 	}

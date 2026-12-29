@@ -1,0 +1,285 @@
+<!--
+ Copyright 2026 Google LLC
+
+ Licensed under the Apache License, Version 2.0 (the "License");
+ you may not use this file except in compliance with the License.
+ You may obtain a copy of the License at
+
+     http://www.apache.org/licenses/LICENSE-2.0
+
+ Unless required by applicable law or agreed to in writing, software
+ distributed under the License is distributed on an "AS IS" BASIS,
+ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ See the License for the specific language governing permissions and
+ limitations under the License.
+-->
+<div class="availability-container">
+  @if (errorMessage(); as error) {
+    <xmc-error-banner [message]="error" (retry)="loadAvailability()" />
+  }
+
+  @if (rows().length > 0) {
+    <div class="availability-content" data-testid="availability-content">
+      <div class="accelerator-cards-grid" data-testid="availability-kpi-cards">
+        @for (card of acceleratorCards(); track card.resourceType) {
+          <button
+            type="button"
+            data-testid="accelerator-card"
+            [class]="'kpi-card ' + card.cardAccentClass"
+            [class.selected]="selectedAccelerator() === card.resourceType"
+            [attr.aria-pressed]="selectedAccelerator() === card.resourceType"
+            (click)="toggleAcceleratorFilter(card.resourceType)"
+          >
+            <span class="kpi-card-header">
+              <span class="kpi-title" data-testid="card-title" [title]="card.resourceType">{{
+                card.cardHeader
+              }}</span>
+              <span
+                data-testid="kpi-free"
+                [class]="'kpi-free-badge ' + card.freeBadgeClass"
+                [title]="card.freeTooltip"
+                >{{ card.freeCapacity | compactNumber }} Free</span
+              >
+            </span>
+            <span class="kpi-hero">
+              <span
+                class="kpi-hero-primary"
+                data-testid="kpi-allocated"
+                [title]="card.allocated + ' Allocated'"
+                >{{ card.allocated | compactNumber }} Allocated</span
+              >
+              <span
+                class="kpi-hero-secondary"
+                data-testid="kpi-total"
+                [title]="card.totalCapacity + ' Total Nominal'"
+                >/ {{ card.totalCapacity | compactNumber }} Nominal{{
+                  card.totalCapacity > 0 && card.freeCapacity <= 0 ? ' (100% full)' : ''
+                }}</span
+              >
+            </span>
+            <span class="kpi-subtitle" data-testid="kpi-subtitle">
+              <span data-testid="card-queues"
+                >{{ card.queueCount }} {{ card.queueCount === 1 ? 'queue' : 'queues' }}</span
+              >
+              <span
+                class="kpi-squeezed-note"
+                data-testid="card-squeezed-note"
+                matTooltipClass="rod-term-tooltip"
+                [hidden]="!card.squeezedLabel"
+                [matTooltip]="card.freeTooltip"
+              >
+                <mat-icon class="kpi-squeezed-icon" aria-hidden="true">warning</mat-icon>
+                {{ card.squeezedLabel }}
+              </span>
+            </span>
+          </button>
+        }
+      </div>
+
+      <div class="table-toolbar" data-testid="availability-toolbar">
+        <h2 class="availability-title">Cluster Accelerator &amp; Quota Inventory</h2>
+        <div class="toolbar-controls">
+          <div class="filter-search">
+            <mat-icon class="filter-search-icon" aria-hidden="true">search</mat-icon>
+            <input
+              #filterInput
+              class="filter-input"
+              type="search"
+              placeholder="Filter by accelerator or queue..."
+              aria-label="Filter by accelerator or queue"
+              data-testid="availability-filter-input"
+              [value]="filterQuery()"
+              (input)="filterQuery.set(filterInput.value)"
+            />
+          </div>
+          <span class="last-updated" data-testid="availability-last-updated">{{
+            lastUpdatedText()
+          }}</span>
+          <button
+            class="refresh-btn"
+            mat-stroked-button
+            type="button"
+            data-testid="availability-refresh-btn"
+            [disabled]="loading()"
+            (click)="loadAvailability()"
+          >
+            <mat-icon aria-hidden="true">refresh</mat-icon>
+            Refresh
+          </button>
+        </div>
+      </div>
+
+      @if (selectedAcceleratorLabel(); as activeFilterLabel) {
+        <div class="active-filter-bar" data-testid="active-accelerator-filter">
+          <span class="active-filter-label">
+            Filtered by <strong>{{ activeFilterLabel }}</strong>
+          </span>
+          <button
+            mat-stroked-button
+            type="button"
+            data-testid="clear-accelerator-filter-btn"
+            (click)="selectedAccelerator.set(null)"
+          >
+            <mat-icon aria-hidden="true">close</mat-icon>
+            Clear filter
+          </button>
+        </div>
+      }
+
+      <div class="table-wrapper">
+        <table class="availability-table" data-testid="availability-table">
+          <thead>
+            <tr>
+              @for (col of columnHeaders(); track col.key) {
+                <th [attr.aria-sort]="col.ariaSort">
+                  <span class="th-content">
+                    <button
+                      class="sort-header-btn"
+                      type="button"
+                      [attr.data-testid]="'sort-col-' + col.key"
+                      (click)="toggleSort(col.key)"
+                    >
+                      <span>{{ col.label }}</span>
+                      <mat-icon
+                        class="sort-icon"
+                        aria-hidden="true"
+                        [class.sort-icon-active]="col.isActive"
+                        >{{ col.sortIcon }}</mat-icon
+                      >
+                    </button>
+                    @if (col.tooltip) {
+                      <button
+                        class="tip-trigger-btn"
+                        type="button"
+                        matTooltipClass="rod-term-tooltip"
+                        [attr.aria-label]="'About ' + col.label"
+                        [matTooltip]="col.tooltip"
+                      >
+                        <mat-icon class="tip-icon" aria-hidden="true">help_outline</mat-icon>
+                      </button>
+                    }
+                  </span>
+                </th>
+              }
+              <th class="actions-col">Actions</th>
+            </tr>
+          </thead>
+          <tbody>
+            @for (
+              row of displayedRows();
+              track row.resourceType + '|' + row.queueName + '|' + $index
+            ) {
+              <tr data-testid="availability-row">
+                <td>
+                  <div class="accel-cell">
+                    <span class="accel-name">{{ row.displayTitle }}</span>
+                    <span class="accel-raw mono">{{ row.displaySubtitle }}</span>
+                  </div>
+                </td>
+                <td>
+                  <span class="queue-name">{{ row.queueName }}</span>
+                </td>
+                <td class="num-col" [attr.title]="row.allocated | number">
+                  <div class="allocated-cell">
+                    <span class="allocated-value"
+                      >{{ row.allocated | compactNumber }} allocated</span
+                    >
+                    <div class="allocated-bar-track" aria-hidden="true">
+                      <div class="allocated-bar-fill" [style.width.%]="row.allocatedPercent"></div>
+                    </div>
+                  </div>
+                </td>
+                <td
+                  class="num-col"
+                  [class.free-cell-available]="row.freeCapacity > 0"
+                  [class.free-cell-empty]="row.freeCapacity <= 0"
+                  [attr.title]="row.freeCapacity | number"
+                >
+                  {{ row.freeCapacity | compactNumber }}
+                </td>
+                <td class="num-col total-cell" [attr.title]="row.totalCapacity | number">
+                  {{ row.totalCapacity | compactNumber }}
+                </td>
+                <td
+                  class="num-col"
+                  [attr.title]="
+                    row.headroomTooltip ? null : (row.freeCapacityWithBorrowing | number)
+                  "
+                >
+                  <xmc-rod-availability-headroom-cell [headroom]="row" />
+                </td>
+                <td class="actions-col">
+                  <button
+                    class="view-queue-link"
+                    type="button"
+                    data-testid="view-queue-jobs-btn"
+                    [hidden]="row.queueName === '—'"
+                    [attr.aria-label]="'View jobs and users for ' + row.queueName"
+                    (click)="
+                      selectQueue.emit({
+                        queueName: row.queueName,
+                        resourceType: row.resourceType,
+                      })
+                    "
+                  >
+                    {{ row.queueName !== '—' ? 'View jobs & users →' : '' }}
+                  </button>
+                </td>
+              </tr>
+            } @empty {
+              <tr>
+                <td [attr.colspan]="columnHeaders().length + 1">
+                  <div class="state-message filtered-empty" data-testid="availability-no-matches">
+                    <span>No queues match the current filters.</span>
+                    <button
+                      mat-stroked-button
+                      type="button"
+                      data-testid="availability-reset-filters-btn"
+                      (click)="resetFilters()"
+                    >
+                      Reset filters
+                    </button>
+                  </div>
+                </td>
+              </tr>
+            }
+          </tbody>
+        </table>
+      </div>
+    </div>
+  } @else if (loading()) {
+    <div class="availability-header">
+      <button
+        class="refresh-btn"
+        mat-stroked-button
+        type="button"
+        data-testid="availability-refresh-btn"
+        [disabled]="loading()"
+        (click)="loadAvailability()"
+      >
+        <mat-icon aria-hidden="true">refresh</mat-icon>
+        Refresh
+      </button>
+    </div>
+    <div class="state-message" data-testid="availability-loading">
+      Loading accelerator quota and availability...
+    </div>
+  } @else if (!errorMessage()) {
+    <div class="availability-header">
+      <button
+        class="refresh-btn"
+        mat-stroked-button
+        type="button"
+        data-testid="availability-refresh-btn"
+        [disabled]="loading()"
+        (click)="loadAvailability()"
+      >
+        <mat-icon aria-hidden="true">refresh</mat-icon>
+        Refresh
+      </button>
+    </div>
+    <div class="state-message" data-testid="availability-empty">
+      No accelerator resources found across ClusterQueues.
+    </div>
+  }
+</div>

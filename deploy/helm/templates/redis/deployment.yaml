@@ -1,0 +1,194 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+{{- if eq (include "xmanager-cloud.redisInClusterEnabled" .) "true" }}
+{{- include "xmanager-cloud.validateRedisInCluster" . }}
+{{- $redis := ternary .Values.redis (dict) (kindIs "map" .Values.redis) }}
+{{- $inCluster := ternary $redis.inCluster (dict) (and (hasKey $redis "inCluster") (kindIs "map" $redis.inCluster)) }}
+{{- $resources := ternary $inCluster.resources (dict) (and (hasKey $inCluster "resources") (kindIs "map" $inCluster.resources)) }}
+{{- $requests := ternary $resources.requests (dict) (and (hasKey $resources "requests") (kindIs "map" $resources.requests)) }}
+{{- $limits := ternary $resources.limits (dict) (and (hasKey $resources "limits") (kindIs "map" $resources.limits)) }}
+{{- $image := $inCluster.image | default "redis:6.2.24-alpine@sha256:3f9c6e23ed6bea3b41d0ef709fc164c1a0b7c00d5a21a60e0e9c33ada5496881" }}
+{{- $maxmemory := $inCluster.maxmemory | default "384mb" }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: redis
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app: redis
+    app.kubernetes.io/name: redis
+    app.kubernetes.io/part-of: xmanager-cloud
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: redis
+  template:
+    metadata:
+      {{- with (include "xmanager-cloud.redisSecretChecksumAnnotation" .) }}
+      annotations:
+        {{ . }}
+      {{- end }}
+      labels:
+        app: redis
+        app.kubernetes.io/name: redis
+        app.kubernetes.io/part-of: xmanager-cloud
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+      - name: init-redis-config
+        image: {{ $image | quote }}
+        imagePullPolicy: IfNotPresent
+        command:
+        - sh
+        - -ec
+        - |
+          if [ -z "${REDIS_PASSWORD:-}" ]; then
+            echo "REDIS_PASSWORD must not be empty" >&2
+            exit 1
+          fi
+          stripped_pw=$(printf '%s' "$REDIS_PASSWORD" | LC_ALL=C tr -d '\000-\037\177')
+          if [ "$stripped_pw" != "$REDIS_PASSWORD" ]; then
+            echo "REDIS_PASSWORD must not contain control characters" >&2
+            exit 1
+          fi
+          escaped_pw=$(printf '%s\n' "$REDIS_PASSWORD" | sed 's/\\/\\\\/g; s/"/\\"/g')
+          umask 077
+          printf 'requirepass "%s"\n' "$escaped_pw" > /run/redis/redis.conf
+          cat <<'EOF' >> /run/redis/redis.conf
+          maxmemory {{ $maxmemory }}
+          maxmemory-policy noeviction
+          save ""
+          appendonly no
+          rename-command FLUSHALL ""
+          rename-command FLUSHDB ""
+          rename-command CONFIG ""
+          rename-command SHUTDOWN ""
+          rename-command DEBUG ""
+          rename-command SLAVEOF ""
+          rename-command REPLICAOF ""
+          rename-command SAVE ""
+          rename-command BGSAVE ""
+          rename-command BGREWRITEAOF ""
+          rename-command MODULE ""
+          rename-command ACL ""
+          EOF
+          chmod 0400 /run/redis/redis.conf
+        env:
+        - name: REDIS_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: redis-secret
+              key: redis-password
+        securityContext:
+          allowPrivilegeEscalation: false
+          privileged: false
+          readOnlyRootFilesystem: true
+          runAsNonRoot: true
+          runAsUser: 999
+          runAsGroup: 999
+          capabilities:
+            drop:
+            - ALL
+        resources:
+          requests:
+            cpu: "50m"
+            memory: "32Mi"
+          limits:
+            cpu: "100m"
+            memory: "64Mi"
+        volumeMounts:
+        - name: redis-config
+          mountPath: /run/redis
+      containers:
+      - name: redis
+        image: {{ $image | quote }}
+        imagePullPolicy: IfNotPresent
+        command:
+        - redis-server
+        - /run/redis/redis.conf
+        env:
+        - name: REDIS_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: redis-secret
+              key: redis-password
+        ports:
+        - name: redis
+          containerPort: 6379
+        securityContext:
+          allowPrivilegeEscalation: false
+          privileged: false
+          readOnlyRootFilesystem: true
+          runAsNonRoot: true
+          runAsUser: 999
+          runAsGroup: 999
+          capabilities:
+            drop:
+            - ALL
+        resources:
+          requests:
+            cpu: {{ $requests.cpu | default "100m" | quote }}
+            memory: {{ $requests.memory | default "128Mi" | quote }}
+          limits:
+            cpu: {{ $limits.cpu | default "500m" | quote }}
+            memory: {{ $limits.memory | default "512Mi" | quote }}
+        readinessProbe:
+          exec:
+            command:
+            - sh
+            - -c
+            - REDISCLI_AUTH="$REDIS_PASSWORD" exec redis-cli ping
+          initialDelaySeconds: 5
+          periodSeconds: 5
+          timeoutSeconds: 3
+        livenessProbe:
+          exec:
+            command:
+            - sh
+            - -c
+            - REDISCLI_AUTH="$REDIS_PASSWORD" exec redis-cli ping
+          initialDelaySeconds: 10
+          periodSeconds: 10
+          timeoutSeconds: 5
+        volumeMounts:
+        - name: redis-config
+          mountPath: /run/redis
+          readOnly: true
+        - name: data
+          mountPath: /data
+        - name: tmp
+          mountPath: /tmp
+      volumes:
+      - name: redis-config
+        emptyDir:
+          medium: Memory
+          sizeLimit: 1Mi
+      - name: data
+        emptyDir:
+          sizeLimit: 64Mi
+      - name: tmp
+        emptyDir:
+          sizeLimit: 64Mi
+{{- end }}

@@ -152,6 +152,16 @@ type ExperimentStore interface {
 	// original and updated experiments, so that the caller can choose whether to perform
 	// additional actions based on the original experiment state.
 	UpdateExperiment(ctx context.Context, update *ExperimentUpdate) (UpdatedExperiments, error)
+
+	// RecordStudyReconcileHeartbeat monotonically advances LastReconcileTime for the given
+	// experiment without modifying UpdateTime or Status. It returns NotFound if the experiment
+	// does not exist.
+	RecordStudyReconcileHeartbeat(ctx context.Context, xid int64, reconcileTime time.Time) error
+
+	// ListStaleStudies returns up to pageSize XIDs of STUDY experiments that are ACTIVE or have
+	// study_finalization_pending = true and whose COALESCE(LastReconcileTime, CreateTime) is
+	// strictly before cutoff, along with an opaque nextPageToken for deterministic pagination.
+	ListStaleStudies(ctx context.Context, cutoff time.Time, pageSize int, pageToken string) ([]int64, string, error)
 }
 
 // UpdatedExperiments contains the original and updated experiment protos.
@@ -525,6 +535,9 @@ type WorkUnitTxRepository interface {
 	FetchNextWorkUnitID(ctx context.Context, xid int64) (int64, error)
 	// InsertWorkUnit inserts a new work unit and its initial execution within the transaction.
 	InsertWorkUnit(ctx context.Context, wu *essmsgpb.WorkUnit) error
+	// InsertWorkUnits inserts new work units of one experiment and their initial executions within
+	// the transaction, in a single write.
+	InsertWorkUnits(ctx context.Context, wus []*essmsgpb.WorkUnit) error
 	// FetchWorkUnit retrieves a work unit by its unique ID within the transaction.
 	FetchWorkUnit(ctx context.Context, xid, wid int64) (*essmsgpb.WorkUnit, error)
 	// FetchUpdatingWorkUnits retrieves a batch of work units for update by their unique IDs within the transaction.
@@ -569,11 +582,43 @@ type StatusHistoryTxRepository interface {
 	SaveWorkUnitStatusHistory(ctx context.Context, xid, wid int64, eid *int64, queueName string, prevState, newState *essmsgpb.WorkUnitStatus_WorkUnitState, resources map[string]int64, timestamp time.Time) error
 }
 
+// ArtifactTxRepository defines insert-only artifact operations scoped to a read-write transaction.
+type ArtifactTxRepository interface {
+	// InsertArtifact inserts a new artifact within the transaction.
+	InsertArtifact(ctx context.Context, artifact *essmsgpb.Artifact) error
+}
+
+// ChartTxRepository defines insert-only chart operations scoped to a read-write transaction.
+type ChartTxRepository interface {
+	// InsertChart inserts a new chart and its plot specifications within the transaction. A
+	// duplicate chart ID fails with grpcerr.ErrAlreadyExists without overwriting the existing chart.
+	InsertChart(ctx context.Context, chart *dpb.Chart) error
+}
+
+// WorkUnitOperationInput identifies a work unit and the metadata for a new operation to create on it.
+type WorkUnitOperationInput struct {
+	XID      int64
+	WID      int64
+	Metadata *essmsgpb.OperationMetadata
+}
+
+// OperationTxRepository defines operation writes scoped to a read-write transaction.
+type OperationTxRepository interface {
+	// AddWorkUnitOperation inserts a new pending operation for a work unit within the transaction.
+	AddWorkUnitOperation(ctx context.Context, xid int64, wid int64, operationMetadata *essmsgpb.OperationMetadata) (*longrunningpb.Operation, error)
+	// AddWorkUnitOperations inserts new pending operations for work units within the transaction in
+	// a single write, returning the created operations in the order of inputs.
+	AddWorkUnitOperations(ctx context.Context, inputs []WorkUnitOperationInput) ([]*longrunningpb.Operation, error)
+}
+
 // Transaction holds the domain repositories scoped to a single read-write transaction.
 type Transaction struct {
 	WorkUnits      WorkUnitTxRepository
 	Experiments    ExperimentTxRepository
+	Artifacts      ArtifactTxRepository
+	Charts         ChartTxRepository
 	XIDs           XidTxRepository
+	Operations     OperationTxRepository
 	StatusMessages StatusMessageTxRepository
 	StatusHistory  StatusHistoryTxRepository
 	PauseState     PauseStateTxRepository

@@ -24,6 +24,9 @@ const BASE_MANAGEMENT_CLUSTER = {
   clusterName: 'mgmt-cluster',
 };
 
+const DEBUG_WORK_UNIT_URL_TEMPLATE =
+  'http://logs.com/query;xid=${XID};wid=${WID};startTime=${CREATED}?project=${MGMT_PROJECT}';
+
 function createWorkUnitWithMetadata(overrides: Partial<ExecutionMetadata>): WorkUnit {
   return {
     name: 'experiments/1/workUnits/1',
@@ -123,11 +126,17 @@ describe('UrlProcessor', () => {
         location: 'us-east1',
         clusterName: 'worker-cluster',
       },
+      multiKueueClusterName: 'worker-mkc',
     });
     const urls: Url[] = [
       {
-        url: 'http://gke.com/${PROJECT}/${LOCATION}/${CLUSTER}/${NAMESPACE}/${RESOURCE_NAME}',
+        url: 'http://gke.com/${PROJECT}/${LOCATION}/${CLUSTER}/${NAMESPACE}/${RESOURCE_NAME}?project=${PROJECT}',
         displayName: 'GKE Dashboard',
+        priority: 1,
+      },
+      {
+        url: 'http://logs.com/query;location=${LOCATION};namespace=${NAMESPACE};cluster=${CLUSTER};jobset=${RESOURCE_NAME}?project=${PROJECT}',
+        displayName: 'Cloud Logs',
         priority: 1,
       },
       {
@@ -137,13 +146,65 @@ describe('UrlProcessor', () => {
       },
     ];
     const processedUrls = processUrls(urls, workUnit);
-    expect(processedUrls.length).toBe(2);
+    expect(processedUrls.length).toBe(3);
     expect(processedUrls[0].processedUrl).toBe(
-      'http://gke.com/worker-project/us-east1/worker-cluster/test-namespace/test-resource',
+      'http://gke.com/worker-project/us-east1/worker-cluster/test-namespace/test-resource?project=worker-project',
     );
     expect(processedUrls[0].disableReason).toBeUndefined();
-    expect(processedUrls[1].processedUrl).toBe('http://logs.com/1/1?project=mgmt-project');
+    expect(processedUrls[1].processedUrl).toBe(
+      'http://logs.com/query;location=us-east1;namespace=test-namespace;cluster=worker-cluster;jobset=test-resource?project=worker-project',
+    );
     expect(processedUrls[1].disableReason).toBeUndefined();
+    expect(processedUrls[2].processedUrl).toBe('http://logs.com/1/1?project=mgmt-project');
+    expect(processedUrls[2].disableReason).toBeUndefined();
+  });
+
+  it('should fall back CLUSTER to multiKueueClusterName when executingCluster.clusterName is omitted', () => {
+    const workUnit = createWorkUnitWithMetadata({
+      executingCluster: {
+        project: 'worker-project',
+        location: 'us-east1',
+      },
+      multiKueueClusterName: 'worker-multikueue-cluster',
+    });
+    const urls: Url[] = [
+      {
+        url: 'http://gke.com/${PROJECT}/${LOCATION}/${CLUSTER}/${NAMESPACE}/${RESOURCE_NAME}?project=${PROJECT}',
+        displayName: 'GKE Dashboard',
+        priority: 1,
+      },
+      {
+        url: 'http://logs.com/query;location=${LOCATION};namespace=${NAMESPACE};cluster=${CLUSTER};jobset=${RESOURCE_NAME}?project=${PROJECT}',
+        displayName: 'Cloud Logs',
+        priority: 2,
+      },
+    ];
+    const processedUrls = processUrls(urls, workUnit);
+    expect(processedUrls.length).toBe(2);
+    expect(processedUrls[0].processedUrl).toBe(
+      'http://gke.com/worker-project/us-east1/worker-multikueue-cluster/test-namespace/test-resource?project=worker-project',
+    );
+    expect(processedUrls[0].disableReason).toBeUndefined();
+    expect(processedUrls[1].processedUrl).toBe(
+      'http://logs.com/query;location=us-east1;namespace=test-namespace;cluster=worker-multikueue-cluster;jobset=test-resource?project=worker-project',
+    );
+    expect(processedUrls[1].disableReason).toBeUndefined();
+  });
+
+  it('should disable executingCluster urls when only multiKueueClusterName is set', () => {
+    const workUnit = createWorkUnitWithMetadata({
+      multiKueueClusterName: 'worker-multikueue-cluster',
+    });
+    const urls: Url[] = [
+      {
+        url: 'http://gke.com/${PROJECT}/${LOCATION}/${CLUSTER}/${NAMESPACE}/${RESOURCE_NAME}',
+        displayName: 'GKE Dashboard',
+        priority: 1,
+      },
+    ];
+    const processedUrls = processUrls(urls, workUnit);
+    expect(processedUrls[0].processedUrl).toBeUndefined();
+    expect(processedUrls[0].disableReason).toBe('Unavailable: no executing cluster assigned');
   });
 
   it('should disable executingCluster urls when executingCluster is missing while resolving MGMT_PROJECT', () => {
@@ -202,6 +263,67 @@ describe('UrlProcessor', () => {
     expect(processedUrls[0].processedUrl).toBeUndefined();
     expect(processedUrls[0].disableReason).toBe('Unavailable: no executing cluster assigned');
     expect(processedUrls[0].displayName).toBe('Test URL');
+  });
+
+  it.each<{ name: string; metadataOverrides: Partial<ExecutionMetadata> }>([
+    {
+      name: 'only multiKueueClusterName is set',
+      metadataOverrides: { multiKueueClusterName: 'worker-multikueue-cluster' },
+    },
+    {
+      name: 'executingCluster is partially populated without clusterName',
+      metadataOverrides: {
+        executingCluster: {
+          project: 'worker-project',
+          location: 'us-east1',
+        },
+      },
+    },
+  ])(
+    'should retain Debug Work Unit fallback while disabling executingCluster urls when $name',
+    ({ metadataOverrides }) => {
+      const workUnit = createWorkUnitWithMetadata(metadataOverrides);
+      const urls: Url[] = [
+        {
+          url: 'http://gke.com/${PROJECT}/${LOCATION}/${CLUSTER}/${NAMESPACE}/${RESOURCE_NAME}',
+          displayName: 'GKE Dashboard',
+          priority: 1,
+        },
+        {
+          url: DEBUG_WORK_UNIT_URL_TEMPLATE,
+          displayName: 'Debug Work Unit',
+          priority: 2,
+        },
+      ];
+      const byName = new Map(processUrls(urls, workUnit).map((u) => [u.displayName, u]));
+      const gkeDashboard = byName.get('GKE Dashboard');
+      const debugWorkUnit = byName.get('Debug Work Unit');
+
+      expect(gkeDashboard?.processedUrl).toBeUndefined();
+      expect(gkeDashboard?.disableReason).toBe('Unavailable: no executing cluster assigned');
+      expect(debugWorkUnit?.processedUrl).toBe(
+        'http://logs.com/query;xid=1;wid=1;startTime=2026-06-08T00:00:00Z?project=mgmt-project',
+      );
+      expect(debugWorkUnit?.disableReason).toBeUndefined();
+    },
+  );
+
+  it('should report missing metadata rather than missing executing cluster when execution metadata is absent', () => {
+    const workUnitWithoutMetadata: WorkUnit = {
+      ...WORK_UNIT_2,
+      createTime: '2026-06-08T00:00:00Z',
+    };
+    const urls: Url[] = [
+      {
+        url: DEBUG_WORK_UNIT_URL_TEMPLATE,
+        displayName: 'Debug Work Unit',
+        priority: 1,
+      },
+    ];
+    const processedUrls = processUrls(urls, workUnitWithoutMetadata);
+    expect(processedUrls.length).toBe(1);
+    expect(processedUrls[0].processedUrl).toBeUndefined();
+    expect(processedUrls[0].disableReason).toBe('Unavailable: required metadata is missing');
   });
 
   it('should default to link icon if no icon is provided', () => {

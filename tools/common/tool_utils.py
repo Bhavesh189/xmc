@@ -24,10 +24,12 @@ import subprocess
 import sys
 import tempfile
 import traceback
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NoReturn, TextIO
+
+from tools.versioning.semver import parse_semver
 
 DEFAULT_BACKEND = "spanner"
 _LOGGER = logging.getLogger(__name__)
@@ -52,7 +54,6 @@ class DeploymentConfig:
     image_tag: str
     namespace: str = "xmc"
     domain_name: str | None = None
-    log_monitor_deployment_enabled: bool = True
     database_backend: str = DEFAULT_BACKEND
     profile_values: str | None = None
     # None keeps the installed xmc-profile release's profile (DEFAULT_COMPONENT_PROFILE on a fresh install).
@@ -216,7 +217,7 @@ CONFIG_VALIDATION_SCHEMAS = {
     "environment": r"^[a-zA-Z0-9_-]+$",
     "region": r"^[a-z0-9-]+$",
     "domain_name": r"^[a-zA-Z0-9.-]+$",
-    "image_registry": r"^[a-zA-Z0-9./:-]+$",
+    "image_registry": r"^[a-z0-9-]+-docker\.pkg\.dev/[^/]+/[^/]+(/.*)?$",
     "image_tag": r"^[a-zA-Z0-9_.-]+$",
 }
 
@@ -231,7 +232,6 @@ ENV_VAR_MAPPING = {
     "IMAGE_REGISTRY": "image_registry",  # Primary, processed second (wins)
     "BUILD_TAG": "image_tag",
     "XMC_BASE_DOMAIN": "domain_name",
-    "LOG_MONITOR_DEPLOYMENT_ENABLED": "log_monitor_deployment_enabled",
     "DB_BACKEND": "database_backend",
 }
 
@@ -260,9 +260,70 @@ DISABLED_COMPONENTS_FLAG_ERROR = (
 )
 
 
+_TRUTHY_STRINGS: frozenset[str] = frozenset({"true", "1", "yes", "y", "t", "on"})
+_FALSY_STRINGS: frozenset[str] = frozenset({"false", "0", "no", "n", "f", "off"})
+
+
 def parse_bool_flag(val: Any) -> bool:
     """Parses a boolean configuration flag from a boolean or string."""
     return val.strip().lower() in ("true", "1", "yes") if isinstance(val, str) else bool(val)
+
+
+def parse_optional_bool(val: Any) -> bool | None:
+    """Parses a boolean value; returns True/False if recognized, else None."""
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(val)
+    if isinstance(val, str):
+        normalized = val.strip().lower()
+        if normalized in _TRUTHY_STRINGS:
+            return True
+        if normalized in _FALSY_STRINGS:
+            return False
+    return None
+
+
+def clean_str(val: Any) -> str | None:
+    """Returns stripped string if val is non-empty, else None."""
+    if val is None:
+        return None
+    stripped = str(val).strip()
+    return stripped or None
+
+
+def resolve_bool_option(*values: Any, default: bool = False) -> bool:
+    """Resolves the first recognized boolean value in precedence order, or default."""
+    for val in values:
+        parsed = parse_optional_bool(val)
+        if parsed is not None:
+            return parsed
+    return default
+
+
+def resolve_str_option(*values: Any, default: str = "") -> str:
+    """Resolves the first non-empty string value in precedence order, or default."""
+    for val in values:
+        cleaned = clean_str(val)
+        if cleaned is not None:
+            return cleaned
+    return default
+
+
+def kube_context_for_cluster(cluster_name: str) -> str:
+    """Returns the standard kubectl context name for a KinD cluster."""
+    return f"kind-{cluster_name}"
+
+
+def captured_text(stream: str | bytes | None) -> str:
+    """Returns captured subprocess output as UTF-8 text.
+
+    ``subprocess.TimeoutExpired`` carries bytes even for text-mode commands, and output
+    that was not captured is None.
+    """
+    if isinstance(stream, bytes):
+        return stream.decode("utf-8", errors="replace")
+    return stream or ""
 
 
 # Deployment YAML keys retired in XMC 1.0.0. The Cluster Toolkit blueprint no longer maps them, and
@@ -326,6 +387,25 @@ def positive_int_arg(value: str) -> int:
     if parsed is None:
         raise argparse.ArgumentTypeError(f"must be an integer >= 1, got {value!r}")
     return parsed
+
+
+def schema_version_label(db_type: str) -> str:
+    """Returns the canonical OCI image label key recording expected DB schema version."""
+    if db_type not in ("ess", "xid"):
+        raise ValueError(f"Unsupported schema database type {db_type!r}; expected 'ess' or 'xid'.")
+    return f"xmc.google.com/{db_type}-schema-version"
+
+
+def extract_migration_version(migration_files: Sequence[str | Path] | None) -> int:
+    """Extracts the highest numeric migration version prefix from SQL file paths."""
+    if not migration_files:
+        return 0
+    versions = (
+        int(prefix)
+        for path in migration_files
+        if (prefix := Path(path).name.partition("_")[0]).isdigit()
+    )
+    return max(versions, default=0)
 
 
 def _parse_yaml_vars_line_fallback(content: str) -> dict[str, Any]:
@@ -430,9 +510,6 @@ def load_and_validate_config(
         image_tag=config["image_tag"],
         domain_name=config.get("domain_name"),
         namespace=config.get("namespace", "xmc"),
-        log_monitor_deployment_enabled=parse_bool_flag(
-            config.get("log_monitor_deployment_enabled", True)
-        ),
         database_backend=_resolve_database_backend(config.get("database_backend", DEFAULT_BACKEND)),
     )
 
@@ -549,7 +626,7 @@ def _command_error(cmd: list[str], error: Exception, instruction: str) -> Handle
     if isinstance(error, subprocess.TimeoutExpired):
         return HandledError(f"Command timed out after {error.timeout}s: {command}", instruction)
     if isinstance(error, subprocess.CalledProcessError):
-        stderr = error.stderr.strip() if isinstance(error.stderr, str) else ""
+        stderr = captured_text(error.stderr).strip()
         message = f"Command failed with exit code {error.returncode}: {command}"
         return HandledError(f"{message}\n{stderr}" if stderr else message, instruction)
     return HandledError(f"Cannot run {cmd[0]}: {error}", instruction)
@@ -572,6 +649,47 @@ def configure_docker_auth(config: DeploymentConfig) -> None:
         run_command(["gcloud", "auth", "configure-docker", registry_host, "--quiet"])
     else:
         log_info(f"Non-GCP registry detected ({registry_host}). Skipping gcloud credential helper.")
+
+
+@dataclass(frozen=True)
+class ServiceImageSpec:
+    """Metadata for an XMC container image, push target, deployment, and DB schemas."""
+
+    name: str
+    push_target: str
+    image_name: str
+    deployment_name: str | None = None
+    schema_dbs: tuple[str, ...] = ()
+
+
+def _cmd_image_spec(
+    name: str, schema_dbs: tuple[str, ...] = (), deployment: str | None = ""
+) -> ServiceImageSpec:
+    img = name.replace("_", "-")
+    deploy_name = img if deployment == "" else deployment
+    return ServiceImageSpec(name, f"//cmd/{name}:{name}_image_push", img, deploy_name, schema_dbs)
+
+
+# Shared service/image registry driving image pushes, rolling restarts, and schema parity checks.
+XMC_SERVICE_IMAGES: tuple[ServiceImageSpec, ...] = (
+    _cmd_image_spec("xmc_bridge"),
+    _cmd_image_spec("actuator", ("ess",)),
+    _cmd_image_spec("dashboard_service", ("ess",)),
+    _cmd_image_spec("experiment_state_server", ("ess",)),
+    _cmd_image_spec("health_service", ("ess", "xid")),
+    _cmd_image_spec("ingestion_gateway"),
+    _cmd_image_spec("log_monitor", ("ess",)),
+    _cmd_image_spec("reconciler", ("ess",)),
+    _cmd_image_spec("rod_data_provider", ("ess",)),
+    _cmd_image_spec("ui"),
+    _cmd_image_spec("xid_service", ("xid",)),
+    _cmd_image_spec("study_controller", deployment="xmc-study-controller"),
+    ServiceImageSpec(
+        "postgres_migrator",
+        "//internal/storage/postgres/migrations:postgres_migrator_image_push",
+        "postgres-migrator",
+    ),
+)
 
 
 def build_and_push_images(config: DeploymentConfig) -> None:
@@ -598,53 +716,14 @@ def build_and_push_images(config: DeploymentConfig) -> None:
         "BUILD_TAG": image_tag,
     }
 
-    targets = [
-        ("actuator", "//cmd/actuator:actuator_image_push"),
-        (
-            "experiment_state_server",
-            "//cmd/experiment_state_server:experiment_state_server_image_push",
-        ),
-        ("log_monitor", "//cmd/log_monitor:log_monitor_image_push"),
-        ("reconciler", "//cmd/reconciler:reconciler_image_push"),
-        ("ui", "//cmd/ui:ui_image_push"),
-        ("xid_service", "//cmd/xid_service:xid_service_image_push"),
-        ("health_service", "//cmd/health_service:health_service_image_push"),
-        ("dashboard_service", "//cmd/dashboard_service:dashboard_service_image_push"),
-        ("ingestion_gateway", "//cmd/ingestion_gateway:ingestion_gateway_image_push"),
-        ("study_controller", "//cmd/study_controller:study_controller_image_push"),
-        ("xmc_bridge", "//cmd/xmc_bridge:xmc_bridge_image_push"),
-        ("rod_data_provider", "//cmd/rod_data_provider:rod_data_provider_image_push"),
-    ]
-
-    for name, target in targets:
-        log_info(f"Pushing {name} image...")
-        run_command(["bazel", "run", target], env=env)
+    for spec in XMC_SERVICE_IMAGES:
+        log_info(f"Pushing {spec.name} image...")
+        run_command(["bazel", "run", spec.push_target], env=env)
 
     log_success("All XMC service container images compiled and pushed from current branch state.")
 
 
 MIN_HELM_VERSION = "3.14.0"
-
-
-def parse_semver_prefix(raw: str) -> tuple[int, int, int]:
-    """Extracts a (major, minor, patch) integer tuple from a version string.
-
-    Args:
-        raw: Version string to parse (e.g. 'v3.14.2+g0a1b2c' or 'v3.14').
-
-    Returns:
-        Tuple of (major, minor, patch) integers, zero-padded if fewer than 3 parts.
-
-    Raises:
-        ValueError: If raw contains no numeric version segments.
-    """
-    version_part = raw.split("+")[0].split("-")[0]
-    parts = [int(p) for p in re.findall(r"\d+", version_part)[:3]]
-    if not parts:
-        raise ValueError(f"Could not parse semantic version from '{raw}'.")
-    while len(parts) < 3:
-        parts.append(0)
-    return parts[0], parts[1], parts[2]
 
 
 def verify_helm_min_version(min_version: str = MIN_HELM_VERSION) -> str:
@@ -666,7 +745,9 @@ def verify_helm_min_version(min_version: str = MIN_HELM_VERSION) -> str:
         log_cmd=False,
         log_on_error=False,
     ).stdout.strip()
-    if parse_semver_prefix(out) < parse_semver_prefix(min_version):
+    if parse_semver(out, allow_partial=True, default=None) < parse_semver(
+        min_version, allow_partial=True, default=None
+    ):
         raise RuntimeError(f"Helm version must be >= {min_version} (found: {out}).")
     return out
 
@@ -880,14 +961,20 @@ def _installed_component_profile(namespace: str, release_name: str = "xmc-profil
 _PROFILE_STATUS_RE = re.compile(r"^status:[ \t]*(?P<value>[^#\n]*?)[ \t]*(?:#.*)?$", re.MULTILINE)
 
 
-def component_profile_status(profile: str) -> str:
-    """Returns the release status that profile's profile.yaml declares, stable when omitted.
+def read_profile_release_status(profile_yaml: Path | str) -> str:
+    """Reads the top-level release status declared in ``profile_yaml``, or stable when omitted.
+
+    Args:
+        profile_yaml: Path to a component profile's ``profile.yaml`` manifest.
+
+    Returns:
+        ``PROFILE_STATUS_PREVIEW`` or ``PROFILE_STATUS_STABLE``.
 
     Raises:
-        OSError: If the profile.yaml of profile cannot be read.
+        OSError: If ``profile_yaml`` cannot be read.
         ValueError: If the top-level status field is repeated or not preview or stable.
     """
-    path = _resolve_profile_chart(profile) / "profile.yaml"
+    path = Path(profile_yaml)
     values = [v.strip("\"'") for v in _PROFILE_STATUS_RE.findall(path.read_text(encoding="utf-8"))]
     if not values:
         return PROFILE_STATUS_STABLE
@@ -897,6 +984,16 @@ def component_profile_status(profile: str) -> str:
         f"{path}: status must be '{PROFILE_STATUS_PREVIEW}' or '{PROFILE_STATUS_STABLE}' "
         f"(or omitted for {PROFILE_STATUS_STABLE}), found {values}."
     )
+
+
+def component_profile_status(profile: str) -> str:
+    """Returns the release status that profile's profile.yaml declares, stable when omitted.
+
+    Raises:
+        OSError: If the profile.yaml of profile cannot be read.
+        ValueError: If the top-level status field is repeated or not preview or stable.
+    """
+    return read_profile_release_status(_resolve_profile_chart(profile) / "profile.yaml")
 
 
 def check_component_profile_status(
@@ -1034,6 +1131,9 @@ def deploy_component_profile(config: DeploymentConfig) -> None:
             extra_files.extend(["-f", str(prev_path)])
         if config.profile_values:
             extra_files.extend(["-f", config.profile_values])
+        # Profile charts render only Component CRs (reconciled asynchronously by xmc-bridge,
+        # and verified post-restart by verify_xmc.py). Passing --wait breaks under Helm v4's
+        # kstatus watcher on disabled CRs, pre-restart upgrades, and pre-addon 3P wrappers.
         cmd = [
             "helm",
             "upgrade",
@@ -1044,7 +1144,6 @@ def deploy_component_profile(config: DeploymentConfig) -> None:
             *extra_files,
             "-n",
             ns,
-            "--wait",
         ]
         log_info(f"Deploying component profile ({profile}) into namespace '{ns}'...")
         run_command(cmd)

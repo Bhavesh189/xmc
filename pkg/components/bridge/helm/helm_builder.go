@@ -22,6 +22,7 @@ import (
 	"strings"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	componentspb "xmanager_cloud/api/protos/components/v1alpha1"
 	"xmanager_cloud/internal/logging"
 )
@@ -29,6 +30,9 @@ import (
 const (
 	// terminationGracePeriodBufferSeconds provides a 5s buffer beyond drain timeout before force killing.
 	terminationGracePeriodBufferSeconds = 5
+	// PlaceholderGRPCAudience is the Helm chart default of experimentStateServer.iap.grpcAudience,
+	// which means no gRPC audience was configured. Shared by the CMS client and essAudience.
+	PlaceholderGRPCAudience = "placeholder-grpc-audience"
 )
 
 // ComponentRef uniquely identifies a component within a Kubernetes cluster by its namespace, name, and optional CR UID.
@@ -129,6 +133,9 @@ func buildComponentDeploymentValues(opts HelmComponentOptions, effectiveTag, def
 		compValues[k] = v
 	}
 	setBridgeRedisAddr(compValues)
+	setBridgeESSConfig(compValues)
+	setBridgeNonProdOIDCConfig(compValues)
+	setBridgeImagePullPolicy(compValues)
 	return compValues
 }
 
@@ -140,6 +147,81 @@ func setBridgeRedisAddr(compValues map[string]any) {
 	if addr := strings.TrimSpace(os.Getenv("REDIS_ADDR")); addr != "" {
 		compValues["redisAddr"] = addr
 	}
+}
+
+// setBridgeESSConfig makes the bridge environment the only source of essAddr and essAudience: it
+// strips any Component parameter or raw value so a CR override cannot redirect a 1P workload's
+// Google ID token to another host or audience.
+func setBridgeESSConfig(compValues map[string]any) {
+	delete(compValues, "essAddr")
+	delete(compValues, "essAudience")
+	if addr := firstNonEmptyEnv("ESS_ADDR", "CMS_ADDRESS"); addr != "" {
+		compValues["essAddr"] = addr
+	}
+	if aud := resolveBridgeESSAudience(); aud != "" {
+		compValues["essAudience"] = aud
+	}
+}
+
+// setBridgeNonProdOIDCConfig makes the bridge environment the only source of non-prod OIDC settings:
+// it strips any Component parameter or raw value for isNonProdAuth, oidcTokenUrl, and oidcClientId
+// so a CR override cannot redirect controller credentials or tokens to an arbitrary host, and
+// injects them strictly when IS_NON_PROD_AUTH=true.
+func setBridgeNonProdOIDCConfig(compValues map[string]any) {
+	delete(compValues, "isNonProdAuth")
+	delete(compValues, "oidcTokenUrl")
+	delete(compValues, "oidcClientId")
+	if !strings.EqualFold(strings.TrimSpace(os.Getenv("IS_NON_PROD_AUTH")), "true") {
+		return
+	}
+	compValues["isNonProdAuth"] = true
+	if tokenURL := strings.TrimSpace(os.Getenv("TOKEN_URL")); tokenURL != "" {
+		compValues["oidcTokenUrl"] = tokenURL
+	}
+	if clientID := firstNonEmptyEnv("CLIENT_ID", "OIDC_CLIENT_ID"); clientID != "" {
+		compValues["oidcClientId"] = clientID
+	}
+}
+
+// setBridgeImagePullPolicy makes the bridge's DEFAULT_IMAGE_PULL_POLICY the only source of
+// imagePullPolicy: it strips any Component parameter or raw value so a CR cannot weaken image
+// pull behavior, and injects valid Kubernetes PullPolicy values ("Always", "IfNotPresent", "Never")
+// only when non-empty. Invalid values are warned on and omitted so the chart defaults to "Always".
+func setBridgeImagePullPolicy(compValues map[string]any) {
+	delete(compValues, "imagePullPolicy")
+	policy := strings.TrimSpace(os.Getenv("DEFAULT_IMAGE_PULL_POLICY"))
+	if policy == "" {
+		return
+	}
+	switch corev1.PullPolicy(policy) {
+	case corev1.PullAlways, corev1.PullIfNotPresent, corev1.PullNever:
+		compValues["imagePullPolicy"] = policy
+	default:
+		logging.Warn(context.Background(), "Ignoring invalid DEFAULT_IMAGE_PULL_POLICY; chart will default to Always",
+			"value", policy)
+	}
+}
+
+func firstNonEmptyEnv(keys ...string) string {
+	for _, k := range keys {
+		if v := strings.TrimSpace(os.Getenv(k)); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// resolveBridgeESSAudience applies the same precedence as the CMS client's resolveCMSAudience
+// (pkg/components/bridge/credentials.go) but reads only CLIENT_ID and returns "" when nothing is set.
+func resolveBridgeESSAudience() string {
+	iapAud := strings.TrimSpace(os.Getenv("IAP_EXPECTED_GRPC_AUDIENCE"))
+	if iapAud != "" && iapAud != PlaceholderGRPCAudience {
+		return iapAud
+	}
+	if clientID := strings.TrimSpace(os.Getenv("CLIENT_ID")); clientID != "" {
+		return clientID
+	}
+	return iapAud
 }
 
 func defaultComponentEnvImageVar(componentName string) string {

@@ -11,10 +11,13 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+{{- include "xmanager-cloud.validateCertsConfig" . }}
+{{- if or (eq (include "xmanager-cloud.validatorExistingSecret" .) "") (and (include "xmanager-cloud.gatewayCertsEnabled" .) (eq (include "xmanager-cloud.certsType" .) "self-signed")) }}
 apiVersion: cert-manager.io/v1
 kind: Issuer
 metadata:
   name: self-signed-issuer
-  namespace: xmc
+  namespace: {{ .Release.Namespace }}
 spec:
   selfSigned: {}
+{{- end }}

@@ -26,6 +26,7 @@ from xdash.builders import (
     chart_id_from_name,
     scatter_plot,
     summary_kpi_plot,
+    validate_dashboard_id,
 )
 from xdash.client import DashboardClient, XDashError
 from xdash.presets import (
@@ -60,8 +61,8 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     preset_parser.add_argument(
         "--dashboard-id",
-        default="vcc_comparison",
-        help="Resource ID slug for the preset dashboard",
+        default=None,
+        help="Optional custom dashboard ID (default: server-assigned UUID)",
     )
     preset_parser.add_argument(
         "--title",
@@ -75,7 +76,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Create a new dashboard with optional experiment charts",
     )
     create_dash_parser.add_argument("--title", required=True, help="Dashboard title")
-    create_dash_parser.add_argument("--dashboard-id", default="", help="Custom dashboard ID slug")
+    create_dash_parser.add_argument(
+        "--dashboard-id",
+        default=None,
+        help="Optional custom dashboard ID (default: server-assigned UUID)",
+    )
     create_dash_parser.add_argument("--description", default="", help="Dashboard description")
     create_dash_parser.add_argument(
         "--xids",
@@ -113,7 +118,12 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     get_parser.add_argument(
         "name",
-        help="Resource name (e.g. dashboards/vcc_comparison or experiments/234911122/charts/baseline)",
+        help=(
+            "charts/<chart_id> or dashboards/<dashboard_id>. IDs are server-assigned by "
+            "default; take a dashboard ID from `list` or the name create-preset/create-dashboard "
+            "prints, and a chart ID from the Chart IDs line of `get dashboards/...` or the name "
+            "create-chart prints"
+        ),
     )
 
     # get-data subcommand
@@ -121,7 +131,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "get-data",
         help="Fetch evaluated metrics data for a chart",
     )
-    get_data_parser.add_argument("name", help="Chart resource name")
+    get_data_parser.add_argument("name", help="Chart resource name (e.g. charts/<chart_id>)")
 
     # list subcommand
     subparsers.add_parser("list", help="List all dashboards")
@@ -135,14 +145,15 @@ def _handle_create_preset(client: DashboardClient, args: argparse.Namespace) -> 
     Charts are created first and the dashboard then references the IDs the server
     assigned, because a Dashboard only stores chart IDs and never creates the charts.
     """
+    dash_id = validate_dashboard_id(args.dashboard_id) if args.dashboard_id is not None else None
     created_charts = client.create_charts(create_vcc_comparison_charts())
     chart_ids = [chart_id_from_name(chart.name) for chart in created_charts]
     dashboard = create_vcc_comparison_dashboard(
-        dashboard_id=args.dashboard_id,
+        dashboard_id=dash_id,
         title=args.title,
         chart_ids=chart_ids,
     )
-    created = client.create_dashboard(dashboard, dashboard_id=args.dashboard_id)
+    created = client.create_dashboard(dashboard, dashboard_id=dash_id)
     sys.stdout.write(
         f"Created VCC preset dashboard: {created.name} ({len(created.chart_ids)} charts)\n"
     )
@@ -151,8 +162,8 @@ def _handle_create_preset(client: DashboardClient, args: argparse.Namespace) -> 
 
 def _handle_create_dashboard(client: DashboardClient, args: argparse.Namespace) -> int:
     """Handles the create-dashboard subcommand."""
-    dash_id = args.dashboard_id
-    dash_name = f"dashboards/{dash_id}" if dash_id else None
+    dash_id = validate_dashboard_id(args.dashboard_id) if args.dashboard_id is not None else None
+    dash_name = f"dashboards/{dash_id}" if dash_id is not None else None
     builder = DashboardBuilder(name=dash_name).set_title(args.title)
     if args.description:
         builder.set_description(args.description)
@@ -171,15 +182,13 @@ def _handle_create_dashboard(client: DashboardClient, args: argparse.Namespace) 
                 ) from err
             # No guard on xid_val: ChartBuilder.for_experiment rejects a non-positive ID
             # with a clear message, rather than the dashboard silently losing a chart.
-            charts.append(
-                create_standard_experiment_chart(xid=xid_val, wid=1, chart_id=f"exp_{xid_val}")
-            )
+            charts.append(create_standard_experiment_chart(xid=xid_val, wid=1))
 
-    # Charts must exist before the dashboard can reference them by ID.
+    # Charts must exist before the dashboard can reference them, by the IDs the server assigned.
     for created_chart in client.create_charts(charts):
         builder.add_chart_id(chart_id_from_name(created_chart.name))
 
-    created = client.create_dashboard(builder.build(), dashboard_id=dash_id or None)
+    created = client.create_dashboard(builder.build(), dashboard_id=dash_id)
     sys.stdout.write(f"Created dashboard: {created.name} (title: {created.title})\n")
     return 0
 
@@ -237,19 +246,24 @@ def _handle_create_chart(client: DashboardClient, args: argparse.Namespace) -> i
 def _handle_get(client: DashboardClient, args: argparse.Namespace) -> int:
     """Handles the get subcommand.
 
+    GetChart accepts only root chart names, so hierarchical chart names are rejected locally
+    instead of failing server-side; get-data accepts those.
+
     Raises:
-        ValueError: If the resource name is blank or is not a dashboard or chart name.
+        ValueError: If the resource name is blank or is not 'charts/<chart_id>' or
+            'dashboards/<dashboard_id>'.
     """
     name = args.name.strip()
     if not name:
         raise ValueError("Resource name cannot be blank")
-    if not name.startswith(("dashboards/", "experiments/")):
+    collection, _, resource_id = name.partition("/")
+    if collection not in ("charts", "dashboards") or not resource_id or "/" in resource_id:
         raise ValueError(
-            f"Unrecognised resource name '{name}'. Expected it to start with "
-            "'dashboards/' or 'experiments/'."
+            f"Unrecognised resource name '{name}'. Expected 'charts/<chart_id>' or "
+            "'dashboards/<dashboard_id>'; use get-data for hierarchical chart names."
         )
 
-    if name.startswith("dashboards/") and "/charts/" not in name:
+    if collection == "dashboards":
         dash = client.get_dashboard(name)
         sys.stdout.write(
             f"Dashboard: {dash.name}\n"
@@ -257,6 +271,8 @@ def _handle_get(client: DashboardClient, args: argparse.Namespace) -> int:
             f"Description: {dash.description}\n"
             f"Charts:      {len(dash.chart_ids)}\n"
         )
+        if dash.chart_ids:
+            sys.stdout.write(f"Chart IDs:   {', '.join(dash.chart_ids)}\n")
         return 0
 
     chart = client.get_chart(name)
@@ -288,6 +304,11 @@ def _handle_get_data(client: DashboardClient, args: argparse.Namespace) -> int:
             sys.stdout.write(f"Scatter series = {len(pdata.scatter_series.points)} points\n")
         elif content == "bar_data":
             sys.stdout.write(f"Bar buckets = {len(pdata.bar_data.buckets)}\n")
+        elif content == "parallel_coordinates_data":
+            pc = pdata.parallel_coordinates_data
+            sys.stdout.write(
+                f"Parallel coordinates = {len(pc.axes)} axes, {len(pc.trajectories)} trajectories\n"
+            )
         else:
             sys.stdout.write("Empty content\n")
     return 0

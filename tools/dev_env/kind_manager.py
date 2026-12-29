@@ -16,8 +16,8 @@
 """KinD (Kubernetes in Docker) Cluster Manager for Local Development.
 
 Provides automated provisioning, host pre-flight verification, ADC credential
-injection, self-signed TLS certificate generation, and lifecycle management for
-local XMC KinD clusters.
+injection, self-signed TLS certificate generation, upstream JobSet/Kueue
+controller installation, and lifecycle management for local XMC KinD clusters.
 """
 
 import logging
@@ -30,7 +30,26 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from tools.common.tool_utils import log_error, log_info, log_success, run_command
+from test.e2e.lib.controller_installer import ControllerInstaller
+from test.e2e.lib.kind import (
+    DEFAULT_JWT_SECRET,
+    DEFAULT_OAUTH_CLIENT_SECRET,
+    DEFAULT_SUPPORT_MANIFESTS,
+    apply_generic_secret,
+    apply_manifests as apply_k8s_manifests,
+    cluster_exists as kind_cluster_exists,
+    create_kind_cluster,
+    delete_kind_cluster,
+    generate_self_signed_tls_cert,
+    resolve_adc_file,
+)
+from tools.common.tool_utils import (
+    kube_context_for_cluster,
+    log_error,
+    log_info,
+    log_success,
+    run_command,
+)
 from tools.dev_env.config import LocalDevConfig
 
 _LOGGER = logging.getLogger("xmc.dev_env.kind")
@@ -39,6 +58,7 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 
 _DEV_TEMP_DIR_MODE: int = 0o700
 _DEV_TLS_KEY_MODE: int = 0o600
+_DEV_TLS_SAN_EXT: str = "subjectAltName = DNS:localhost, DNS:dex, IP:127.0.0.1"
 
 REQUIRED_PREFLIGHT_TOOLS: list[str] = [
     "docker",
@@ -90,7 +110,7 @@ class KindManager:
     @property
     def kube_context(self) -> str:
         """Returns the kubectl context name for this KinD cluster."""
-        return f"kind-{self.config.cluster_name}"
+        return kube_context_for_cluster(self.config.cluster_name)
 
     def check_prerequisites(self, required_tools: list[str] | None = None) -> None:
         """Validates host tools necessary to provision and manage KinD clusters."""
@@ -103,19 +123,8 @@ class KindManager:
     def cluster_exists(self, cluster_name: str | None = None) -> bool:
         """Checks if a specified KinD cluster exists."""
         target_name = cluster_name or self.config.cluster_name
-        res = run_command(
-            ["kind", "get", "clusters"],
-            capture_output=True,
-            check=False,
-            log_cmd=False,
-        )
-        if res.returncode != 0:
-            return False
-        clusters = [c.strip() for c in res.stdout.splitlines() if c.strip()]
-        exists = target_name in clusters
-        _LOGGER.debug(
-            "Checked KinD cluster '%s' existence: %s (all: %s)", target_name, exists, clusters
-        )
+        exists = kind_cluster_exists(target_name)
+        _LOGGER.debug("Checked KinD cluster '%s' existence: %s", target_name, exists)
         return exists
 
     @property
@@ -128,13 +137,13 @@ class KindManager:
 
     def _resolve_manifests_dir(self) -> Path:
         """Locates the test/e2e manifests directory containing KinD configs."""
-        for c in self.manifest_candidate_dirs:
-            if c.is_dir():
-                _LOGGER.debug("Resolved manifests dir: %s", c)
-                return c
-        res = self.manifest_candidate_dirs[0]
-        _LOGGER.debug("Defaulted manifests dir: %s", res)
-        return res
+        for candidate in self.manifest_candidate_dirs:
+            if candidate.is_dir():
+                _LOGGER.debug("Resolved manifests dir: %s", candidate)
+                return candidate
+        fallback = self.manifest_candidate_dirs[0]
+        _LOGGER.debug("Defaulted manifests dir: %s", fallback)
+        return fallback
 
     def create_cluster(self, cluster_name: str | None = None, recreate: bool = False) -> None:
         """Creates the local KinD cluster with NodePort port-mappings if not already running.
@@ -167,16 +176,7 @@ class KindManager:
             raise FileNotFoundError(f"KinD cluster config not found at '{kind_config}'")
 
         log_info(f"=== [KinD] Provisioning cluster '{name}' using config '{kind_config}' ===")
-        run_command(["kind", "create", "cluster", "--name", name, f"--config={kind_config}"])
-        run_command(["kubectl", "config", "use-context", f"kind-{name}"])
-        log_info("Ensuring Kubernetes namespace 'xmc' exists...")
-        res = run_command(
-            ["kubectl", "--context", f"kind-{name}", "get", "namespace", "xmc"],
-            check=False,
-            capture_output=True,
-        )
-        if res.returncode != 0:
-            run_command(["kubectl", "--context", f"kind-{name}", "create", "namespace", "xmc"])
+        create_kind_cluster(name, kind_config)
         log_success(f"KinD cluster '{name}' is ready.")
 
     def _resolve_adc_file(self) -> Path:
@@ -193,36 +193,17 @@ class KindManager:
         Raises:
             FileNotFoundError: If no valid ADC file can be found and no emulator is active.
         """
-        adc_path = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS")
-        if adc_path and Path(adc_path).is_file():
-            _LOGGER.debug("Resolved ADC from GOOGLE_APPLICATION_CREDENTIALS: %s", adc_path)
-            return Path(adc_path).resolve()
-        default_adc = Path.home() / ".config" / "gcloud" / "application_default_credentials.json"
-        if default_adc.is_file():
-            _LOGGER.debug("Resolved ADC from default gcloud path: %s", default_adc)
-            return default_adc.resolve()
-        if "SPANNER_EMULATOR_HOST" in os.environ:
-            self.temp_dir.mkdir(parents=True, exist_ok=True)
-            self.temp_dir.chmod(_DEV_TEMP_DIR_MODE)
-            dummy_path = self.temp_dir / "dummy-credentials.json"
-            if not dummy_path.exists():
-                dummy_path.write_text('{"type": "service_account", "project_id": "dummy"}')
-            _LOGGER.debug("Resolved dummy ADC for emulator: %s", dummy_path)
-            return dummy_path
-        raise FileNotFoundError(
-            "GCP Application Default Credentials (ADC) file not found. "
-            "Please run 'gcloud auth application-default login' or set GOOGLE_APPLICATION_CREDENTIALS."
+        resolved = resolve_adc_file(
+            self.temp_dir,
+            allow_dummy="SPANNER_EMULATOR_HOST" in os.environ,
+            temp_dir_mode=_DEV_TEMP_DIR_MODE,
         )
+        return Path(resolved).resolve()
 
     def _ensure_gcp_sa_secret(self, ctx: str, adc_file: Path) -> None:
         """Creates GCP SA credentials secret 'gcp-sa-key'."""
         log_info("Creating GCP SA credentials secret 'gcp-sa-key'...")
-        self._apply_secret_generic(
-            "gcp-sa-key",
-            ["xmc"],
-            files=[f"key.json={adc_file}"],
-            ctx=ctx,
-        )
+        self._apply_secret_generic("gcp-sa-key", ["xmc"], files=[f"key.json={adc_file}"], ctx=ctx)
 
     def _ensure_backend_oauth_secrets(self, ctx: str) -> None:
         """Creates backend OAuth secrets 'backend-oauth-secrets'."""
@@ -231,8 +212,8 @@ class KindManager:
             "backend-oauth-secrets",
             ["xmc"],
             literals=[
-                "jwt-secret=e2e-development-secret-must-be-at-least-32-chars-long",
-                "client-secret=xmc-client-secret",
+                f"jwt-secret={DEFAULT_JWT_SECRET}",
+                f"client-secret={DEFAULT_OAUTH_CLIENT_SECRET}",
             ],
             ctx=ctx,
         )
@@ -240,55 +221,20 @@ class KindManager:
     def _ensure_validation_tls_secret(self, ctx: str) -> None:
         """Generates self-signed TLS certificates for 'validation-secret'."""
         log_info("Generating self-signed TLS certificates for 'validation-secret'...")
-        tls_key, tls_crt = (
-            self.temp_dir / "dev-validation.key",
-            self.temp_dir / "dev-validation.crt",
+        tls_key, tls_crt = generate_self_signed_tls_cert(
+            self.temp_dir,
+            key_name="dev-validation.key",
+            crt_name="dev-validation.crt",
+            subject="/CN=xmc-dev-signer",
+            san_ext=_DEV_TLS_SAN_EXT,
+            key_mode=_DEV_TLS_KEY_MODE,
         )
-        if not tls_key.exists() or not tls_crt.exists():
-            run_command(
-                [
-                    "openssl",
-                    "genpkey",
-                    "-algorithm",
-                    "RSA",
-                    "-out",
-                    str(tls_key),
-                    "-pkeyopt",
-                    "rsa_keygen_bits:2048",
-                ]
-            )
-            if tls_key.exists():
-                tls_key.chmod(_DEV_TLS_KEY_MODE)
-            run_command(
-                [
-                    "openssl",
-                    "req",
-                    "-new",
-                    "-x509",
-                    "-key",
-                    str(tls_key),
-                    "-out",
-                    str(tls_crt),
-                    "-days",
-                    "365",
-                    "-subj",
-                    "/CN=xmc-dev-signer",
-                    "-addext",
-                    "subjectAltName = DNS:localhost, DNS:dex, IP:127.0.0.1",
-                ]
-            )
-
         self._apply_secret_generic(
             "validation-secret",
             ["xmc"],
             files=[f"tls.key={tls_key}", f"tls.crt={tls_crt}"],
             ctx=ctx,
         )
-
-    def _ensure_redis_secret(self, ctx: str) -> None:
-        """Creates Redis secret 'redis-secret'."""
-        log_info("Creating Redis secret 'redis-secret'...")
-        self._apply_secret_generic("redis-secret", ["xmc"], literals=["redis-password="], ctx=ctx)
 
     def ensure_secrets(self, cluster_name: str | None = None) -> None:
         """Provisions required Kubernetes secrets in the local KinD cluster.
@@ -297,7 +243,9 @@ class KindManager:
         - gcp-sa-key: Host ADC credentials for Cloud Spanner access.
         - backend-oauth-secrets: Development JWT signing secret and OAuth client secret.
         - validation-secret: Self-signed TLS private key and certificate for admission webhooks.
-        - redis-secret: Empty development password for local Redis.
+
+        Secret/redis-secret is owned and provisioned by Helm (deploy/helm/templates/ess/redis.yaml)
+        rather than pre-created here.
 
         Args:
             cluster_name: Optional KinD cluster name; defaults to config.cluster_name.
@@ -312,7 +260,6 @@ class KindManager:
         self._ensure_gcp_sa_secret(ctx, adc_file)
         self._ensure_backend_oauth_secrets(ctx)
         self._ensure_validation_tls_secret(ctx)
-        self._ensure_redis_secret(ctx)
         if self.config.remote_k8s_context:
             self._ensure_remote_k8s_secret(ctx)
         log_success("Kubernetes secrets successfully configured.")
@@ -359,71 +306,14 @@ class KindManager:
         """
         target_ctx = ctx or self.kube_context
         for ns in namespaces:
-            # Delete existing secret first to prevent immutable field conflicts
-            run_command(
-                [
-                    "kubectl",
-                    "--context",
-                    target_ctx,
-                    "delete",
-                    "secret",
-                    name,
-                    "-n",
-                    ns,
-                    "--ignore-not-found",
-                ],
-                check=False,
-                log_cmd=False,
-            )
-            create_cmd = [
-                "kubectl",
-                "--context",
-                target_ctx,
-                "create",
-                "secret",
-                "generic",
-                name,
-                "-n",
-                ns,
-            ]
-            if files:
-                create_cmd.extend(f"--from-file={f}" for f in files)
-            if literals:
-                create_cmd.extend(f"--from-literal={lit}" for lit in literals)
             try:
-                run_command(create_cmd, check=True, log_cmd=False, log_on_error=False)
-                run_command(
-                    [
-                        "kubectl",
-                        "--context",
-                        target_ctx,
-                        "annotate",
-                        "secret",
-                        name,
-                        "-n",
-                        ns,
-                        "meta.helm.sh/release-name=xmc",
-                        f"meta.helm.sh/release-namespace={ns}",
-                        "--overwrite",
-                    ],
-                    check=False,
-                    log_cmd=False,
-                )
-                run_command(
-                    [
-                        "kubectl",
-                        "--context",
-                        target_ctx,
-                        "label",
-                        "secret",
-                        name,
-                        "-n",
-                        ns,
-                        "app.kubernetes.io/managed-by=Helm",
-                        "--overwrite",
-                    ],
-                    check=False,
-                    log_cmd=False,
+                apply_generic_secret(
+                    name,
+                    ns,
+                    files=files or (),
+                    literals=literals or (),
+                    context=target_ctx,
+                    replace=True,
                 )
             except subprocess.CalledProcessError:
                 raise RuntimeError(
@@ -431,14 +321,15 @@ class KindManager:
                 ) from None
 
     def apply_manifests(self, cluster_name: str | None = None) -> None:
-        """Applies supporting infrastructure manifests to the local KinD cluster.
+        """Applies supporting infrastructure manifests and installs upstream controllers.
 
         Discovers and applies local infrastructure definitions:
-        - dummy_crds.yaml: Registers open-schema CRD definitions (JobSet and Kueue)
-          so the Kubernetes API server accepts custom resources without rejection.
         - redis.yaml: Local Redis cache instance.
         - dex.yaml: Local Dex OIDC authentication provider.
         - gateway_proxy.yaml: Local NGINX reverse-proxy routing UI and API traffic.
+
+        Then installs the pinned upstream JobSet and Kueue controllers (with full CRDs
+        and webhook CA bundles) via ControllerInstaller.
 
         Args:
             cluster_name: Optional KinD cluster name; defaults to config.cluster_name.
@@ -452,31 +343,25 @@ class KindManager:
         log_info("=== [KinD] Applying supporting infrastructure manifests ===")
         manifests_dir = self._resolve_manifests_dir()
         candidate_dirs = list(dict.fromkeys([manifests_dir, *self.manifest_candidate_dirs]))
-        manifest_files = [
-            "dummy_crds.yaml",
-            "redis.yaml",
-            "dex.yaml",
-            "gateway_proxy.yaml",
-        ]
-        _LOGGER.debug("Applying support manifests: %s", manifest_files)
-        cmd = ["kubectl", "--context", ctx, "apply"]
-        for mf in manifest_files:
-            file_path = None
-            for d in candidate_dirs:
-                if (d / mf).is_file():
-                    file_path = d / mf
-                    break
-            if not file_path:
+        resolved_paths: list[Path] = []
+        for mf in DEFAULT_SUPPORT_MANIFESTS:
+            file_path = next((d / mf for d in candidate_dirs if (d / mf).is_file()), None)
+            if file_path is None:
                 raise FileNotFoundError(
-                    f"Required manifest '{mf}' not found in any candidate directories: {candidate_dirs}"
+                    f"Required manifest '{mf}' not found in any candidate directories: "
+                    f"{candidate_dirs}"
                 )
-            cmd.extend(["-f", str(file_path)])
+            resolved_paths.append(file_path)
 
+        _LOGGER.debug("Applying support manifests: %s", DEFAULT_SUPPORT_MANIFESTS)
         try:
-            run_command(cmd)
+            apply_k8s_manifests(resolved_paths, context=ctx)
         except subprocess.CalledProcessError as e:
             raise ValueError(f"Failed to apply supporting manifests: {e}") from None
-        log_success("Supporting manifests applied.")
+
+        log_info("=== [KinD] Installing pinned upstream JobSet and Kueue controllers ===")
+        ControllerInstaller.for_cluster(name, self.repo_root).install_all()
+        log_success("Supporting manifests and upstream controllers applied.")
 
     def check_endpoint_health(self, url: str) -> bool:
         """Performs an HTTP GET probe against a local service endpoint.
@@ -540,7 +425,7 @@ class KindManager:
             output = (
                 res.stdout
                 if res.returncode == 0 and res.stdout.strip()
-                else (res.stderr if res.stderr else "No pods found.")
+                else (res.stderr or "No pods found.")
             )
             print(output)
             pods_info[ns] = output
@@ -625,7 +510,5 @@ class KindManager:
             return
 
         log_info(f"=== [KinD] Deleting cluster '{name}' ===")
-        run_command(["kind", "delete", "cluster", "--name", name])
-        if self.temp_dir.exists():
-            shutil.rmtree(self.temp_dir, ignore_errors=True)
+        delete_kind_cluster(name, temp_dir=self.temp_dir, check=True, timeout=None)
         log_success(f"KinD cluster '{name}' deleted.")

@@ -59,8 +59,9 @@ Reconciler restart shows up as *state that stops advancing* rather than an error
 ### 1.3 Track training metrics
 
 **What you do.** Add the `xmc` Python SDK to your training script, call `log_metric`, and set
-`XMC_XID` and `XMC_GATEWAY_URL` as environment variables on the work unit — the SDK reads the rest
-of its identity from what the Actuator injects.
+`XMC_GATEWAY_URL` as an environment variable on the work unit (or study trial template) — the SDK
+reads its identity (`XMC_XID`, `XMC_WORK_UNIT_ID`, `XMC_EXECUTION_ID`) from what the Actuator
+injects.
 
 **What happens.** `log_metric` appends a small tuple to a bounded in-memory buffer and returns — no
 network, no serialisation, nothing that can stall a training step. A daemon thread pops batches
@@ -75,7 +76,8 @@ mandatory identity logs once, silences itself, and lets the job run), and in a d
 envelopes — a million-step run renders honestly without transferring a million points.
 
 **Read more.** [Metrics & Observability §1](../flows/metrics_and_observability.md#1-the-metrics-pipeline),
-[Python SDK README](../../sdks/python/xmc/README.md).
+[Python SDK README](../../sdks/python/xmc/README.md),
+[Managed XProf User Guide](../managed_xprof.md).
 
 ### 1.4 Diagnose a work unit that is not running
 
@@ -133,9 +135,11 @@ re-runs work is an explicit human decision. `ListWorkUnitExecutions` shows you e
 
 ### 1.6 Stop work you no longer need
 
-`StopWorkUnit` moves the work unit to `STOPPING` immediately and enqueues a JobSet deletion. The
-finalizer guarantees the Reconciler records the terminal state before the JobSet disappears, so
-`STOPPED` always arrives — a stop cannot silently vanish.
+`StopWorkUnit` moves an active work unit to `STOPPING` immediately and enqueues a JobSet deletion
+(if the work unit is already `COMPLETED` or `STOPPED`, it is a no-op and returns an unnamed
+`Operation` with `done = true`). The finalizer guarantees the Reconciler records the terminal state
+before the JobSet disappears, so `STOPPED` always arrives for a stopped execution — a stop cannot
+silently vanish.
 
 Metrics and status messages already written survive; only the compute stops.
 
@@ -201,8 +205,8 @@ served from a watch-backed cache so dashboards do not translate into API server 
 
 ### 2.4 Answer "is XMC up?"
 
-`GetHealthStatus` probes ESS, Actuator, and Reconciler over HTTP `/readyz`, XID over gRPC health,
-the Log Monitor via Cloud Run, and both Spanner databases.
+`GetHealthStatus` probes ESS, Actuator, Reconciler, and the Log Monitor over HTTP `/readyz`, XID
+over gRPC health, and both Spanner databases.
 
 The Spanner checks also compare live schema versions against what the binaries expect, so a
 partially applied migration reports as unhealthy immediately instead of manifesting later as

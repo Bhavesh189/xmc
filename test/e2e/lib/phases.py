@@ -28,7 +28,9 @@ class Phase(enum.Enum):
     KIND_CREATE = "kind-create"
     IMAGE_LOAD = "image-load"
     SPANNER_SETUP = "spanner-setup"
+    POSTGRES_SETUP = "postgres-setup"
     HELM_DEPLOY = "helm-deploy"
+    HPO_DEPLOY = "hpo-deploy"
     TESTS = "tests"
 
     @property
@@ -36,13 +38,15 @@ class Phase(enum.Enum):
         """Whether a failure of this phase is an infra failure rather than a product failure.
 
         Only the phases that provision CI infrastructure are infra phases: the KinD cluster,
-        the image load into it, and the Spanner databases. The image build, the Helm
+        the image load into it, and the database setup. The image build, the Helm
         deployment, and the tests exercise the code under test.
         """
         return self in _INFRA_PHASES
 
 
-_INFRA_PHASES = frozenset({Phase.KIND_CREATE, Phase.IMAGE_LOAD, Phase.SPANNER_SETUP})
+_INFRA_PHASES = frozenset(
+    {Phase.KIND_CREATE, Phase.IMAGE_LOAD, Phase.SPANNER_SETUP, Phase.POSTGRES_SETUP}
+)
 
 
 class PhaseError(Exception):

@@ -81,11 +81,12 @@ This will build the following targets:
   export XMC_ENV=dev # Optional, defaults to "dev"
   export BUILD_TAG=latest # Optional, defaults to "latest"
 
-### Breaking-Change Check (`buf_breaking_test`)
+### Breaking-Change & Lint Checks (`buf_breaking_test`, `buf_lint_test`)
 
-[`//api:protos_breaking_test`](../api/BUILD.bazel) runs with `bazel test` and fails on backward-incompatible changes to the first-party protobuf APIs:
-* It compares the `proto_library` targets listed in `_PROTOS` with the committed baseline [`api/testdata/protos_baseline.binpb`](../api/testdata/protos_baseline.binpb), using [rules_buf](https://buf.build/docs/cli/build-systems/bazel/) and the strict `FILE` rules from [`api/buf.yaml`](../api/buf.yaml). Bundled `google/*` files are ignored; unstable packages such as `components/v1alpha1` are checked because their messages are persisted.
-* A new `proto_library` under `//api` must be added to `_PROTOS`; CI fails, listing the uncovered files, until it is. `api/filter/filter_expression.proto` has no `proto_library` and is not covered.
+[`//api:protos_breaking_test`](../api/BUILD.bazel) and [`//api:protos_lint_test`](../api/BUILD.bazel) run with `bazel test` using [rules_buf](https://buf.build/docs/cli/build-systems/bazel/) and [`api/buf.yaml`](../api/buf.yaml):
+* `//api:protos_breaking_test` compares the `proto_library` targets listed in `_PROTOS` with the committed baseline [`api/testdata/protos_baseline.binpb`](../api/testdata/protos_baseline.binpb) under strict `FILE` rules. Bundled `google/*` files are ignored; unstable packages such as `components/v1alpha1` are checked because their messages are persisted.
+* `//api:protos_lint_test` checks `_PROTOS` against `STANDARD` Buf lint rules (excluding the multi-directory `PACKAGE_*` rules listed in `except:` and frozen legacy files in `ignore_only:`).
+* A new `proto_library` under `//api` must be added to `_PROTOS`; CI fails, listing any uncovered `.proto` files, until it is.
 
 To accept an intentional breaking change, refresh the baseline in the same pull request:
 ```bash
@@ -222,7 +223,7 @@ The **UI** is the frontend portal of XMC, hosting the Angular single-page applic
 
 `.githooks/pre-commit` automatically runs [`tools/run_affected_tests.py`](../tools/run_affected_tests.py) to execute the Bazel unit tests affected by your changes (scoped via [`resolve_test_scope.py`](../tools/benchmark/resolve_test_scope.py) to match CI). To run it standalone or inspect the resolved scope (`--dry-run`), run `python3 ./tools/run_affected_tests.py --help`.
 
-To test one directory, run `bazel test //<dir>/...`. To list its test targets, run `bazel query 'tests(//<dir>/...)'`. Go code imports Bazel-generated protobuf packages, so host `go build`, `go vet`, and `go test` do not work. The UI suite (`bazel test //cmd/ui/...`, `npm test`, `npm run lint`) needs `npm ci --legacy-peer-deps` in `cmd/ui` first in every fresh checkout or worktree.
+To test one directory, run `bazel test //<dir>/...`. To list its test targets, run `bazel query 'tests(//<dir>/...)'`. Go code imports Bazel-generated protobuf packages, so host `go build`, `go vet`, and `go test` do not work. The UI suite (`bazel test //cmd/ui/...`, `npm test`, `npm run lint`) needs `npm ci` (or `npm ci --legacy-peer-deps`) and `npx playwright install chromium` in `cmd/ui` first in every fresh checkout or worktree.
 
 ---
 
@@ -230,10 +231,11 @@ To test one directory, run `bazel test //<dir>/...`. To list its test targets, r
 
 [![XMC Unit Tests](https://github.com/google/xmc/actions/workflows/unit-tests.yml/badge.svg)](https://github.com/google/xmc/actions/workflows/unit-tests.yml)
 
-Automated unit test suites and code quality checks are executed on:
-* **Pull Requests** targeting any branch.
-* **Direct Pushes** to the `test` (main baseline) and `feature/unit_tests_action` branches.
-* **Manual Dispatch** (`workflow_dispatch`) via the GitHub Actions UI.
+Automated unit test suites ([`.github/workflows/unit-tests.yml`](../.github/workflows/unit-tests.yml)) and code quality checks are executed on:
+* **Pull Requests** and the **merge queue**, scoped to the targets affected by the change.
+* **Pushes to `main`** via the post-submit pipeline ([`.github/workflows/postsubmit-main.yml`](../.github/workflows/postsubmit-main.yml)), which runs the full suite but restores the Bazel disk cache, so unchanged backend tests report cached results instead of executing.
+* **Nightly** via [`.github/workflows/nightly-unit-tests.yml`](../.github/workflows/nightly-unit-tests.yml) (2:00 AM UTC), which runs the full suite on `main` with `--nocache_test_results` (build outputs stay cached) so every test executes, catching flaky or broken tests that cached post-submit runs hide. A failure on `main` opens (or comments on) a `nightly-unit-test-failure` issue and @-mentions available `OWNERS`.
+* **Manual Dispatch** (`workflow_dispatch`) via the GitHub Actions UI; set the `cache-test-results` input to `false` to disable Bazel test-result caching (`--nocache_test_results`) for the selected backend tests (`gh workflow run unit-tests.yml --ref main -f cache-test-results=false` for the full suite, or `--ref <branch>` for branch-scoped tests).
 
 ---
 
@@ -259,7 +261,7 @@ Angular and TypeScript frontend code under `cmd/ui` is formatted and linted usin
 
 ### 4. Bazel Build Files (`buildifier`)
 Bazel build graphs (`BUILD`, `BUILD.bazel`, `WORKSPACE`, `MODULE.bazel`, and `.bzl` files) are formatted and analyzed using **`buildifier`**:
-* Enforces canonical indentation, keyword ordering, and label formatting (`buildifier -mode=check`).
+* Enforces canonical indentation, keyword ordering, label formatting, and lint checks (`buildifier -lint=warn -mode=check`).
 
 ### 5. License Headers (`addlicense`)
 Source files are checked for Google LLC Apache 2.0 license headers using **`addlicense`**:
@@ -274,8 +276,8 @@ Agent skills and rules (`.agents/**/*.md`, `AGENTS.md`) are checked by [`tools/l
 
 ### 7. UI & Workflow File Naming (`check_file_naming.py`)
 Tracked UI templates, UI test specs, and GitHub Actions script tests are checked by [`tools/lint/check_file_naming.py`](../tools/lint/check_file_naming.py):
-* Enforces `*.ng.html` for HTML files under `cmd/ui/` (requiring templates under `cmd/ui/app/` and allowing root `cmd/ui/index.html`), `*_test.ts` Karma unit test specs under `cmd/ui/app/` (rejecting `*.spec.ts`, `*_spec.ts`, and `*.test.ts` repo-wide outside `cmd/ui/screenshot_tests/`), `*.screenshot.spec.ts` Playwright specs under `cmd/ui/screenshot_tests/`, and top-level `*.test.js` Node workflow script tests under `.github/scripts/`.
-* Prevents misnamed test specs (such as `foo.spec.ts` or `.github/scripts/foo_test.js`) from silently compiling without executing in Karma or CI; runs in both the pre-commit hook and CI.
+* Enforces `*.ng.html` for HTML files under `cmd/ui/` (requiring templates under `cmd/ui/app/` and allowing root `cmd/ui/index.html`), `*_test.ts` Vitest unit test specs under `cmd/ui/app/` (rejecting `*.spec.ts`, `*_spec.ts`, and `*.test.ts` repo-wide outside `cmd/ui/screenshot_tests/`), `*.screenshot.spec.ts` Playwright specs under `cmd/ui/screenshot_tests/`, and top-level `*.test.js` Node workflow script tests under `.github/scripts/`.
+* Prevents misnamed test specs (such as `foo.spec.ts` or `.github/scripts/foo_test.js`) from silently compiling without executing in Vitest or CI; runs in both the pre-commit hook and CI.
 
 ### 8. GitHub Actions Workflows, Shell Scripts & Non-UI JS (`actionlint`, `shellcheck`, `eslint`)
 Workflows, tracked shell scripts, and non-UI JavaScript scripts are validated in CI ([`.github/workflows/lint.yml`](../.github/workflows/lint.yml)) and locally in `.githooks/pre-commit`:

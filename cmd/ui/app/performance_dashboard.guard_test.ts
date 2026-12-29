@@ -13,7 +13,7 @@
 // limitations under the License.
 
 import { TestBed } from '@angular/core/testing';
-import { Router, UrlTree } from '@angular/router';
+import { ActivatedRouteSnapshot, Router, RouterStateSnapshot, UrlTree } from '@angular/router';
 
 import { performanceDashboardGuard } from './performance_dashboard.guard';
 import { FeatureFlagService } from './service/feature_flag_service';
@@ -21,13 +21,13 @@ import { cleanState, setupModule } from './testing/test';
 
 function setup(isPerformanceDashboardEnabled: boolean) {
   return cleanState(() => {
-    const featureFlagServiceSpy = jasmine.createSpyObj<FeatureFlagService>(
-      'FeatureFlagService',
-      [],
-      { isPerformanceDashboardEnabled },
-    );
-    const routerSpy = jasmine.createSpyObj<Router>('Router', ['parseUrl']);
-    routerSpy.parseUrl.and.callFake((url: string) => url as unknown as UrlTree);
+    const featureFlagServiceSpy = {
+      isPerformanceDashboardEnabled,
+    };
+    const routerSpy = {
+      parseUrl: vi.fn().mockName('Router.parseUrl'),
+    };
+    routerSpy.parseUrl.mockImplementation((url: string) => url as unknown as UrlTree);
 
     setupModule({
       providers: [
@@ -48,10 +48,10 @@ describe('performanceDashboardGuard', () => {
 
     it('should return true and not redirect', () => {
       const result = TestBed.runInInjectionContext(() =>
-        performanceDashboardGuard({} as any, {} as any),
+        performanceDashboardGuard({} as ActivatedRouteSnapshot, {} as RouterStateSnapshot),
       );
 
-      expect(result).toBeTrue();
+      expect(result).toBe(true);
       expect(state.routerSpy.parseUrl).not.toHaveBeenCalled();
     });
   });
@@ -61,7 +61,7 @@ describe('performanceDashboardGuard', () => {
 
     it('should return UrlTree redirecting to /experiments', () => {
       const result = TestBed.runInInjectionContext(() =>
-        performanceDashboardGuard({} as any, {} as any),
+        performanceDashboardGuard({} as ActivatedRouteSnapshot, {} as RouterStateSnapshot),
       );
 
       expect(result).toEqual('/experiments' as unknown as UrlTree);

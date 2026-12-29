@@ -31,6 +31,7 @@ from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
 import dotenv
+import xm_cloud
 from absl import app
 from metric_names import (
     EVAL_ACCURACY,
@@ -40,8 +41,7 @@ from metric_names import (
     TRAIN_LOSS,
 )
 from xdash import ChartBuilder, DashboardBuilder, DashboardClient, scatter_plot, summary_kpi_plot
-from xmanager import xm_cloud
-from xmanager.xm_cloud import snapshot_code
+from xm_cloud import snapshot_code
 from xmanager_cloud.experiment_state_server.proto import (
     api_pb2 as ess_api_pb2,
     priority_pb2,
@@ -73,6 +73,8 @@ def build_charts(xid: int, wid: int) -> list[dashboard_messages_pb2.Chart]:
 
     Two charts rather than one, so the dashboard demonstrates composition: quality
     metrics and throughput answer different questions and are read at different times.
+    The charts are created without an explicit chart_id: the server assigns their IDs
+    when they are created.
 
     Args:
         xid: Experiment ID the charts query.
@@ -82,7 +84,7 @@ def build_charts(xid: int, wid: int) -> list[dashboard_messages_pb2.Chart]:
         Chart protobuf messages, not yet created on the server.
     """
     training = (
-        ChartBuilder(name=f"experiments/{xid}/workUnits/{wid}/charts/training_progress")
+        ChartBuilder()
         .for_experiment(xid=xid, wid=wid)
         .set_title("Training Progress")
         .set_description(f"Loss and accuracy for Experiment {xid} WorkUnit {wid}.")
@@ -99,7 +101,7 @@ def build_charts(xid: int, wid: int) -> list[dashboard_messages_pb2.Chart]:
     )
 
     throughput = (
-        ChartBuilder(name=f"experiments/{xid}/workUnits/{wid}/charts/throughput")
+        ChartBuilder()
         .for_experiment(xid=xid, wid=wid)
         .set_title("Throughput")
         .set_description(f"Step execution time for Experiment {xid} WorkUnit {wid}.")
@@ -125,9 +127,8 @@ def create_experiment_dashboard(dashboard_endpoint: str, xid: int, wid: int) -> 
         charts = build_charts(xid=xid, wid=wid)
 
         # Charts first: a Dashboard references charts by ID and never creates them, so
-        # they have to exist before CreateDashboard runs. The server's copies are what
-        # the dashboard must reference, because their names carry the authoritative
-        # chart IDs, which need not match the ones requested here.
+        # they have to exist before CreateDashboard runs. The server assigns each chart
+        # its ID, so the dashboard references the returned copies, whose names carry it.
         print(f"--> Creating {len(charts)} Charts...")
         created_charts = client.create_charts(charts)
         for chart in created_charts:
@@ -233,10 +234,10 @@ def main(argv: Sequence[str]) -> None:
         xid = int(experiment.resource_name.split("/")[-1])
         print(f"\n[1/3] Created Experiment: {experiment.resource_name} (XID: {xid})")
 
-        # XMC_WORK_UNIT_ID, XMC_EXECUTION_ID and XMC_JOB_NAME are injected into the pod
-        # by the platform from its own labels, so they are deliberately absent here.
-        # XMC_XID is not: the platform publishes the experiment as XMC_EXPERIMENT_ID,
-        # and the SDK reads XMC_XID, so this is the one identifier the launcher owns.
+        # XMC_XID, XMC_WORK_UNIT_ID, XMC_EXECUTION_ID and XMC_JOB_NAME are injected into
+        # the pod by the platform from its own labels with platform precedence (stripping
+        # any duplicate user XMC_XID). XMC_GATEWAY_URL remains user-supplied; XMC_XID is
+        # kept here for backwards compatibility with older clusters.
         worker_env = [
             work_unit_pb2.EnvVar(name="XMC_GATEWAY_URL", value=gateway_url),
             work_unit_pb2.EnvVar(name="XMC_XID", value=str(xid)),

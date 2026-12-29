@@ -21,7 +21,7 @@ import unittest
 from unittest.mock import patch
 
 from test.e2e.lib.command import TEARDOWN_TIMEOUT_SECONDS
-from test.e2e.lib.config import E2EConfig
+from test.e2e.lib.config import DatabaseBackend, E2EConfig, PostgresE2EConfig
 from test.e2e.lib.kind import KindClusterManager
 
 
@@ -219,6 +219,86 @@ class TestKindClusterManager(unittest.TestCase):
             ]
         )
 
+    @patch.dict(os.environ, {}, clear=True)
+    @patch("os.path.isfile", return_value=False)
+    @patch.object(KindClusterManager, "exists", return_value=False)
+    @patch("test.e2e.lib.kind.run_cmd")
+    def test_setup_postgres_uses_dummy_credentials_and_renders_postgres_manifest(
+        self, mock_run, mock_exists, mock_isfile
+    ):
+        manifests_dir = os.path.join(self.tmp_dir.name, "workspace", "test", "e2e", "manifests")
+        os.makedirs(manifests_dir, exist_ok=True)
+        with open(os.path.join(manifests_dir, "postgres.yaml"), "w", encoding="utf-8") as f:
+            f.write(
+                'CREATE DATABASE "${POSTGRES_XID_DATABASE}";\n'
+                'user: "${POSTGRES_USER}"\n'
+                'password: "${POSTGRES_PASSWORD}"\n'
+                'db: "${POSTGRES_ESS_DATABASE}"\n'
+                "port: ${POSTGRES_PORT}\n"
+            )
+
+        pg_cfg = E2EConfig(
+            project_id="test-proj",
+            spanner_instance="test-inst",
+            cluster_name="test-cluster",
+            kind_bin="kind",
+            workspace_root=os.path.join(self.tmp_dir.name, "workspace"),
+            screenshots_dir="/screenshots",
+            db_backend=DatabaseBackend.POSTGRES,
+            postgres=PostgresE2EConfig(
+                port=5433,
+                user="custom_user",
+                password="custom_password",
+                ess_database="custom_ess",
+                xid_database="custom_xid",
+            ),
+            temp_dir=self.tmp_dir.name,
+        )
+        KindClusterManager(pg_cfg).setup()
+
+        dummy_cred = os.path.join(self.tmp_dir.name, "dummy-credentials.json")
+        rendered_manifest = os.path.join(self.tmp_dir.name, "postgres.yaml")
+        self.assertTrue(os.path.exists(dummy_cred))
+        self.assertTrue(os.path.exists(rendered_manifest))
+        with open(rendered_manifest, encoding="utf-8") as f:
+            rendered = f.read()
+        self.assertIn('CREATE DATABASE "custom_xid";', rendered)
+        self.assertIn('user: "custom_user"', rendered)
+        self.assertIn('password: "custom_password"', rendered)
+        self.assertIn('db: "custom_ess"', rendered)
+        self.assertIn("port: 5433", rendered)
+        mock_run.assert_any_call(
+            [
+                "kubectl",
+                "apply",
+                "-f",
+                os.path.join(manifests_dir, "redis.yaml"),
+                "-f",
+                os.path.join(manifests_dir, "dex.yaml"),
+                "-f",
+                os.path.join(manifests_dir, "gateway_proxy.yaml"),
+                "-f",
+                rendered_manifest,
+            ]
+        )
+
+    @patch("test.e2e.lib.kind.run_cmd")
+    def test_wait_for_postgres_checks_deployment_rollout(self, mock_run):
+        self.mgr.wait_for_postgres()
+        mock_run.assert_called_once_with(
+            [
+                "kubectl",
+                "--context",
+                "kind-test-cluster",
+                "rollout",
+                "status",
+                "deployment/postgres",
+                "-n",
+                "xmc",
+                "--timeout=180s",
+            ]
+        )
+
     @patch("test.e2e.lib.kind.run_cmd")
     def test_teardown_deletes_cluster_when_not_kept(self, mock_run):
         os.makedirs(self.cfg.temp_dir, exist_ok=True)
@@ -248,6 +328,93 @@ class TestKindClusterManager(unittest.TestCase):
         self.cfg.keep_cluster = True
         self.mgr.teardown()
         mock_run.assert_not_called()
+
+    @patch("test.e2e.lib.kind.run_cmd")
+    def test_exists_returns_false_on_nonzero_exit(self, mock_run):
+        mock_run.return_value = subprocess.CompletedProcess(
+            args=[], returncode=1, stdout="test-cluster\n", stderr="err"
+        )
+        self.assertFalse(self.mgr.exists())
+
+    @patch("test.e2e.lib.kind.run_cmd")
+    def test_create_kind_cluster_ensures_namespace_creates_when_missing(self, mock_run):
+        from test.e2e.lib.kind import create_kind_cluster
+
+        mock_run.side_effect = [
+            subprocess.CompletedProcess(args=[], returncode=0, stdout=""),
+            subprocess.CompletedProcess(args=[], returncode=0, stdout=""),
+            subprocess.CompletedProcess(args=[], returncode=1, stdout=""),
+            subprocess.CompletedProcess(args=[], returncode=0, stdout=""),
+        ]
+        create_kind_cluster("dev-cluster", "/cfg/kind.yaml")
+        mock_run.assert_any_call(
+            ["kubectl", "--context", "kind-dev-cluster", "get", "namespace", "xmc"],
+            check=False,
+            capture_output=True,
+        )
+        mock_run.assert_any_call(
+            ["kubectl", "--context", "kind-dev-cluster", "create", "namespace", "xmc"]
+        )
+
+    @patch("test.e2e.lib.kind.run_cmd")
+    def test_create_kind_cluster_skips_namespace_creation_when_present(self, mock_run):
+        from test.e2e.lib.kind import create_kind_cluster
+
+        mock_run.return_value = subprocess.CompletedProcess(args=[], returncode=0, stdout="")
+        create_kind_cluster("dev-cluster", "/cfg/kind.yaml")
+        cmds = [c.args[0] for c in mock_run.call_args_list]
+        self.assertIn(["kubectl", "--context", "kind-dev-cluster", "get", "namespace", "xmc"], cmds)
+        self.assertNotIn(
+            ["kubectl", "--context", "kind-dev-cluster", "create", "namespace", "xmc"], cmds
+        )
+
+    @patch("test.e2e.lib.kind.run_cmd")
+    def test_apply_generic_secret_replace_deletes_before_creating(self, mock_run):
+        from test.e2e.lib.kind import apply_generic_secret
+
+        apply_generic_secret(
+            "my-secret",
+            "xmc",
+            files=["key.json=/tmp/key.json"],
+            literals=["tok=abc"],
+            context="kind-dev",
+            replace=True,
+        )
+        self.assertEqual(
+            mock_run.call_args_list[0],
+            unittest.mock.call(
+                [
+                    "kubectl",
+                    "--context",
+                    "kind-dev",
+                    "delete",
+                    "secret",
+                    "my-secret",
+                    "-n",
+                    "xmc",
+                    "--ignore-not-found",
+                ],
+                check=False,
+            ),
+        )
+        self.assertEqual(
+            mock_run.call_args_list[1],
+            unittest.mock.call(
+                [
+                    "kubectl",
+                    "--context",
+                    "kind-dev",
+                    "create",
+                    "secret",
+                    "generic",
+                    "my-secret",
+                    "-n",
+                    "xmc",
+                    "--from-file=key.json=/tmp/key.json",
+                    "--from-literal=tok=abc",
+                ]
+            ),
+        )
 
 
 if __name__ == "__main__":

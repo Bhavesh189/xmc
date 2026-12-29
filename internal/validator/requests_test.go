@@ -397,6 +397,8 @@ func TestValidateUpdateExperimentRequest(t *testing.T) {
 		{name: "immutable_experiment_type", req: withMaskPaths("title", "experiment_type"), wantErr: grpcerr.ErrInvalidArgument},
 		{name: "immutable_study_config", req: withMaskPaths("study_config"), wantErr: grpcerr.ErrInvalidArgument},
 		{name: "immutable_study_config_subfield", req: withMaskPaths("study_config.max_trial_budget"), wantErr: grpcerr.ErrInvalidArgument},
+		{name: "output_only_study_result", req: withMaskPaths("study_result"), wantErr: grpcerr.ErrInvalidArgument},
+		{name: "output_only_study_result_subfield", req: withMaskPaths("study_result.best_trial"), wantErr: grpcerr.ErrInvalidArgument},
 		{name: "path_sharing_an_immutable_prefix", req: withMaskPaths("study_configs"), wantErr: nil},
 	}
 
@@ -2130,7 +2132,7 @@ func TestValidateContainerNamesUnique_ResolvedSidecarName(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			err := validateContainerNamesUnique(tc.job)
+			err := validateContainerNamesUnique(tc.job, "work_unit.executable.jobset.jobs")
 			if (err != nil) != tc.wantErr {
 				t.Errorf("validateContainerNamesUnique() error = %v, wantErr %v", err, tc.wantErr)
 			}
@@ -2174,7 +2176,7 @@ func TestValidateJobSetNetwork(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			err := validateJobSetNetwork(tc.network)
+			err := validateJobSetNetwork(tc.network, "work_unit.executable.jobset")
 			if (err != nil) != tc.wantErr {
 				t.Errorf("validateJobSetNetwork() error = %v, wantErr %v", err, tc.wantErr)
 			}
@@ -2285,9 +2287,62 @@ func TestValidateJobSetCoordinator(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			err := validateJobSetCoordinator(tc.coordinator, jobs)
+			err := validateJobSetCoordinator(tc.coordinator, jobs, "work_unit.executable.jobset")
 			if (err != nil) != tc.wantErr {
 				t.Errorf("validateJobSetCoordinator() error = %v, wantErr %v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+// batchCreateRequest returns a valid batch of n requests under experiments/123, mutated by fn.
+func batchCreateRequest(n int, fn func(req *essmsgpb.BatchCreateWorkUnitsRequest)) *essmsgpb.BatchCreateWorkUnitsRequest {
+	req := &essmsgpb.BatchCreateWorkUnitsRequest{Parent: "experiments/123"}
+	for i := range n {
+		inner := prototest.Modify(baseWorkUnitReqWithSuccessPolicy, func(r *essmsgpb.CreateWorkUnitRequest) {
+			r.Parent = ""
+			r.WorkUnit.TrialId = strings.Repeat("t", i+1)
+		})
+		req.Requests = append(req.Requests, inner)
+	}
+	return prototest.Modify(req, fn)
+}
+
+func TestValidateBatchCreateWorkUnitsRequest(t *testing.T) {
+	tests := []struct {
+		name    string
+		req     *essmsgpb.BatchCreateWorkUnitsRequest
+		wantMsg string
+	}{
+		{name: "valid with empty inner parents", req: batchCreateRequest(3, nil)},
+		{name: "valid with matching inner parent", req: batchCreateRequest(2, func(r *essmsgpb.BatchCreateWorkUnitsRequest) { r.Requests[1].Parent = "experiments/123" })},
+		{name: "valid at max batch size", req: batchCreateRequest(maxBatchCreateWorkUnits, nil)},
+		{name: "valid with repeated empty trial IDs", req: batchCreateRequest(2, func(r *essmsgpb.BatchCreateWorkUnitsRequest) {
+			r.Requests[0].WorkUnit.TrialId = ""
+			r.Requests[1].WorkUnit.TrialId = ""
+		})},
+		{name: "nil request", req: nil, wantMsg: "parent must be in the format"},
+		{name: "invalid parent", req: batchCreateRequest(1, func(r *essmsgpb.BatchCreateWorkUnitsRequest) { r.Parent = "experiments/abc" }), wantMsg: "parent must be in the format"},
+		{name: "no requests", req: batchCreateRequest(0, nil), wantMsg: "between 1 and 500 requests, got 0"},
+		{name: "too many requests", req: batchCreateRequest(maxBatchCreateWorkUnits+1, nil), wantMsg: "between 1 and 500 requests, got 501"},
+		{name: "mismatched inner parent", req: batchCreateRequest(2, func(r *essmsgpb.BatchCreateWorkUnitsRequest) { r.Requests[1].Parent = "experiments/124" }), wantMsg: `requests[1]: parent must be empty or "experiments/123"`},
+		{name: "work unit ID set", req: batchCreateRequest(1, func(r *essmsgpb.BatchCreateWorkUnitsRequest) { r.Requests[0].WorkUnitId = 7 }), wantMsg: "work_unit_id must be unset"},
+		{name: "nil inner request", req: batchCreateRequest(2, func(r *essmsgpb.BatchCreateWorkUnitsRequest) { r.Requests[1] = nil }), wantMsg: "requests[1]: request cannot be nil"},
+		{name: "nil inner work unit", req: batchCreateRequest(2, func(r *essmsgpb.BatchCreateWorkUnitsRequest) { r.Requests[1].WorkUnit = nil }), wantMsg: "requests[1]: work_unit cannot be nil"},
+		{name: "invalid inner work unit", req: batchCreateRequest(1, func(r *essmsgpb.BatchCreateWorkUnitsRequest) { r.Requests[0].WorkUnit.Executable = nil }), wantMsg: "work_unit.executable cannot be nil"},
+		{name: "duplicate trial IDs", req: batchCreateRequest(3, func(r *essmsgpb.BatchCreateWorkUnitsRequest) { r.Requests[2].WorkUnit.TrialId = "t" }), wantMsg: `requests[2]: work_unit.trial_id "t" is not unique`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			xid, err := ValidateBatchCreateWorkUnitsRequest(tt.req)
+			if tt.wantMsg == "" {
+				if err != nil || xid != 123 {
+					t.Errorf("ValidateBatchCreateWorkUnitsRequest() = (%d, %v), want (123, nil)", xid, err)
+				}
+				return
+			}
+			if !errors.Is(err, grpcerr.ErrInvalidArgument) || !strings.Contains(err.Error(), tt.wantMsg) {
+				t.Errorf("ValidateBatchCreateWorkUnitsRequest() = %v, want InvalidArgument containing %q", err, tt.wantMsg)
 			}
 		})
 	}

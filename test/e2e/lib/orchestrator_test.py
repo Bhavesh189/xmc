@@ -23,7 +23,7 @@ from unittest.mock import MagicMock, patch
 
 from test.e2e.lib import cancellation
 from test.e2e.lib.cancellation import HarnessStoppedError
-from test.e2e.lib.config import E2EConfig
+from test.e2e.lib.config import DatabaseBackend, E2EConfig
 from test.e2e.lib.orchestrator import E2EOrchestrator
 from test.e2e.lib.phases import Phase, PhaseError
 
@@ -60,6 +60,7 @@ class TestE2EOrchestrator(unittest.TestCase):
         self.kind = self.orch.kind = MagicMock()
         self.builder = self.orch.builder = MagicMock()
         self.helm = self.orch.helm = MagicMock()
+        self.hpo = self.orch.hpo = MagicMock()
         self.tester = self.orch.tester = MagicMock()
         self.builder.build_all.return_value = ["img:latest"]
 
@@ -203,6 +204,84 @@ class TestE2EOrchestrator(unittest.TestCase):
 
         self.assertEqual(logs.output, ["WARNING:xmc_e2e_runner:Stopped by signal 2; tearing down."])
         self.kind.teardown.assert_called_once()
+
+    def test_run_postgres_skips_spanner_and_waits_for_postgres(self):
+        self.cfg.db_backend = DatabaseBackend.POSTGRES
+        self._mock_components()
+
+        self.orch.run()
+
+        self.spanner.setup.assert_not_called()
+        self.spanner.teardown.assert_not_called()
+        self.kind.setup.assert_called_once()
+        self.kind.wait_for_postgres.assert_called_once()
+        self.kind.load_images.assert_called_once_with(["img:latest"])
+        self.helm.deploy.assert_called_once()
+        self.tester.execute.assert_called_once()
+        self.kind.teardown.assert_called_once()
+
+    def test_run_postgres_tags_wait_failure_as_postgres_setup(self):
+        self.cfg.db_backend = DatabaseBackend.POSTGRES
+        self._mock_components()
+        self.kind.wait_for_postgres.side_effect = RuntimeError("postgres not ready")
+
+        with self.assertRaises(PhaseError) as ctx:
+            self.orch.run()
+
+        self.assertIs(ctx.exception.phase, Phase.POSTGRES_SETUP)
+        self.assertIn("postgres not ready", str(ctx.exception.__cause__))
+        self.kind.teardown.assert_called_once()
+        self.spanner.teardown.assert_not_called()
+
+    def _hpo_orch(self, *, allow_preview: bool) -> E2EOrchestrator:
+        cfg = E2EConfig(
+            "p",
+            "i",
+            "c",
+            "kind",
+            "/workspace",
+            "/s",
+            temp_dir=self.tmp_dir.name,
+            db_backend=DatabaseBackend.POSTGRES,
+            hpo=True,
+            allow_preview_profile=allow_preview,
+        )
+        return E2EOrchestrator(cfg)
+
+    def test_hpo_mode_deploy_failure_and_preview_guard(self) -> None:
+        orch = self._hpo_orch(allow_preview=True)
+        self.assertTrue(orch.builder.include_hpo)
+        orch.kind, orch.builder, orch.helm, orch.hpo, orch.tester = (MagicMock() for _ in range(5))
+        orch.builder.build_all.return_value = ["study_controller_image:latest", "xmc-vizier:0.1.24"]
+        with self.assertLogs("xmc_e2e_runner", level="WARNING"):
+            orch.run()
+        orch.helm.deploy.assert_called_once()
+        orch.hpo.deploy.assert_called_once()
+        orch.tester.execute.assert_called_once()
+
+        failing = self._hpo_orch(allow_preview=True)
+        failing.kind, failing.builder, failing.helm, failing.hpo, failing.tester = (
+            MagicMock() for _ in range(5)
+        )
+        failing.builder.build_all.return_value = ["img:latest"]
+        failing.hpo.deploy.side_effect = RuntimeError("vizier rollout failed")
+        with (
+            self.assertRaises(PhaseError) as ctx,
+            self.assertLogs("xmc_e2e_runner", level="WARNING"),
+        ):
+            failing.run()
+        self.assertIs(ctx.exception.phase, Phase.HPO_DEPLOY)
+        failing.helm.capture_diagnostics.assert_called_once()
+        failing.tester.execute.assert_not_called()
+
+        blocked = self._hpo_orch(allow_preview=False)
+        blocked.kind, blocked.builder, blocked.helm, blocked.hpo = (MagicMock() for _ in range(4))
+        with self.assertRaisesRegex(ValueError, "--allow-preview-profile"):
+            blocked.run()
+        blocked.kind.setup.assert_not_called()
+        blocked.builder.build_all.assert_not_called()
+        blocked.helm.deploy.assert_not_called()
+        blocked.hpo.deploy.assert_not_called()
 
 
 if __name__ == "__main__":

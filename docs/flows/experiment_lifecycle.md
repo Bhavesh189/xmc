@@ -30,15 +30,19 @@ sequenceDiagram
     ESS->>XID: 5. CreateXidEntry
     XID-->>ESS: 6. XidEntry (XID)
     ESS->>ESS: 7. Assemble Experiment
-    ESS->>Storage: 8. One transaction: resolve components, clamp study budget, insert experiment, pin components, record status history
+    opt STUDY with Dashboard configured
+        ESS->>XID: 7b. CreateXidEntry (child chart artifact XID, pre-commit)
+        XID-->>ESS: Child XidEntry (artifact ID)
+    end
+    ESS->>Storage: 8. One transaction: resolve components, clamp study budget, insert experiment, pin components, record status history, insert study chart & SUCCESS artifact (when configured)
     Storage-->>ESS: 9. Success
     opt STUDY
         ESS->>Redis: 10. Enqueue StudyReconcilePayload (best effort)
     end
     ESS-->>Client: 11. Experiment
     opt STUDY
-        Note over Redis,SC: Asynchronously, after the RPC returns
-        Redis-->>SC: Reconcile tick (per-study lease lock, logged)
+        Note over Redis,SC: Asynchronously, after the RPC returns (best effort)
+        Redis-->>SC: Reconcile tick (per-study lease lock, register in Vizier)
     end
 ```
 
@@ -53,7 +57,10 @@ and leaves its XID entry in place.
 rules, `experiment_type` must be a known value, and a missing or `UNSPECIFIED` `experiment_type` is
 normalized to `STANDARD` before the experiment is stored. `study_config` is required when the type
 is `STUDY` and rejected for every other type. A study config must have a single objective metric, a
-supported search algorithm, and valid parameters; see
+supported search algorithm, valid parameters, and an immutable `trial_template` (`Executable` +
+optional `Priority`) that passes `JobSetExecutable` and `${trial.<parameter_id>}` placeholder
+validation (single-job append mode or full parameter coverage via `${trial.<parameter_id>}` in
+container `args_list` entries, with `${input.*}` rejected); see
 [STUDY Experiments](../../cmd/experiment_state_server/README.md#study-experiments).
 
 **Authorization (step 3).** Because there is no XID entry to check against yet, ESS authorizes the
@@ -75,36 +82,51 @@ runs one storage transaction, serializable for experiment types with component r
 
 1. **Resolve components**: repeat the requirement check authoritatively and read the records of the
    required components and their transitive dependencies.
-2. **Clamp the study budget**: for a `STUDY`, cap `study_config.max_trial_budget` at the resolved
-   `hpo` component's `parameters.maxTrialBudget` (`1000` when missing or invalid) and attach a
-   persisted `WARNING` status message when the budget is lowered
+2. **Clamp study limits**: for a `STUDY`, independently cap `study_config.max_trial_budget` at the
+   resolved `hpo` component's `parameters.maxTrialBudget` (`1000` when missing or invalid) and
+   `study_config.max_parallel_trials` at `parameters.maxParallelTrials` (`100` when missing or
+   invalid), attaching a persisted `WARNING` status message for each lowered limit (joined with
+   `"; "` when both are lowered)
    ([`internal/experiment/studybudget.go`](../../internal/experiment/studybudget.go)).
-3. **Insert the experiment** with the effective budget.
+3. **Insert the experiment** with the effective study limits.
 4. **Pin components**: write each resolved component as an `ExperimentComponentSnapshots` row at its
    current generation, after the experiment row it references.
-5. **Record the initial status message history**, including the clamp warning.
+5. **Record the initial status message history**, including any clamp warnings.
+6. **Insert study chart and artifact (when `STUDY` and Dashboard Service is configured)**: insert
+   the deterministic experiment-level `PARALLEL_COORDINATES` chart
+   (`study-{xid}-parallel-coordinates`) with its plot row and the `SUCCESS` `ChartArtifact`
+   referencing it, using the child artifact XID allocated in step 7b (pre-commit failure of step 7b
+   increments `xmc_ess_study_chart_provisioning_failures_total{stage="artifact"}` and aborts
+   `CreateExperiment` before entering step 8).
 
 The repeated check closes the window between the pre-check and the transaction: an unmet requirement
 found there still returns `FAILED_PRECONDITION` and leaves no experiment row, while other storage
 errors return `INTERNAL`. A retried transaction starts again from the requested status and study
-config, so the budget is never clamped twice.
+config, so limits are never clamped twice and warnings are not duplicated, and reuses the same
+pre-built chart and artifact rows without re-allocating the child XID.
 
-**Study reconcile tick (step 10).** After the transaction commits, ESS publishes one
-`StudyReconcilePayload` (`{"experiment": "experiments/{xid}"}` as protojson,
-[`api/protos/task_queue/task.proto`](../../api/protos/task_queue/task.proto)) for a `STUDY` to the
-`xmc-study-reconcile-stream` Redis stream. The payload names the study only; the Study Controller
-re-reads its state from ESS. Enqueueing is best effort and bounded at 2s, and it is not cancelled
-when the client cancels the RPC: when it fails, ESS logs the error, increments
-`xmc_ess_study_reconcile_enqueue_failures_total`, and still returns the created experiment, because
-failing the RPC would make the client retry and create a duplicate study. Such a study is not
-reconciled until a future sweeper recovers it. `STANDARD` experiments enqueue nothing. The Study
-Controller ([`cmd/study_controller`](../../cmd/study_controller)) consumes the stream
-asynchronously as the `study-controller-group` consumer group under a per-study Redis lease lock
-(`xmc:study-reconcile-lock:{xid}`), acknowledging contended duplicate ticks without reconciling; a
-payload that does not name a valid experiment goes to the `xmc-study-reconcile-dlq-stream`
-dead-letter stream; see [Study Lifecycle](study_lifecycle.md) for the end-to-end topology and
-per-tick flow.
-Each submission enqueues one tick (delivered at least once); periodic ticks are not implemented yet.
+**Study post-commit hook (step 10).** After the transaction commits, ESS runs one best-effort side
+effect for a `STUDY` (`STANDARD` experiments skip it):
+
+- **Reconcile tick enqueue (step 10)**: ESS publishes one `StudyReconcilePayload`
+  (`{"experiment": "experiments/{xid}"}` as protojson,
+  [`api/protos/task_queue/task.proto`](../../api/protos/task_queue/task.proto)) to the
+  `xmc-study-reconcile-stream` Redis stream. The payload names the study only; the Study Controller
+  re-reads its state from ESS. Enqueueing is bounded at 2s and is not cancelled when the client
+  cancels the RPC: when it fails, ESS logs the error, increments
+  `xmc_ess_study_reconcile_enqueue_failures_total`, and still returns the created experiment, because
+  failing the RPC would make the client retry and create a duplicate study. Such a study is
+  recovered by the ESS `studysweep` liveness sweeper (`15s` interval / `5m` stale threshold). The Study Controller
+  ([`cmd/study_controller`](../../cmd/study_controller)) consumes the stream asynchronously as the
+  `study-controller-group` consumer group under a per-study Redis lease lock
+  (`xmc:study-reconcile-lock:{xid}`), acknowledging contended duplicate ticks without reconciling; a
+  payload that does not name a valid experiment or a `STUDY` whose `StudyConfig` fails validation
+  goes straight to the `xmc-study-reconcile-dlq-stream` dead-letter stream. Each submission enqueues
+  an initial tick (delivered at least once), and for `ACTIVE` `STUDY` experiments the Study
+  Controller schedules the next reconcile tick `10s` later in Redis (`delayed:xmc-study-reconcile-stream:*`)
+  until the study is cancelled or reaches a terminal state. See
+  [Study Lifecycle](study_lifecycle.md) for the end-to-end topology, per-tick flow, and
+  [study visualization details](study_lifecycle.md#3-study-visualization-parallel-coordinates-chart).
 
 Domain rules for assembling the experiment — defaults, derived fields, validation — live in
 [`internal/domain/experiment`](../../internal/domain/experiment), separate from the RPC handler.
@@ -134,7 +156,11 @@ sequenceDiagram
 
 `GetXidEntry` serves double duty: it authorizes the read (a caller who cannot see the entry cannot
 see the experiment) and supplies the ACL data attached to the response, so the UI can decide
-whether to render stop/restart controls without a second round trip.
+whether to render stop/restart controls without a second round trip. When `GetXidEntry` returns
+`PERMISSION_DENIED` or `INTERNAL`, ESS checks whether the caller matches the active `hpo`
+component's `parameters.studyControllerServiceAccount`; if so, it reads directly from storage and
+returns `STUDY` experiments with `acls` omitted (rejecting non-`STUDY` experiments with
+`PERMISSION_DENIED`).
 
 ### List or search experiments
 
@@ -240,9 +266,12 @@ The counts it aggregates are written by the observation loop described in
 ## 6. Artifacts
 
 Artifacts are named outputs and references attached to experiments and work units — checkpoint
-paths, dataset URIs, links to external systems. They are pure Spanner CRUD with no cluster
+paths, dataset URIs, links to external systems. They are Spanner/Postgres CRUD with no cluster
 involvement — [Shape 1](README.md#shape-1--synchronous-read) for the reads and
-[Shape 2](README.md#shape-2--synchronous-write) for the writes, with nothing bolted on.
+[Shape 2](README.md#shape-2--synchronous-write) for the writes, plus an asynchronous post-commit
+`DashboardService.CreateChart` observer for `ChartArtifact` payloads when `ess_dashboard_service_addr`
+is configured (when unset, client work-unit `ChartArtifact` writes persist `FAILED` immediately and
+`STUDY` auto-provisioning is skipped).
 
 All six artifact RPCs follow that shape, differing only in the role they require:
 

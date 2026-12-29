@@ -45,6 +45,23 @@ h1 {
     flex-direction: row;
     gap: 12px;
     align-items: center;
+    min-width: 0;
+  }
+
+  .study-badge {
+    padding: 2px 8px;
+    border-radius: 12px;
+    background: #e8f0fe;
+    color: #1967d2;
+    font-size: 11px;
+    font-weight: 500;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .experiment-title {
+    min-width: 0;
+    overflow-wrap: anywhere;
   }
 
   .priority-and-status-container {
@@ -85,6 +102,7 @@ h1 {
 
   .experiment-summary-notes {
     flex: 1 1 0;
+    min-width: 0;
 
     p {
       white-space: pre-wrap;
@@ -140,4 +158,11 @@ mat-card {
   ::ng-deep .mat-mdc-tab.mdc-tab--active .mdc-tab__text-label {
     color: #1a73e8 !important;
   }
+}
+
+.study-scorecards-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 16px;
+  padding: 16px 16px 0;
 }

@@ -14,14 +14,18 @@
 package experiment_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
 	"google.golang.org/protobuf/testing/protocmp"
 	essmsgpb "xmanager_cloud/api/protos/experiment"
 	"xmanager_cloud/internal/grpcerr"
+	"xmanager_cloud/internal/logging"
 	"xmanager_cloud/internal/storage/spanner"
 	"xmanager_cloud/internal/storage/spanner/emulator"
 	"xmanager_cloud/internal/validator"
@@ -57,5 +61,77 @@ func TestFetchExperiment_NotFound(t *testing.T) {
 	_, err := storage.FetchExperiment(ctx, 123456789)
 	if !errors.Is(err, grpcerr.ErrNotFound) {
 		t.Errorf("FetchExperiment for non-existent XID returned error %v, want %v", err, grpcerr.ErrNotFound)
+	}
+}
+
+func TestFetchExperiment_LoggingLevels(t *testing.T) {
+	const payloadSentinel = "sentinel-spanner-experiment-payload"
+	baseCtx := context.Background()
+	_, essClient := emulator.Setup(baseCtx, t)
+	store, err := spanner.NewStorage(essClient)
+	if err != nil {
+		t.Fatalf("NewStorage() failed: %v", err)
+	}
+
+	exp := spanner.BlankExperimentProto(456)
+	exp.Title = payloadSentinel
+	createdExp := spanner.CreateAndStoreExperiment(baseCtx, t, store, exp)
+
+	xid, err := validator.ValidateExperimentName(createdExp.GetName())
+	if err != nil {
+		t.Fatalf("ValidateExperimentName(%q) failed: %v", createdExp.GetName(), err)
+	}
+
+	testCases := []struct {
+		name            string
+		level           slog.Level
+		wantSubstrings  []string
+		forbidSubstring []string
+	}{
+		{
+			name:  "info logs experiment name without payload",
+			level: slog.LevelInfo,
+			wantSubstrings: []string{
+				`"Fetch experiment row"`,
+				`"Fetched experiment from storage"`,
+				`"name":"` + createdExp.GetName() + `"`,
+			},
+			forbidSubstring: []string{
+				`"Fetched experiment payload from storage"`,
+				payloadSentinel,
+			},
+		},
+		{
+			name:  "debug logs full experiment payload",
+			level: slog.LevelDebug,
+			wantSubstrings: []string{
+				`"Fetched experiment from storage"`,
+				`"Fetched experiment payload from storage"`,
+				payloadSentinel,
+			},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			ctx := logging.WithLogger(baseCtx, slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: tc.level})))
+
+			if _, err := store.FetchExperiment(ctx, xid); err != nil {
+				t.Fatalf("FetchExperiment(%d) failed: %v", xid, err)
+			}
+
+			gotLogs := logs.String()
+			for _, want := range tc.wantSubstrings {
+				if !strings.Contains(gotLogs, want) {
+					t.Errorf("logs missing %q:\n%s", want, gotLogs)
+				}
+			}
+			for _, forbid := range tc.forbidSubstring {
+				if strings.Contains(gotLogs, forbid) {
+					t.Errorf("logs unexpectedly contained %q:\n%s", forbid, gotLogs)
+				}
+			}
+		})
 	}
 }

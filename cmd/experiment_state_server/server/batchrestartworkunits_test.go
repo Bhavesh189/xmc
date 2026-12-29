@@ -336,11 +336,57 @@ func TestBatchRestartWorkUnits_DependencyFailures(t *testing.T) {
 			wantErr: grpcerr.ErrPermissionDenied,
 		},
 		{
+			name: "study_experiment_rejected",
+			xidClient: &mockXidClient{
+				checkUserAuthorizationResp: &xidmsgpb.CheckUserAuthorizationResponse{Authorized: proto.Bool(true)},
+			},
+			storage: &storage.MockStorage{
+				Experiment: &msgpb.Experiment{
+					Name:           "experiments/123",
+					ExperimentType: msgpb.Experiment_STUDY,
+				},
+				ListWorkUnitsResp: []*msgpb.WorkUnit{workUnit},
+			},
+			wantErr: grpcerr.ErrFailedPrecondition,
+		},
+		{
+			name: "empty_study_experiment_rejected",
+			xidClient: &mockXidClient{
+				checkUserAuthorizationResp: &xidmsgpb.CheckUserAuthorizationResponse{Authorized: proto.Bool(true)},
+			},
+			storage: &storage.MockStorage{
+				Experiment: &msgpb.Experiment{
+					Name:           "experiments/123",
+					ExperimentType: msgpb.Experiment_STUDY,
+				},
+			},
+			wantErr: grpcerr.ErrFailedPrecondition,
+		},
+		{
+			name: "storage_fetch_experiment_not_found",
+			xidClient: &mockXidClient{
+				checkUserAuthorizationResp: &xidmsgpb.CheckUserAuthorizationResponse{Authorized: proto.Bool(true)},
+			},
+			storage: &storage.MockStorage{
+				FetchExperimentErr: grpcerr.ErrNotFound,
+			},
+			wantErr: grpcerr.ErrNotFound,
+		},
+		{
+			name: "storage_fetch_experiment_nil_not_found",
+			xidClient: &mockXidClient{
+				checkUserAuthorizationResp: &xidmsgpb.CheckUserAuthorizationResponse{Authorized: proto.Bool(true)},
+			},
+			storage: &storage.MockStorage{},
+			wantErr: grpcerr.ErrNotFound,
+		},
+		{
 			name: "storage_list_work_units_fails",
 			xidClient: &mockXidClient{
 				checkUserAuthorizationResp: &xidmsgpb.CheckUserAuthorizationResponse{Authorized: proto.Bool(true)},
 			},
 			storage: &storage.MockStorage{
+				Experiment:       &msgpb.Experiment{Name: "experiments/123"},
 				ListWorkUnitsErr: fmt.Errorf("storage list work units failed"),
 			},
 			wantErr: grpcerr.ErrInternal,
@@ -351,6 +397,7 @@ func TestBatchRestartWorkUnits_DependencyFailures(t *testing.T) {
 				checkUserAuthorizationResp: &xidmsgpb.CheckUserAuthorizationResponse{Authorized: proto.Bool(true)},
 			},
 			storage: &storage.MockStorage{
+				Experiment:          &msgpb.Experiment{Name: "experiments/123"},
 				ListWorkUnitsResp:   []*msgpb.WorkUnit{workUnit},
 				RunInTransactionErr: fmt.Errorf("storage restart work unit executions failed"),
 			},
@@ -362,6 +409,7 @@ func TestBatchRestartWorkUnits_DependencyFailures(t *testing.T) {
 				checkUserAuthorizationResp: &xidmsgpb.CheckUserAuthorizationResponse{Authorized: proto.Bool(true)},
 			},
 			storage: &storage.MockStorage{
+				Experiment:        &msgpb.Experiment{Name: "experiments/123"},
 				ListWorkUnitsResp: []*msgpb.WorkUnit{workUnit},
 				FetchWorkUnitErr:  fmt.Errorf("work unit missing"),
 			},
@@ -435,6 +483,16 @@ func TestBatchRestartWorkUnits_TaskEnqueueFails(t *testing.T) {
 	if !errors.Is(err, grpcerr.ErrInternal) {
 		t.Errorf("BatchRestartWorkUnits() returned error %v, want %v", err, grpcerr.ErrInternal)
 	}
+	if got := len(taskQueueClient.EnqueuedTasks); got != 1 {
+		t.Fatalf("BatchRestartWorkUnits() attempted %d enqueues, want 1", got)
+	}
+	checkOperationStopped(t, storage, 123, 456)
+	checkSystemMessage(t, storage, 456, "experiments/123/workUnits/456/executions/2", &msgpb.StructuredMessage{
+		Source:         msgpb.StructuredMessage_XMANAGER_BACKEND,
+		Severity:       msgpb.StructuredMessage_FATAL,
+		UserFacingText: "Failed to restart work unit. Please try again.",
+		Parent:         "experiments/123/workUnits/456",
+	})
 }
 
 func TestBatchRestartWorkUnits_PartialFailure(t *testing.T) {
@@ -502,6 +560,9 @@ func TestBatchRestartWorkUnits_PartialFailure(t *testing.T) {
 			t.Errorf("New work unit execution for work unit %d has wrong execution ID: got %d, want 2", workUnitID, eid)
 		}
 	}
+
+	// Verify only the failed enqueue closed its operation and recorded a FATAL status message.
+	checkPartialEnqueueOperations(ctx, t, server.WorkUnitHandler.storage, xid, taskQueueClient.EnqueuedTasks, "restart", msgpb.StructuredMessage_FATAL)
 }
 
 func TestBatchRestartWorkUnits_NoCurrentExecutionFails(t *testing.T) {

@@ -44,8 +44,10 @@ const (
 	updatedTableField   = querytools.TableField("updated")
 	completedTableField = querytools.TableField("completed")
 
-	experimentTypeTableField = querytools.TableField("experiment_type")
-	studyConfigTableField    = querytools.TableField("study_config")
+	experimentTypeTableField           = querytools.TableField("experiment_type")
+	studyConfigTableField              = querytools.TableField("study_config")
+	studyFinalizationPendingTableField = querytools.TableField("study_finalization_pending")
+	studyResultTableField              = querytools.TableField("study_result")
 )
 
 // ExperimentColumns is the full list of columns in the Experiments table. It is used when fetching
@@ -66,6 +68,8 @@ var ExperimentColumns = []string{
 	"CompleteTime",
 	"ExperimentType",
 	"StudyConfig",
+	"StudyFinalizationPending",
+	"StudyResult",
 }
 
 // ExperimentUpdateColumns is the list of columns that can be mutated in the Experiments table.
@@ -88,6 +92,8 @@ var ExperimentStatusUpdateColumns = []string{
 	"Status",
 	"UpdateTime",
 	"CompleteTime",
+	"StudyFinalizationPending",
+	"StudyResult",
 }
 
 // ExperimentResourcesUpdateColumns is the list of columns that can be mutated in the Experiments
@@ -215,6 +221,19 @@ var (
 				QueryLiteral: safesql.New("e.StudyConfig"),
 				Selectable:   true,
 			},
+			studyFinalizationPendingTableField: {
+				Name:            studyFinalizationPendingTableField,
+				QueryLiteral:    safesql.New("IFNULL(e.StudyFinalizationPending, FALSE)"),
+				SelectSQLString: safesql.New("e.StudyFinalizationPending"),
+				Type:            filtervisitor.Boolean,
+				Selectable:      true,
+			},
+			// Selectable only: the column holds an opaque proto, so it is not filterable.
+			studyResultTableField: {
+				Name:         studyResultTableField,
+				QueryLiteral: safesql.New("e.StudyResult"),
+				Selectable:   true,
+			},
 		},
 		OrderedIndicesWithSortDirection: []querytools.UserOrderedIndex{
 			{TableField: bitReversedXidTableField, SortOrder: querytools.Asc},
@@ -243,6 +262,8 @@ var (
 		completedTableField,
 		experimentTypeTableField,
 		studyConfigTableField,
+		studyFinalizationPendingTableField,
+		studyResultTableField,
 	}
 
 	// ExperimentsFullTextFields is the list of fields that can be used for full text search for Experiments queries.

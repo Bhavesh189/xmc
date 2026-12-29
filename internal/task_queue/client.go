@@ -38,6 +38,7 @@ import (
 	"golang.org/x/sync/singleflight"
 	"google.golang.org/api/iamcredentials/v1"
 	"google.golang.org/api/option"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 
@@ -140,6 +141,39 @@ func NewOidcTokenProvider(cfg OidcTokenProviderConfig) *OidcTokenProvider {
 	}
 }
 
+// TokenSourceFunc returns a function that fetches a cached OIDC token for audience with a 10-second
+// per-call timeout.
+func (p *OidcTokenProvider) TokenSourceFunc(audience string) func(context.Context) (string, error) {
+	return func(reqCtx context.Context) (string, error) {
+		reqCtx, cancel := context.WithTimeout(reqCtx, 10*time.Second)
+		defer cancel()
+		return p.GenerateToken(reqCtx, "", audience)
+	}
+}
+
+// PerRPCCredentials returns gRPC PerRPCCredentials that attach a cached OIDC Bearer token for
+// audience to each outgoing plaintext in-cluster RPC.
+func (p *OidcTokenProvider) PerRPCCredentials(audience string) credentials.PerRPCCredentials {
+	return &oidcPerRPCCredentials{tokenFn: p.TokenSourceFunc(audience)}
+}
+
+type oidcPerRPCCredentials struct {
+	tokenFn func(context.Context) (string, error)
+}
+
+func (c *oidcPerRPCCredentials) GetRequestMetadata(ctx context.Context, _ ...string) (map[string]string, error) {
+	tok, err := c.tokenFn(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("obtain OIDC bearer token: %w", err)
+	}
+	if tok == "" {
+		return nil, fmt.Errorf("obtain OIDC bearer token: empty token")
+	}
+	return map[string]string{"authorization": "Bearer " + tok}, nil
+}
+
+func (c *oidcPerRPCCredentials) RequireTransportSecurity() bool { return false }
+
 // GenerateToken fetches or returns a cached signed OIDC token.
 func (p *OidcTokenProvider) GenerateToken(ctx context.Context, invokerSA, audience string) (string, error) {
 	if err := ctx.Err(); err != nil {
@@ -154,7 +188,7 @@ func (p *OidcTokenProvider) GenerateToken(ctx context.Context, invokerSA, audien
 	}
 	p.mu.RUnlock()
 
-	res, err, _ := p.sfGroup.Do("fetchToken", func() (any, error) {
+	ch := p.sfGroup.DoChan("fetchToken", func() (any, error) {
 		p.mu.RLock()
 		if p.token != "" && time.Now().Add(1*time.Minute).Before(p.expiry) {
 			token := p.token
@@ -163,7 +197,9 @@ func (p *OidcTokenProvider) GenerateToken(ctx context.Context, invokerSA, audien
 		}
 		p.mu.RUnlock()
 
-		token, ttl, err := p.fetchToken(ctx)
+		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		token, ttl, err := p.fetchToken(fetchCtx)
 		if err != nil {
 			return "", err
 		}
@@ -175,14 +211,20 @@ func (p *OidcTokenProvider) GenerateToken(ctx context.Context, invokerSA, audien
 
 		return token, nil
 	})
-	if err != nil {
-		return "", err
+
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case res := <-ch:
+		if res.Err != nil {
+			return "", res.Err
+		}
+		token, ok := res.Val.(string)
+		if !ok {
+			return "", fmt.Errorf("unexpected token type from singleflight: %T", res.Val)
+		}
+		return token, nil
 	}
-	token, ok := res.(string)
-	if !ok {
-		return "", fmt.Errorf("unexpected token type from singleflight: %T", res)
-	}
-	return token, nil
 }
 
 func (p *OidcTokenProvider) buildTokenRequest(ctx context.Context) (*http.Request, error) {
@@ -288,15 +330,25 @@ func WithRedisPublisher(publisher redisclient.Publisher) Option {
 	}
 }
 
+// WithRedisContextTimeout makes the default Redis publisher's socket reads and writes honor the
+// deadline of each call's context instead of only go-redis's fixed read and write timeouts. It has
+// no effect when WithRedisPublisher supplies the publisher.
+func WithRedisContextTimeout() Option {
+	return func(c *Client) {
+		c.redisContextTimeout = true
+	}
+}
+
 type Client struct {
-	invokerSA        string
-	gcpProjectID     string
-	actuatorURL      string
-	actuatorAudience string
-	signer           func() (jwt.Signer, error)
-	signatureTTL     time.Duration
-	redisClient      redisclient.Publisher
-	tokenProvider    TokenProvider
+	invokerSA           string
+	gcpProjectID        string
+	actuatorURL         string
+	actuatorAudience    string
+	signer              func() (jwt.Signer, error)
+	signatureTTL        time.Duration
+	redisClient         redisclient.Publisher
+	redisContextTimeout bool
+	tokenProvider       TokenProvider
 }
 
 // New creates a new Client instance.
@@ -311,12 +363,6 @@ func New(ctx context.Context, projectID, invokerSA, actuatorURL, actuatorAudienc
 		ttl = DefaultSignatureTTLSeconds
 	}
 
-	redisConfig := redisclient.Config{
-		Addr: redisAddr,
-	}
-	redisClient := redisclient.NewPublisher(redisConfig, constants.RedisStream)
-	logging.Info(ctx, "Initialized Redis task queue publisher")
-
 	c := &Client{
 		invokerSA:        invokerSA,
 		gcpProjectID:     projectID,
@@ -324,11 +370,16 @@ func New(ctx context.Context, projectID, invokerSA, actuatorURL, actuatorAudienc
 		actuatorAudience: aud,
 		signer:           signer,
 		signatureTTL:     time.Duration(ttl) * time.Second,
-		redisClient:      redisClient,
 	}
 
 	for _, opt := range opts {
 		opt(c)
+	}
+
+	if c.redisClient == nil {
+		redisConfig := redisclient.Config{Addr: redisAddr, ContextTimeoutEnabled: c.redisContextTimeout}
+		c.redisClient = redisclient.NewPublisher(redisConfig, constants.RedisStream)
+		logging.Info(ctx, "Initialized Redis task queue publisher", "context_timeout_enabled", c.redisContextTimeout)
 	}
 
 	if c.tokenProvider == nil {
@@ -349,6 +400,104 @@ func (c *Client) EnqueueResumedWorkUnitTask(ctx context.Context, target string, 
 }
 
 func (c *Client) enqueueTask(ctx context.Context, target string, workUnit *essmsgpb.WorkUnit, action *actuatortaskpb.Action, operationName string, resumptionRunID string, resumptionTime time.Time) error {
+	if c.redisClient == nil {
+		logging.Error(ctx, "Redis client is not configured")
+		return fmt.Errorf("redis client is not configured")
+	}
+	body, signature, err := c.signedPayload(ctx, target, workUnit, action, operationName, resumptionRunID, resumptionTime)
+	if err != nil {
+		return err
+	}
+	oidcTokenString, err := c.generateOIDCToken(ctx)
+	if err != nil {
+		return err
+	}
+	redisMsg, err := redisTaskMessage(ctx, body, signature, oidcTokenString)
+	if err != nil {
+		return err
+	}
+	if err := c.redisClient.AddMessage(ctx, redisMsg, "0"); err != nil {
+		return fmt.Errorf("failed to add message to redis: %w", err)
+	}
+	return nil
+}
+
+// WorkUnitTask is one work unit actuation task of a batch passed to EnqueueWorkUnitTasks.
+type WorkUnitTask struct {
+	Target        string
+	WorkUnit      *essmsgpb.WorkUnit
+	Action        *actuatortaskpb.Action
+	OperationName string
+}
+
+// EnqueueWorkUnitTasks signs each task, attaches one OIDC token shared by the batch, and enqueues
+// all tasks in a single pipelined round trip. It returns one error per task, nil for the tasks that
+// were enqueued. An empty tasks returns nil without minting a token or calling Redis; without a
+// Redis client every task fails.
+func (c *Client) EnqueueWorkUnitTasks(ctx context.Context, tasks []WorkUnitTask) []error {
+	if len(tasks) == 0 {
+		return nil
+	}
+	if c.redisClient == nil {
+		logging.Error(ctx, "Redis client is not configured")
+		return failAllTasks(len(tasks), fmt.Errorf("redis client is not configured"))
+	}
+	oidcTokenString, err := c.generateOIDCToken(ctx)
+	if err != nil {
+		return failAllTasks(len(tasks), err)
+	}
+	errs := make([]error, len(tasks))
+	msgs := make([]string, 0, len(tasks))
+	msgTasks := make([]int, 0, len(tasks))
+	for i, t := range tasks {
+		msg, err := c.batchTaskMessage(ctx, t, oidcTokenString)
+		if err != nil {
+			errs[i] = err
+			continue
+		}
+		msgs = append(msgs, msg)
+		msgTasks = append(msgTasks, i)
+	}
+	recordRedisResults(errs, msgTasks, c.redisClient.AddMessages(ctx, msgs))
+	return errs
+}
+
+// failAllTasks returns n copies of err, one per task of a batch.
+func failAllTasks(n int, err error) []error {
+	errs := make([]error, n)
+	for i := range errs {
+		errs[i] = err
+	}
+	return errs
+}
+
+// recordRedisResults stores in errs the Redis result of each sent message j, which belongs to task
+// msgTasks[j]. A message without a result is failed rather than assumed to be enqueued.
+func recordRedisResults(errs []error, msgTasks []int, results []error) {
+	for j, i := range msgTasks {
+		switch {
+		case j >= len(results):
+			errs[i] = fmt.Errorf("no response from redis for this message")
+		case results[j] != nil:
+			errs[i] = fmt.Errorf("failed to add message to redis: %w", results[j])
+		}
+	}
+}
+
+func (c *Client) batchTaskMessage(ctx context.Context, t WorkUnitTask, oidcTokenString string) (string, error) {
+	body, signature, err := c.signedPayload(ctx, t.Target, t.WorkUnit, t.Action, t.OperationName, "", time.Time{})
+	if err != nil {
+		return "", err
+	}
+	return redisTaskMessage(ctx, body, signature, oidcTokenString)
+}
+
+// signedPayload returns the protojson actuator payload of a task and its signature. It fails when
+// action is nil.
+func (c *Client) signedPayload(ctx context.Context, target string, workUnit *essmsgpb.WorkUnit, action *actuatortaskpb.Action, operationName string, resumptionRunID string, resumptionTime time.Time) ([]byte, string, error) {
+	if action == nil {
+		return nil, "", fmt.Errorf("action of task %q must not be nil", target)
+	}
 	now := timestamppb.Now()
 
 	traceID, ok := logging.OperationID(ctx)
@@ -380,36 +529,40 @@ func (c *Client) enqueueTask(ctx context.Context, target string, workUnit *essms
 	body, err := protojson.Marshal(payload)
 	if err != nil {
 		logging.Warn(ctx, "Failed to marshal actuator payload", "error", err)
-		return fmt.Errorf("failed to marshal actuator payload: %w", err)
+		return nil, "", fmt.Errorf("failed to marshal actuator payload: %w", err)
 	}
 
 	bodyHash := calculateSHA256(body)
 	jwtToken, err := c.createJwtToken(bodyHash)
 	if err != nil {
 		logging.Warn(ctx, "Failed to create message signature", "error", err)
-		return fmt.Errorf("failed to create message signature: %w", err)
+		return nil, "", fmt.Errorf("failed to create message signature: %w", err)
 	}
+	return body, jwtToken, nil
+}
 
+func (c *Client) generateOIDCToken(ctx context.Context) (string, error) {
 	oidcTokenString, err := c.tokenProvider.GenerateToken(ctx, c.invokerSA, c.actuatorAudience)
 	if err != nil {
 		logging.Warn(ctx, "Failed to generate OIDC token for redis task", "error", err)
-		return fmt.Errorf("failed to generate OIDC token for redis task: %w", err)
+		return "", fmt.Errorf("failed to generate OIDC token for redis task: %w", err)
 	}
+	return oidcTokenString, nil
+}
 
+// redisTaskMessage wraps a signed payload and an OIDC token into a JSON RedisTask message.
+func redisTaskMessage(ctx context.Context, body []byte, signature, oidcTokenString string) (string, error) {
 	msg := interfaces.RedisTask{
 		Payload:   body,
-		Signature: jwtToken,
+		Signature: signature,
 		OidcToken: oidcTokenString,
 	}
 	redisMsg, err := json.Marshal(msg)
 	if err != nil {
 		logging.Warn(ctx, "Failed to marshal redis message", "error", err)
-		return fmt.Errorf("failed to marshal redis message: %w", err)
+		return "", fmt.Errorf("failed to marshal redis message: %w", err)
 	}
-	if err := c.redisClient.AddMessage(ctx, string(redisMsg), "0"); err != nil {
-		return fmt.Errorf("failed to add message to redis: %w", err)
-	}
-	return nil
+	return string(redisMsg), nil
 }
 
 // Close cleans up the underlying client resources.

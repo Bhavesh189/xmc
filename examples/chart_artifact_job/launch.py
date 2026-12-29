@@ -41,6 +41,7 @@ from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
 import dotenv
+import xm_cloud
 from absl import app
 from google.protobuf import json_format
 from training_metrics import (
@@ -57,8 +58,7 @@ from xdash import (
     scatter_plot,
     summary_kpi_plot,
 )
-from xmanager import xm_cloud
-from xmanager.xm_cloud import snapshot_code
+from xm_cloud import snapshot_code
 from xmanager_cloud.experiment_state_server.proto import (
     api_pb2 as ess_api_pb2,
     artifact_pb2,
@@ -119,8 +119,7 @@ def _resolve_dashboard_endpoint() -> str:
 
     endpoint = xmanager_endpoint
     for prefix in ("dns:///", "dns://", "grpc://", "https://", "http://"):
-        if endpoint.startswith(prefix):
-            endpoint = endpoint[len(prefix) :]
+        endpoint = endpoint.removeprefix(prefix)
     endpoint = endpoint.split(":")[0]  # Remove port if present
 
     if endpoint.startswith("grpc.api."):
@@ -200,8 +199,10 @@ def build_worker_env(xid: int, seed: str) -> list[work_unit_pb2.EnvVar]:
     """Resolves the environment the worker container runs with.
 
     The pod never sees `worker.env` or `.env`, so every knob the worker reads has to be
-    forwarded explicitly. The actuator injects `XMC_WORK_UNIT_ID` and `XMC_EXECUTION_ID`,
-    but not `XMC_XID`, so the launcher supplies it alongside the gateway address.
+    forwarded explicitly. The actuator injects `XMC_XID`, `XMC_WORK_UNIT_ID`, and
+    `XMC_EXECUTION_ID` from pod labels with platform precedence (stripping any duplicate
+    user `XMC_XID`); `launch.py` still passes `XMC_XID` alongside `XMC_GATEWAY_URL` for
+    backwards compatibility with older clusters.
 
     Args:
         xid: Experiment ID the worker tags its metrics with.
@@ -352,8 +353,8 @@ def create_chart_artifact(
     """Attaches the ChartArtifact to the work unit.
 
     Only `title` and `metric_names` may be supplied: the server rejects client-set
-    `chart`, `status` and `error_message`, marks the artifact PROVISIONING, and fills
-    those fields once it has provisioned its own chart resource.
+    `chart`, `status` and `error_message`, marks the artifact PROVISIONING (FAILED if ESS
+    has no Dashboard Service), and fills those fields once it provisions its chart.
 
     The UI does not render `Artifact.url` for chart payloads, so the dashboard link is
     repeated in the notes and carried by the companion URL artifact.

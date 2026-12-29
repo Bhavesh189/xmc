@@ -53,7 +53,7 @@ Before editing files, identify which 3P wrapper mode the component uses in [`pkg
 ```mermaid
 flowchart TD
     CR["Component CR\n(COMPONENT_TYPE_CUSTOM_3P_WRAPPER)"] --> Mode{"Has spec.wrapperRef?"}
-    Mode -->|"No (Mode A: Operator-less)"| Probe["Active HTTP/TCP Health Probe\n(healthprobe.ResolveProbeEndpoint)"]
+    Mode -->|"No (Mode A: Operator-less)"| Probe["Active HTTP/TCP/gRPC Health Probe\n(healthprobe.ResolveProbeEndpoint)"]
     Probe --> CoordsA["Publish status.access.envVars\n(ENDPOINT, HOST, PORT, SCHEME, SECRET_NAME)"]
     CoordsA --> ConsumerA["Go Consumer Resolves CR + Secret\n• pkg/clickhouse/componentconfig (hot-swap)\n• pkg/bigquery/componentconfig (hot-swap)\n• cmd/ingestion_gateway (startup)"]
 
@@ -154,7 +154,7 @@ Check all four consumer invariants when modifying a resolver or client:
      - **Cold start against an incompatible ClickHouse server**: `Provider.Ping` fails → `dashboard-service` `/readyz` returns HTTP `503` and logs the exact version mismatch.
      - **Live hot-swap to a misconfigured/incompatible ClickHouse target**: `rebuildIfChanged` fails safely, logs a warning, and **keeps the existing healthy `DataEngine` serving traffic**!
 4. **Kubernetes RBAC for Secrets**:
-   - If the contract introduces a new Secret reference, remember that `dashboard-service`'s `Role` ([`deploy/helm/templates/dashboard-service/`](../../deploy/helm/templates/dashboard-service/)) scopes `secrets` `get` access by `resourceNames` (`metrics.clickhouse.secretName`). Document and enforce any RBAC alignment in `deploy/helm` (or in [`deploy/profiles/stable-2026a/components/ingestion-gateway/`](../../deploy/profiles/stable-2026a/components/ingestion-gateway/) + [`deploy/helm/templates/components/rbac.yaml`](../../deploy/helm/templates/components/rbac.yaml) when `ingestion-gateway` needs Secret access for Redpanda SASL/TLS).
+   - If the contract introduces a new Secret reference, remember that `dashboard-service`'s `Role` ([`deploy/helm/templates/dashboard-service/`](../../deploy/helm/templates/dashboard-service/)) scopes `secrets` `get` access by `resourceNames` (`metrics.clickhouse.existingSecret`, falling back to `metrics.clickhouse.secretName`). Document and enforce any RBAC alignment in `deploy/helm` (or in [`deploy/profiles/stable-2026a/components/ingestion-gateway/`](../../deploy/profiles/stable-2026a/components/ingestion-gateway/) + [`deploy/helm/templates/components/rbac.yaml`](../../deploy/helm/templates/components/rbac.yaml) when `ingestion-gateway` needs Secret access for Redpanda SASL/TLS).
 
 ### Step 4: Align Upstream Schemas, Dev Addons & Migration Tooling
 
@@ -237,10 +237,10 @@ When validating on a live GKE cluster (via `tools/dev_env/dev_env.py gke-upgrade
 
 1. **Provision BYO Addons & Enable `dashboard-service` (Dev/Test Clusters)**:
    - Run `./deploy/addons/metrics/setup_metrics_addons.sh` before expecting `Component/clickhouse` or `dashboard-service` to turn `Ready=True`.
-   - Ensure your deployment YAML sets `dashboard_service_deployment_enabled: true` (and removes retired pre-`1.0.0` keys `enable_metrics`, `ingestion_gateway_deployment_enabled`, and `enable_components`, which `dev_env.py` rejects). Enabling `dashboard-service` also renders `Secret/clickhouse-secret` in the release namespace automatically when CSI mode is inactive ([`clickhouse-secret.yaml`](../../deploy/helm/templates/metrics/clickhouse-secret.yaml)).
+   - Ensure your deployment YAML sets `dashboard_service_deployment_enabled: true` (and removes retired pre-`1.0.0` keys `enable_metrics`, `ingestion_gateway_deployment_enabled`, and `enable_components`, which `dev_env.py` rejects). Enabling `dashboard-service` also renders `Secret/clickhouse-secret` in the release namespace automatically when CSI mode is inactive and `metrics.clickhouse.existingSecret` is empty ([`clickhouse-secret.yaml`](../../deploy/helm/templates/metrics/clickhouse-secret.yaml)).
 2. **`helm upgrade --reset-then-reuse-values` Sticky Overrides Pitfall**:
    - `dev_env.py gke-upgrade --profile-values` upgrades `xmc-profile` with `--reset-then-reuse-values`. Removing a key from your `profile-values.yaml` does **not** erase an override stored in the previous `xmc-profile` Helm release revision!
-   - If a contract update removes a retired parameter from `values.schema.json` and an existing cluster's `xmc-profile` release previously set that key, run a one-time `helm upgrade xmc-profile ./deploy/profiles/stable-2026a -n xmc --reset-values -f <complete-profile-values.yaml> --wait` to purge the stale key from Helm release storage.
+   - If a contract update removes a retired parameter from `values.schema.json` and an existing cluster's `xmc-profile` release previously set that key, run a one-time `helm upgrade xmc-profile ./deploy/profiles/stable-2026a -n xmc --reset-values -f <complete-profile-values.yaml>` to purge the stale key from Helm release storage.
 3. **`dashboard-service` Startup vs. Hot-Swap Boundary**:
    - `dashboard-service` decides **at pod startup** whether `Component/clickhouse` (or `Component/bigquery`) is enabled (`COMPONENT_STATE_DISABLED` counts as disabled).
    - If `Component/clickhouse` is enabled for the **first time** after `dashboard-service` is already running, wait for `xmc-bridge` to mark it `Ready=True` and restart `dashboard-service` once:

@@ -16,8 +16,11 @@ package config
 
 import (
 	"flag"
+	"log/slog"
 	"os"
 	"testing"
+
+	"xmanager_cloud/internal/auth"
 )
 
 func TestConfig_Validate(t *testing.T) {
@@ -137,5 +140,22 @@ func TestConfig_RegisterConfigs(t *testing.T) {
 	}
 	if c.JWKSURL != "https://auth.example.com/keys" {
 		t.Errorf("c.JWKSURL = %q, want %q", c.JWKSURL, "https://auth.example.com/keys")
+	}
+}
+
+func TestLoad_IAPIssuer(t *testing.T) {
+	origCfg, origLogger := cfg, slog.Default()
+	t.Cleanup(func() {
+		cfg = origCfg
+		slog.SetDefault(origLogger)
+	})
+
+	cfg = Config{Port: "50051"}
+	t.Setenv("IAP_EXPECTED_HTTP_AUDIENCE", "http-aud")
+	t.Setenv("IAP_EXPECTED_GRPC_AUDIENCE", "grpc-aud")
+	t.Setenv(auth.EnvIAPExpectedIssuer, "https://iap.example.com")
+
+	if got := Load().IAPIssuer; got != "https://iap.example.com" {
+		t.Errorf("Load().IAPIssuer = %q, want %q", got, "https://iap.example.com")
 	}
 }

@@ -14,6 +14,7 @@
 """Unit tests for xdash builder classes and plot helpers."""
 
 import unittest
+from typing import Any
 
 from xdash._protos import messages_pb2
 from xdash.builders import (
@@ -24,6 +25,7 @@ from xdash.builders import (
     scatter_plot,
     summary_kpi_plot,
     validate_chart_id,
+    validate_dashboard_id,
 )
 
 
@@ -182,6 +184,7 @@ class BuildersTest(unittest.TestCase):
         with self.assertRaises(ValueError) as cm:
             DashboardBuilder().set_title("D1").add_chart(messages_pb2.Chart(title="No name"))
         self.assertIn("chart.name", str(cm.exception))
+        self.assertIn("create_charts()", str(cm.exception))
 
     def test_add_chart_id_rejects_resource_names_and_blanks(self) -> None:
         builder = DashboardBuilder().set_title("D1")
@@ -205,10 +208,11 @@ class BuildersTest(unittest.TestCase):
                 chart_id_from_name(blank)
 
     def test_chart_id_from_name_accepts_every_chart_pattern(self) -> None:
-        # All three patterns the Chart resource declares, including the top-level one
-        # that has no parent collection before "charts".
+        # All four patterns the Chart resource declares, including the experiment-level
+        # pattern and the top-level one that has no parent collection before "charts".
         for name in (
             "experiments/1001/workUnits/1/charts/c1",
+            "experiments/1001/charts/c1",
             "charts/c1",
             "dashboards/d1/charts/c1",
         ):
@@ -230,6 +234,19 @@ class BuildersTest(unittest.TestCase):
 
     def test_validate_chart_id_strips_surrounding_whitespace(self) -> None:
         self.assertEqual(validate_chart_id("  c1  "), "c1")
+
+    def test_validate_dashboard_id(self) -> None:
+        self.assertEqual(validate_dashboard_id("  d1  "), "d1")
+        for bad in ("", "   ", "\t\n", "dashboards/d1", "a/b"):
+            with self.subTest(dashboard_id=bad), self.assertRaises(ValueError):
+                validate_dashboard_id(bad)
+
+    def test_validate_resource_ids_reject_non_strings(self) -> None:
+        for fn in (validate_chart_id, validate_dashboard_id):
+            for non_str in (123, None, ["id"]):
+                bad_value: Any = non_str
+                with self.subTest(fn=fn.__name__, value=non_str), self.assertRaises(TypeError):
+                    fn(bad_value)
 
     def test_dashboard_builder_requires_title(self) -> None:
         builder = DashboardBuilder(name="dashboards/empty")
