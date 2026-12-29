@@ -18,17 +18,17 @@ limitations under the License.
     <div class="row-between">
       <mat-card-title class="scorecard-title">Best Observed Trial</mat-card-title>
       @if (goalLabel(); as label) {
-        <span class="goal-chip" data-testid="study-best-trial-goal">{{ label }}</span>
+        <span class="chip chip-info" data-testid="study-best-trial-goal">{{ label }}</span>
       }
     </div>
     @if (bestTrial(); as best) {
-      <div class="objective-row">
+      <div class="meta-row">
         <span class="objective-value" data-testid="study-best-trial-objective">{{
           best.objectiveValue
         }}</span>
         <span class="muted-text" data-testid="study-best-trial-metric">{{ best.metricId }}</span>
       </div>
-      <div class="identity-row">
+      <div class="meta-row">
         <a
           class="wid-link"
           data-testid="study-best-trial-wid-link"
@@ -46,15 +46,15 @@ limitations under the License.
           >
         }
       </div>
-      @if (nonCompletedLabel(); as stateLabel) {
-        <span data-testid="study-best-trial-non-completed" [class]="nonCompletedClass()">{{
-          stateLabel
+      @if (nonCompletedBadge(); as badge) {
+        <span data-testid="study-best-trial-non-completed" [class]="badge.cssClass">{{
+          badge.label
         }}</span>
       }
       @if (best.parameters.length) {
         <dl class="params-list" data-testid="study-best-trial-params">
           @for (param of best.parameters; track param.name) {
-            <div class="param-item" data-testid="study-best-trial-param">
+            <div data-testid="study-best-trial-param">
               <dt class="muted-text">{{ param.name }}</dt>
               <dd class="param-value">{{ formatParamValue(param.value) }}</dd>
             </div>

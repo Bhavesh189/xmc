@@ -21,7 +21,11 @@ import {
 } from 'app/service/dashboard_models';
 import { cleanState } from 'app/testing/test';
 
-import { compareWorkUnitIdsAsc, selectBestObservedTrial } from './study_best_trial';
+import {
+  BestObservedTrial,
+  compareWorkUnitIdsAsc,
+  selectBestObservedTrial,
+} from './study_best_trial';
 
 const DEFAULT_AXES: ParallelAxis[] = [
   { parameterId: 'lr', scaleType: 'LOG', doubleRange: { minValue: 0.0001, maxValue: 0.1 } },
@@ -33,46 +37,49 @@ const DEFAULT_AXES: ParallelAxis[] = [
   { parameterId: 'dropout', scaleType: 'LINEAR', doubleRange: { minValue: 0, maxValue: 0.5 } },
 ];
 
-function makeTrajectory(overrides: Partial<RunTrajectory> & { wid: string }): RunTrajectory {
-  return {
-    state: 'COMPLETED',
-    numericValues: {},
-    categoricalValues: {},
-    ...overrides,
-  };
-}
+const traj = (
+  wid: string,
+  objectiveValue?: number,
+  extra: Partial<RunTrajectory> = {},
+): RunTrajectory => ({
+  wid,
+  state: 'COMPLETED',
+  numericValues: {},
+  categoricalValues: {},
+  ...(objectiveValue !== undefined ? { objectiveValue } : {}),
+  ...extra,
+});
 
-function makeData(overrides: Partial<ParallelCoordinatesData> = {}): ParallelCoordinatesData {
-  return {
-    axes: DEFAULT_AXES.map((axis) => ({ ...axis })),
-    objective: { metricId: 'val_loss', goal: 'MINIMIZE', minValue: 0, maxValue: 1 },
-    trajectories: [],
-    ...overrides,
-  };
-}
+const makeData = (overrides: Partial<ParallelCoordinatesData> = {}): ParallelCoordinatesData => ({
+  axes: DEFAULT_AXES.map((a) => ({ ...a })),
+  objective: { metricId: 'val_loss', goal: 'MINIMIZE', minValue: 0, maxValue: 1 },
+  trajectories: [],
+  ...overrides,
+});
+
+const expectOk = (data: ParallelCoordinatesData): BestObservedTrial => {
+  const result = selectBestObservedTrial(data);
+  expect(result.status).toBe('ok');
+  if (result.status !== 'ok') throw new Error(`Expected ok, got ${result.status}`);
+  return result.trial;
+};
 
 describe('study_best_trial', () => {
   const state: { baselineData: ParallelCoordinatesData } = cleanState(
     () => ({
       baselineData: makeData({
         trajectories: [
-          makeTrajectory({
-            wid: '10',
+          traj('10', 0.42, {
             trialId: 'trial-10',
-            objectiveValue: 0.42,
             numericValues: { lr: 0.01, dropout: 0.2 },
             categoricalValues: { optimizer: 'sgd' },
           }),
-          makeTrajectory({
-            wid: '2',
+          traj('2', 0.15, {
             trialId: 'trial-2',
-            objectiveValue: 0.15,
             numericValues: { lr: 0.001, dropout: 0.1 },
             categoricalValues: { optimizer: 'adam' },
           }),
-          makeTrajectory({
-            wid: '3',
-            objectiveValue: 0.85,
+          traj('3', 0.85, {
             numericValues: { lr: 0.05, dropout: 0.4 },
             categoricalValues: { optimizer: 'sgd' },
           }),
@@ -82,325 +89,226 @@ describe('study_best_trial', () => {
     beforeEach,
   );
 
-  describe('compareWorkUnitIdsAsc', () => {
-    it('compares unsigned decimal IDs numerically including >53-bit integers', () => {
-      expect(compareWorkUnitIdsAsc('2', '10')).toBe(-1);
-      expect(compareWorkUnitIdsAsc('10', '2')).toBe(1);
-      expect(compareWorkUnitIdsAsc('42', '42')).toBe(0);
-      expect(compareWorkUnitIdsAsc('9007199254740992', '9007199254740993')).toBe(-1);
-      expect(compareWorkUnitIdsAsc('9007199254740993', '9007199254740992')).toBe(1);
-      expect(compareWorkUnitIdsAsc('18446744073709551615', '18446744073709551616')).toBe(-1);
-    });
-
-    it('breaks leading-zero BigInt equality deterministically by UTF-16 order', () => {
-      expect(compareWorkUnitIdsAsc('01', '1')).toBe(-1);
-      expect(compareWorkUnitIdsAsc('1', '01')).toBe(1);
-    });
-
-    it('falls back to lexicographical string order when either wid is not unsigned decimal', () => {
-      expect(compareWorkUnitIdsAsc('trial-a', 'trial-b')).toBe(-1);
-      expect(compareWorkUnitIdsAsc('trial-b', 'trial-a')).toBe(1);
-      expect(compareWorkUnitIdsAsc('-1', '2')).toBe(-1);
-      expect(compareWorkUnitIdsAsc('10', 'abc')).toBe(-1);
-      expect(compareWorkUnitIdsAsc('abc', '10')).toBe(1);
-      expect(compareWorkUnitIdsAsc(' 2', '10')).toBe(-1);
-    });
+  it('compares unsigned decimal wids via BigInt (>53-bit & leading zeros) with lexicographical fallback', () => {
+    const cases: Array<[string, string, number]> = [
+      ['2', '10', -1],
+      ['10', '2', 1],
+      ['42', '42', 0],
+      ['9007199254740992', '9007199254740993', -1],
+      ['9007199254740993', '9007199254740992', 1],
+      ['18446744073709551615', '18446744073709551616', -1],
+      ['01', '1', -1],
+      ['1', '01', 1],
+      ['trial-a', 'trial-b', -1],
+      ['trial-b', 'trial-a', 1],
+      ['-1', '2', -1],
+      ['10', 'abc', -1],
+      ['abc', '10', 1],
+      [' 2', '10', -1],
+    ];
+    for (const [a, b, expected] of cases) expect(compareWorkUnitIdsAsc(a, b)).toBe(expected);
   });
 
-  describe('goal validation and empty measurements', () => {
-    it('returns unsupported-goal when objective is missing or goal is unspecified/unknown', () => {
-      const noObjective = makeData({
-        objective: undefined,
-        trajectories: [makeTrajectory({ wid: '1', objectiveValue: 0.5 })],
-      });
-      expect(selectBestObservedTrial(noObjective)).toEqual({
-        status: 'unsupported-goal',
-        goal: undefined,
-      });
-
-      const unspecified = makeData({
-        objective: { metricId: 'loss', goal: 'GOAL_TYPE_UNSPECIFIED', minValue: 0, maxValue: 1 },
-        trajectories: [makeTrajectory({ wid: '1', objectiveValue: 0.5 })],
-      });
-      expect(selectBestObservedTrial(unspecified)).toEqual({
-        status: 'unsupported-goal',
-        goal: 'GOAL_TYPE_UNSPECIFIED',
-      });
-
-      const unknownGoal = makeData({
-        objective: {
-          metricId: 'loss',
-          goal: 'TARGET' as unknown as ObjectiveGoalType,
-          minValue: 0,
-          maxValue: 1,
-        },
-        trajectories: [makeTrajectory({ wid: '1', objectiveValue: 0.5 })],
-      });
-      expect(selectBestObservedTrial(unknownGoal)).toEqual({
-        status: 'unsupported-goal',
-        goal: 'TARGET',
-      });
+  it('returns unsupported-goal for missing/unspecified/unknown goal and no-measurements for unmeasured data', () => {
+    const sample = [traj('1', 0.5)];
+    expect(
+      selectBestObservedTrial(makeData({ objective: undefined, trajectories: sample })),
+    ).toEqual({
+      status: 'unsupported-goal',
+      goal: undefined,
     });
-
-    it('returns no-measurements when trajectories are empty or all lack finite objectiveValue', () => {
-      expect(selectBestObservedTrial(makeData({ trajectories: [] }))).toEqual({
-        status: 'no-measurements',
-      });
-
-      const onlyInvalid = makeData({
-        trajectories: [
-          makeTrajectory({ wid: '1' }),
-          makeTrajectory({ wid: '2', objectiveValue: Number.NaN }),
-          makeTrajectory({ wid: '3', objectiveValue: Number.POSITIVE_INFINITY }),
-          makeTrajectory({ wid: '4', objectiveValue: Number.NEGATIVE_INFINITY }),
-          makeTrajectory({ wid: '5', objectiveValue: null as unknown as number }),
-        ],
-      });
-      expect(selectBestObservedTrial(onlyInvalid)).toEqual({
-        status: 'no-measurements',
-      });
+    const badGoals: ObjectiveGoalType[] = [
+      'GOAL_TYPE_UNSPECIFIED',
+      'TARGET' as unknown as ObjectiveGoalType,
+    ];
+    for (const goal of badGoals) {
+      expect(
+        selectBestObservedTrial(
+          makeData({
+            objective: { metricId: 'loss', goal, minValue: 0, maxValue: 1 },
+            trajectories: sample,
+          }),
+        ),
+      ).toEqual({ status: 'unsupported-goal', goal });
+    }
+    expect(selectBestObservedTrial(makeData({ trajectories: [] }))).toEqual({
+      status: 'no-measurements',
     });
-  });
-
-  describe('goal-directed extremum selection', () => {
-    it('selects the minimum finite objective for MINIMIZE without mutating input', () => {
-      const originalOrder = state.baselineData.trajectories.map((t) => t.wid);
-      const result = selectBestObservedTrial(state.baselineData);
-
-      expect(result).toEqual({
-        status: 'ok',
-        trial: {
-          wid: '2',
-          trialId: 'trial-2',
-          objectiveValue: 0.15,
-          metricId: 'val_loss',
-          goal: 'MINIMIZE',
-          tiedCount: 1,
-          state: 'COMPLETED',
-          isNonCompleted: false,
-          parameters: [
-            { name: 'lr', value: 0.001 },
-            { name: 'optimizer', value: 'adam' },
-            { name: 'dropout', value: 0.1 },
+    expect(
+      selectBestObservedTrial(
+        makeData({
+          trajectories: [
+            traj('1'),
+            traj('2', Number.NaN),
+            traj('3', Number.POSITIVE_INFINITY),
+            traj('4', Number.NEGATIVE_INFINITY),
+            traj('5', null as unknown as number),
           ],
-        },
-      });
-      expect(state.baselineData.trajectories.map((t) => t.wid)).toEqual(originalOrder);
-    });
+        }),
+      ),
+    ).toEqual({ status: 'no-measurements' });
+  });
 
-    it('selects the maximum finite objective for MAXIMIZE and omits absent trialId', () => {
-      const maxData = makeData({
+  it('selects MINIMIZE and MAXIMIZE extrema without mutating input and omits absent trialId', () => {
+    const originalOrder = state.baselineData.trajectories.map((t) => t.wid);
+    expect(selectBestObservedTrial(state.baselineData)).toEqual({
+      status: 'ok',
+      trial: {
+        wid: '2',
+        trialId: 'trial-2',
+        objectiveValue: 0.15,
+        metricId: 'val_loss',
+        goal: 'MINIMIZE',
+        tiedCount: 1,
+        state: 'COMPLETED',
+        isNonCompleted: false,
+        parameters: [
+          { name: 'lr', value: 0.001 },
+          { name: 'optimizer', value: 'adam' },
+          { name: 'dropout', value: 0.1 },
+        ],
+      },
+    });
+    expect(state.baselineData.trajectories.map((t) => t.wid)).toEqual(originalOrder);
+
+    const maxTrial = expectOk(
+      makeData({
         objective: { metricId: 'accuracy', goal: 'MAXIMIZE', minValue: 0, maxValue: 1 },
         trajectories: state.baselineData.trajectories,
-      });
-      const result = selectBestObservedTrial(maxData);
-
-      expect(result.status).toBe('ok');
-      if (result.status !== 'ok') return;
-      expect(result.trial.wid).toBe('3');
-      expect('trialId' in result.trial).toBe(false);
-      expect(result.trial.objectiveValue).toBe(0.85);
-      expect(result.trial.metricId).toBe('accuracy');
-      expect(result.trial.goal).toBe('MAXIMIZE');
-      expect(result.trial.tiedCount).toBe(1);
-    });
-
-    it('preserves genuine 0 and negative values while ignoring undefined and non-finite values', () => {
-      const minZeroWins = makeData({
-        trajectories: [
-          makeTrajectory({ wid: '1', objectiveValue: undefined }),
-          makeTrajectory({ wid: '2', objectiveValue: Number.NaN }),
-          makeTrajectory({ wid: '3', objectiveValue: Number.NEGATIVE_INFINITY }),
-          makeTrajectory({ wid: '4', objectiveValue: 0.25 }),
-          makeTrajectory({ wid: '5', objectiveValue: 0 }),
-        ],
-      });
-      const minResult = selectBestObservedTrial(minZeroWins);
-      expect(minResult.status).toBe('ok');
-      if (minResult.status === 'ok') {
-        expect(minResult.trial.wid).toBe('5');
-        expect(minResult.trial.objectiveValue).toBe(0);
-      }
-
-      const maxZeroWinsOverNegatives = makeData({
-        objective: { metricId: 'reward', goal: 'MAXIMIZE', minValue: -10, maxValue: 0 },
-        trajectories: [
-          makeTrajectory({ wid: '1', objectiveValue: Number.POSITIVE_INFINITY }),
-          makeTrajectory({ wid: '2', objectiveValue: -5.5 }),
-          makeTrajectory({ wid: '3', objectiveValue: 0 }),
-          makeTrajectory({ wid: '4', objectiveValue: -0.01 }),
-        ],
-      });
-      const maxZeroResult = selectBestObservedTrial(maxZeroWinsOverNegatives);
-      expect(maxZeroResult.status).toBe('ok');
-      if (maxZeroResult.status === 'ok') {
-        expect(maxZeroResult.trial.wid).toBe('3');
-        expect(maxZeroResult.trial.objectiveValue).toBe(0);
-      }
-
-      const maxZeroLosesToPositive = makeData({
-        objective: { metricId: 'reward', goal: 'MAXIMIZE', minValue: -1, maxValue: 2 },
-        trajectories: [
-          makeTrajectory({ wid: '1', objectiveValue: 0 }),
-          makeTrajectory({ wid: '2', objectiveValue: 1.25 }),
-        ],
-      });
-      const maxPosResult = selectBestObservedTrial(maxZeroLosesToPositive);
-      expect(maxPosResult.status).toBe('ok');
-      if (maxPosResult.status === 'ok') {
-        expect(maxPosResult.trial.wid).toBe('2');
-        expect(maxPosResult.trial.objectiveValue).toBe(1.25);
-      }
-
-      const minNegativeWins = makeData({
-        trajectories: [
-          makeTrajectory({ wid: '1', objectiveValue: 0 }),
-          makeTrajectory({ wid: '2', objectiveValue: -3.5 }),
-          makeTrajectory({ wid: '3', objectiveValue: -1.2 }),
-        ],
-      });
-      const minNegResult = selectBestObservedTrial(minNegativeWins);
-      expect(minNegResult.status).toBe('ok');
-      if (minNegResult.status === 'ok') {
-        expect(minNegResult.trial.wid).toBe('2');
-        expect(minNegResult.trial.objectiveValue).toBe(-3.5);
-      }
-    });
-  });
-
-  describe('lossless tie-breaking and identity', () => {
-    it('breaks exact ties by lowest BigInt wid for >53-bit IDs and tracks tiedCount accurately', () => {
-      const tiedData = makeData({
-        trajectories: [
-          makeTrajectory({ wid: '9007199254740999', objectiveValue: 0.5 }),
-          makeTrajectory({ wid: '9007199254740998', objectiveValue: 0.5 }),
-          makeTrajectory({ wid: '9007199254740993', trialId: 't-high', objectiveValue: 0.1 }),
-          makeTrajectory({ wid: '9007199254740995', objectiveValue: 0.1 }),
-          makeTrajectory({ wid: '9007199254740992', trialId: 't-low', objectiveValue: 0.1 }),
-        ],
-      });
-      const result = selectBestObservedTrial(tiedData);
-
-      expect(result.status).toBe('ok');
-      if (result.status !== 'ok') return;
-      expect(result.trial.wid).toBe('9007199254740992');
-      expect(result.trial.trialId).toBe('t-low');
-      expect(result.trial.objectiveValue).toBe(0.1);
-      expect(result.trial.tiedCount).toBe(3);
-    });
-
-    it('breaks ties with lexicographical fallback for non-decimal wids', () => {
-      const nonDecimal = makeData({
-        objective: { metricId: 'score', goal: 'MAXIMIZE', minValue: 0, maxValue: 1 },
-        trajectories: [
-          makeTrajectory({ wid: 'run-b', objectiveValue: 0.9 }),
-          makeTrajectory({ wid: 'run-a', objectiveValue: 0.9 }),
-        ],
-      });
-      const result = selectBestObservedTrial(nonDecimal);
-
-      expect(result.status).toBe('ok');
-      if (result.status !== 'ok') return;
-      expect(result.trial.wid).toBe('run-a');
-      expect(result.trial.tiedCount).toBe(2);
-    });
-
-    it('preserves strict raw wid identity across duplicate parameter sets and rounded-near objectives', () => {
-      const sharedNumeric = { lr: 0.001, dropout: 0 };
-      const sharedCategorical = { optimizer: '' };
-      const nearValues = makeData({
-        trajectories: [
-          makeTrajectory({
-            wid: '100',
-            objectiveValue: 0.10000002,
-            numericValues: sharedNumeric,
-            categoricalValues: sharedCategorical,
-          }),
-          makeTrajectory({
-            wid: '200',
-            objectiveValue: 0.10000001,
-            numericValues: sharedNumeric,
-            categoricalValues: sharedCategorical,
-          }),
-        ],
-      });
-      const result = selectBestObservedTrial(nearValues);
-
-      expect(result.status).toBe('ok');
-      if (result.status !== 'ok') return;
-      expect(result.trial.wid).toBe('200');
-      expect(result.trial.objectiveValue).toBe(0.10000001);
-      expect(result.trial.tiedCount).toBe(1);
-      expect(result.trial.parameters).toEqual([
-        { name: 'lr', value: 0.001 },
-        { name: 'optimizer', value: '' },
-        { name: 'dropout', value: 0 },
-      ]);
-    });
-  });
-
-  describe('non-completed state flagging and ordered parameter summary', () => {
-    it.each<TrajectoryWorkUnitState>(['RUNNING', 'STOPPED', 'FAILED', 'INITIALIZING'])(
-      'flags isNonCompleted=true and preserves state when winner is %s',
-      (winnerState) => {
-        const data = makeData({
-          trajectories: [
-            makeTrajectory({ wid: '1', state: 'COMPLETED', objectiveValue: 0.5 }),
-            makeTrajectory({ wid: '2', state: winnerState, objectiveValue: 0.1 }),
-          ],
-        });
-        const result = selectBestObservedTrial(data);
-
-        expect(result.status).toBe('ok');
-        if (result.status !== 'ok') return;
-        expect(result.trial.wid).toBe('2');
-        expect(result.trial.state).toBe(winnerState);
-        expect(result.trial.isNonCompleted).toBe(true);
-      },
+      }),
     );
+    expect([
+      maxTrial.wid,
+      maxTrial.objectiveValue,
+      maxTrial.metricId,
+      maxTrial.goal,
+      maxTrial.tiedCount,
+    ]).toEqual(['3', 0.85, 'accuracy', 'MAXIMIZE', 1]);
+    expect('trialId' in maxTrial).toBe(false);
+  });
 
-    it('builds parameters in data.axes order preserving 0 and "" while omitting absent/non-finite entries', () => {
-      const axes: ParallelAxis[] = [
-        {
-          parameterId: 'optimizer',
-          scaleType: 'SCALE_TYPE_UNSPECIFIED',
-          categoricalValues: ['', 'adam'],
-        },
-        {
-          parameterId: 'absent_num',
-          scaleType: 'LINEAR',
-          doubleRange: { minValue: 0, maxValue: 1 },
-        },
-        { parameterId: 'dropout', scaleType: 'LINEAR', doubleRange: { minValue: 0, maxValue: 1 } },
-        {
-          parameterId: 'absent_cat',
-          scaleType: 'SCALE_TYPE_UNSPECIFIED',
-          categoricalValues: ['a', 'b'],
-        },
-        { parameterId: 'nan_num', scaleType: 'LINEAR', doubleRange: { minValue: 0, maxValue: 1 } },
-        { parameterId: 'toString', scaleType: 'LINEAR', doubleRange: { minValue: 0, maxValue: 1 } },
-      ];
-      const data = makeData({
+  it('preserves genuine 0 and negative objectives while ignoring undefined and non-finite values', () => {
+    const minZero = expectOk(
+      makeData({
+        trajectories: [
+          traj('1'),
+          traj('2', Number.NaN),
+          traj('3', Number.NEGATIVE_INFINITY),
+          traj('4', 0.25),
+          traj('5', 0),
+        ],
+      }),
+    );
+    expect([minZero.wid, minZero.objectiveValue]).toEqual(['5', 0]);
+
+    const maxObj = { metricId: 'reward', goal: 'MAXIMIZE' as const, minValue: -10, maxValue: 2 };
+    const maxZero = expectOk(
+      makeData({
+        objective: maxObj,
+        trajectories: [
+          traj('1', Number.POSITIVE_INFINITY),
+          traj('2', -5.5),
+          traj('3', 0),
+          traj('4', -0.01),
+        ],
+      }),
+    );
+    expect([maxZero.wid, maxZero.objectiveValue]).toEqual(['3', 0]);
+
+    const maxPos = expectOk(
+      makeData({ objective: maxObj, trajectories: [traj('1', 0), traj('2', 1.25)] }),
+    );
+    expect([maxPos.wid, maxPos.objectiveValue]).toEqual(['2', 1.25]);
+
+    const minNeg = expectOk(
+      makeData({ trajectories: [traj('1', 0), traj('2', -3.5), traj('3', -1.2)] }),
+    );
+    expect([minNeg.wid, minNeg.objectiveValue]).toEqual(['2', -3.5]);
+  });
+
+  it('breaks ties via >53-bit BigInt wid or lexicographical fallback and keys strictly by raw wid', () => {
+    const tied = expectOk(
+      makeData({
+        trajectories: [
+          traj('9007199254740999', 0.5),
+          traj('9007199254740998', 0.5),
+          traj('9007199254740993', 0.1, { trialId: 't-high' }),
+          traj('9007199254740995', 0.1),
+          traj('9007199254740992', 0.1, { trialId: 't-low' }),
+        ],
+      }),
+    );
+    expect([tied.wid, tied.trialId, tied.objectiveValue, tied.tiedCount]).toEqual([
+      '9007199254740992',
+      't-low',
+      0.1,
+      3,
+    ]);
+
+    const nonDecimal = expectOk(
+      makeData({
+        objective: { metricId: 'score', goal: 'MAXIMIZE', minValue: 0, maxValue: 1 },
+        trajectories: [traj('run-b', 0.9), traj('run-a', 0.9)],
+      }),
+    );
+    expect([nonDecimal.wid, nonDecimal.tiedCount]).toEqual(['run-a', 2]);
+
+    const shared = {
+      numericValues: { lr: 0.001, dropout: 0 },
+      categoricalValues: { optimizer: '' },
+    };
+    const near = expectOk(
+      makeData({
+        trajectories: [traj('100', 0.10000002, shared), traj('200', 0.10000001, shared)],
+      }),
+    );
+    expect([near.wid, near.tiedCount]).toEqual(['200', 1]);
+    expect(near.parameters).toEqual([
+      { name: 'lr', value: 0.001 },
+      { name: 'optimizer', value: '' },
+      { name: 'dropout', value: 0 },
+    ]);
+  });
+
+  it.each<TrajectoryWorkUnitState>(['RUNNING', 'STOPPED', 'FAILED', 'INITIALIZING'])(
+    'flags isNonCompleted=true and preserves state when winner is %s',
+    (winnerState) => {
+      const trial = expectOk(
+        makeData({ trajectories: [traj('1', 0.5), traj('2', 0.1, { state: winnerState })] }),
+      );
+      expect([trial.wid, trial.state, trial.isNonCompleted]).toEqual(['2', winnerState, true]);
+    },
+  );
+
+  it('orders parameters by data.axes preserving 0 and "" while omitting absent/non-finite/prototype keys', () => {
+    const axes: ParallelAxis[] = [
+      {
+        parameterId: 'optimizer',
+        scaleType: 'SCALE_TYPE_UNSPECIFIED',
+        categoricalValues: ['', 'adam'],
+      },
+      { parameterId: 'absent_num', scaleType: 'LINEAR', doubleRange: { minValue: 0, maxValue: 1 } },
+      { parameterId: 'dropout', scaleType: 'LINEAR', doubleRange: { minValue: 0, maxValue: 1 } },
+      { parameterId: 'absent_cat', scaleType: 'SCALE_TYPE_UNSPECIFIED', categoricalValues: ['a'] },
+      { parameterId: 'nan_num', scaleType: 'LINEAR', doubleRange: { minValue: 0, maxValue: 1 } },
+      { parameterId: 'toString', scaleType: 'LINEAR', doubleRange: { minValue: 0, maxValue: 1 } },
+    ];
+    const trial = expectOk(
+      makeData({
         axes,
         trajectories: [
-          makeTrajectory({
-            wid: '7',
+          traj('7', 0.2, {
             trialId: '',
-            objectiveValue: 0.2,
             numericValues: { dropout: 0, nan_num: Number.NaN, extra_unlisted: 99 },
             categoricalValues: { optimizer: '' },
           }),
         ],
-      });
-      const result = selectBestObservedTrial(data);
-
-      expect(result.status).toBe('ok');
-      if (result.status !== 'ok') return;
-      expect('trialId' in result.trial).toBe(false);
-      expect(result.trial.parameters).toEqual([
-        { name: 'optimizer', value: '' },
-        { name: 'dropout', value: 0 },
-      ]);
-    });
+      }),
+    );
+    expect('trialId' in trial).toBe(false);
+    expect(trial.parameters).toEqual([
+      { name: 'optimizer', value: '' },
+      { name: 'dropout', value: 0 },
+    ]);
   });
 });

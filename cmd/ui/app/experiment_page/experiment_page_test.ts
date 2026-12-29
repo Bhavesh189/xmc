@@ -430,48 +430,28 @@ describe('ExperimentPage Component', () => {
     state.experimentService.getExperiment.mockReturnValue(
       of({ ...MOCK_EXPERIMENT, experimentType: 'STUDY' }),
     );
+    const parallelCoordinatesData = {
+      axes: [],
+      objective: { metricId: 'val_loss', goal: 'MINIMIZE' as const, minValue: 0.1, maxValue: 0.9 },
+      trajectories: [
+        {
+          wid: '4',
+          state: 'COMPLETED' as const,
+          objectiveValue: 0.12,
+          numericValues: {},
+          categoricalValues: {},
+        },
+      ],
+    };
     state.dashboardService.getChartData.mockReturnValue(
-      of({
-        plotsData: [
-          {
-            type: 'PARALLEL_COORDINATES',
-            parallelCoordinatesData: {
-              axes: [
-                {
-                  parameterId: 'lr',
-                  scaleType: 'LOG',
-                  doubleRange: { minValue: 0.001, maxValue: 0.1 },
-                },
-              ],
-              objective: { metricId: 'val_loss', goal: 'MINIMIZE', minValue: 0.1, maxValue: 0.9 },
-              trajectories: [
-                {
-                  wid: '10',
-                  state: 'COMPLETED',
-                  objectiveValue: 0.45,
-                  numericValues: { lr: 0.01 },
-                  categoricalValues: {},
-                },
-                {
-                  wid: '4',
-                  state: 'COMPLETED',
-                  objectiveValue: 0.12,
-                  numericValues: { lr: 0.001 },
-                  categoricalValues: {},
-                },
-              ],
-            },
-          },
-        ],
-      }),
+      of({ plotsData: [{ type: 'PARALLEL_COORDINATES', parallelCoordinatesData }] }),
     );
     const comp = bootstrap(ExperimentPage);
     const harness = await getHarness(ExperimentPageHarness);
     expect(await harness.hasParallelCoordinatesDashboard()).toBe(true);
     expect(await harness.hasWorkUnitsTable()).toBe(false);
     const bestCard = await harness.getStudyBestTrialScorecard();
-    expect(await bestCard.getObjective()).toBe('0.12');
-    expect(await bestCard.getWidText()).toBe('WID 4');
+    expect([await bestCard.getObjective(), await bestCard.getWidText()]).toEqual(['0.12', 'WID 4']);
 
     comp.refresh();
     expect(state.dashboardService.getChartData).toHaveBeenCalledTimes(2);

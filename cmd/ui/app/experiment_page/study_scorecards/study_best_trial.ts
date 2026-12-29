@@ -52,30 +52,23 @@ type MeasuredTrajectory = RunTrajectory & { readonly objectiveValue: number };
 export function compareWorkUnitIdsAsc(a: string, b: string): number {
   if (a === b) return 0;
   if (UNSIGNED_DECIMAL_PATTERN.test(a) && UNSIGNED_DECIMAL_PATTERN.test(b)) {
-    const left = BigInt(a);
-    const right = BigInt(b);
+    const [left, right] = [BigInt(a), BigInt(b)];
     if (left !== right) return left < right ? -1 : 1;
   }
   return a < b ? -1 : 1;
 }
 
-function isSupportedGoal(goal: ObjectiveGoalType | undefined): goal is SupportedObjectiveGoal {
-  return goal === 'MINIMIZE' || goal === 'MAXIMIZE';
-}
+const isSupportedGoal = (goal: ObjectiveGoalType | undefined): goal is SupportedObjectiveGoal =>
+  goal === 'MINIMIZE' || goal === 'MAXIMIZE';
 
-function hasFiniteObjective(trajectory: RunTrajectory): trajectory is MeasuredTrajectory {
-  return (
-    typeof trajectory.objectiveValue === 'number' && Number.isFinite(trajectory.objectiveValue)
-  );
-}
+const hasFiniteObjective = (trajectory: RunTrajectory): trajectory is MeasuredTrajectory =>
+  typeof trajectory.objectiveValue === 'number' && Number.isFinite(trajectory.objectiveValue);
 
-function isBetterObjective(
+const isBetterObjective = (
   candidate: number,
   current: number,
   goal: SupportedObjectiveGoal,
-): boolean {
-  return goal === 'MINIMIZE' ? candidate < current : candidate > current;
-}
+): boolean => (goal === 'MINIMIZE' ? candidate < current : candidate > current);
 
 function findBestTrajectory(
   measured: readonly MeasuredTrajectory[],
@@ -91,24 +84,21 @@ function findBestTrajectory(
     }
     if (candidate.objectiveValue !== winner.objectiveValue) continue;
     tiedCount += 1;
-    if (compareWorkUnitIdsAsc(candidate.wid, winner.wid) < 0) {
-      winner = candidate;
-    }
+    if (compareWorkUnitIdsAsc(candidate.wid, winner.wid) < 0) winner = candidate;
   }
   return { winner, tiedCount };
 }
 
-function readAxisValue(trajectory: RunTrajectory, axis: ParallelAxis): number | string | undefined {
+function readAxisValue(t: RunTrajectory, axis: ParallelAxis): number | string | undefined {
   if (axis.categoricalValues != null) {
-    const map = trajectory.categoricalValues;
+    const map = t.categoricalValues;
     if (!map || !Object.hasOwn(map, axis.parameterId)) return undefined;
-    const value = map[axis.parameterId];
-    return typeof value === 'string' ? value : undefined;
+    return typeof map[axis.parameterId] === 'string' ? map[axis.parameterId] : undefined;
   }
-  const map = trajectory.numericValues;
+  const map = t.numericValues;
   if (!map || !Object.hasOwn(map, axis.parameterId)) return undefined;
-  const value = map[axis.parameterId];
-  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+  const val = map[axis.parameterId];
+  return typeof val === 'number' && Number.isFinite(val) ? val : undefined;
 }
 
 function buildOrderedParameters(
@@ -118,9 +108,7 @@ function buildOrderedParameters(
   const parameters: BestObservedParameter[] = [];
   for (const axis of axes) {
     const value = readAxisValue(trajectory, axis);
-    if (value !== undefined) {
-      parameters.push({ name: axis.parameterId, value });
-    }
+    if (value !== undefined) parameters.push({ name: axis.parameterId, value });
   }
   return parameters;
 }
@@ -128,24 +116,22 @@ function buildOrderedParameters(
 /** Selects the best observed trial across full, unfiltered parallel-coordinates data. */
 export function selectBestObservedTrial(data: ParallelCoordinatesData): BestObservedTrialResult {
   const goal = data.objective?.goal;
-  if (!isSupportedGoal(goal)) {
-    return { status: 'unsupported-goal', goal };
-  }
+  if (!isSupportedGoal(goal)) return { status: 'unsupported-goal', goal };
   const measured = (data.trajectories ?? []).filter(hasFiniteObjective);
-  if (measured.length === 0) {
-    return { status: 'no-measurements' };
-  }
+  if (measured.length === 0) return { status: 'no-measurements' };
   const { winner, tiedCount } = findBestTrajectory(measured, goal);
-  const trial: BestObservedTrial = {
-    wid: winner.wid,
-    ...(winner.trialId ? { trialId: winner.trialId } : {}),
-    objectiveValue: winner.objectiveValue,
-    metricId: data.objective!.metricId,
-    goal,
-    tiedCount,
-    state: winner.state,
-    isNonCompleted: winner.state !== 'COMPLETED',
-    parameters: buildOrderedParameters(winner, data.axes ?? []),
+  return {
+    status: 'ok',
+    trial: {
+      wid: winner.wid,
+      ...(winner.trialId ? { trialId: winner.trialId } : {}),
+      objectiveValue: winner.objectiveValue,
+      metricId: data.objective!.metricId,
+      goal,
+      tiedCount,
+      state: winner.state,
+      isNonCompleted: winner.state !== 'COMPLETED',
+      parameters: buildOrderedParameters(winner, data.axes ?? []),
+    },
   };
-  return { status: 'ok', trial };
 }

@@ -73,17 +73,13 @@ class TestStudyBestTrialHost {
 
 describe('StudyBestTrialScorecard', () => {
   cleanState(() => {
-    setupModule({
-      imports: [TestStudyBestTrialHost],
-      providers: [provideRouter([])],
-    });
+    setupModule({ imports: [TestStudyBestTrialHost], providers: [provideRouter([])] });
     return {};
   }, beforeEach);
 
   it('renders best observed trial with lossless wid link, trialId, tie note, and ordered params', async () => {
     bootstrap(TestStudyBestTrialHost);
     const harness = await getHarness(StudyBestTrialScorecardHarness);
-
     expect(await harness.getTitle()).toBe('Best Observed Trial');
     expect(await harness.getGoal()).toBe('Minimize');
     expect(await harness.getObjective()).toBe('0');
@@ -99,10 +95,11 @@ describe('StudyBestTrialScorecard', () => {
   it('flags non-completed winning trials and handles empty, loading, unavailable, and unsupported-goal states', async () => {
     const host = bootstrap(TestStudyBestTrialHost);
     const harness = await getHarness(StudyBestTrialScorecardHarness);
+    const maxObj = { metricId: 'acc', goal: 'MAXIMIZE' as const, minValue: 0, maxValue: 1 };
 
     host.parallelData.set({
       axes: [],
-      objective: { metricId: 'acc', goal: 'MAXIMIZE', minValue: 0, maxValue: 1 },
+      objective: maxObj,
       trajectories: [
         {
           wid: '5',
@@ -120,7 +117,7 @@ describe('StudyBestTrialScorecard', () => {
 
     host.parallelData.set({
       axes: [],
-      objective: { metricId: 'acc', goal: 'MAXIMIZE', minValue: 0, maxValue: 1 },
+      objective: maxObj,
       trajectories: [
         {
           wid: '6',

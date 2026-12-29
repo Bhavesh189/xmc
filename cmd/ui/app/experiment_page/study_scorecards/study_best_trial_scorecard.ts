@@ -18,29 +18,20 @@ import { RouterLink } from '@angular/router';
 
 import { ParallelCoordinatesData, TrajectoryWorkUnitState } from 'app/service/dashboard_models';
 
-import {
-  BestObservedTrialResult,
-  selectBestObservedTrial,
-  SupportedObjectiveGoal,
-} from './study_best_trial';
+import { selectBestObservedTrial, SupportedObjectiveGoal } from './study_best_trial';
 
 const GOAL_LABELS: Readonly<Record<SupportedObjectiveGoal, string>> = {
   MINIMIZE: 'Minimize',
   MAXIMIZE: 'Maximize',
 };
 
-const NON_COMPLETED_LABELS: Readonly<Partial<Record<TrajectoryWorkUnitState, string>>> = {
-  RUNNING: 'Running (non-completed)',
-  STOPPED: 'Stopped (non-completed)',
-  FAILED: 'Failed (non-completed)',
-  PARTIALLY_FAILED: 'Partially failed (non-completed)',
-};
-
-const NON_COMPLETED_CLASSES: Readonly<Partial<Record<TrajectoryWorkUnitState, string>>> = {
-  RUNNING: 'state-chip state-running',
-  STOPPED: 'state-chip state-stopped',
-  FAILED: 'state-chip state-failed',
-  PARTIALLY_FAILED: 'state-chip state-failed',
+const NON_COMPLETED_BADGES: Readonly<
+  Partial<Record<TrajectoryWorkUnitState, { readonly label: string; readonly cssClass: string }>>
+> = {
+  RUNNING: { label: 'Running (non-completed)', cssClass: 'chip chip-info' },
+  STOPPED: { label: 'Stopped (non-completed)', cssClass: 'chip' },
+  FAILED: { label: 'Failed (non-completed)', cssClass: 'chip chip-error' },
+  PARTIALLY_FAILED: { label: 'Partially failed (non-completed)', cssClass: 'chip chip-error' },
 };
 
 /** Displays the study-wide best observed trial derived from unfiltered parallel-coordinates data. */
@@ -58,34 +49,28 @@ export class StudyBestTrialScorecard {
   readonly loading = input<boolean>(false);
   readonly unavailableReason = input<string | null>(null);
 
-  protected readonly selection = computed<BestObservedTrialResult | null>(() => {
+  protected readonly selection = computed(() => {
     const data = this.parallelData();
     return data ? selectBestObservedTrial(data) : null;
   });
-
   protected readonly bestTrial = computed(() => {
     const result = this.selection();
     return result?.status === 'ok' ? result.trial : null;
   });
-
   protected readonly goalLabel = computed(() => {
     const trial = this.bestTrial();
     return trial ? GOAL_LABELS[trial.goal] : null;
   });
-
-  protected readonly nonCompletedLabel = computed(() => {
+  protected readonly nonCompletedBadge = computed(() => {
     const trial = this.bestTrial();
     if (!trial?.isNonCompleted) return null;
-    return NON_COMPLETED_LABELS[trial.state] ?? `${trial.state} (non-completed)`;
+    return (
+      NON_COMPLETED_BADGES[trial.state] ?? {
+        label: `${trial.state} (non-completed)`,
+        cssClass: 'chip',
+      }
+    );
   });
-
-  protected readonly nonCompletedClass = computed(() => {
-    const trial = this.bestTrial();
-    return trial?.isNonCompleted
-      ? (NON_COMPLETED_CLASSES[trial.state] ?? 'state-chip state-other')
-      : '';
-  });
-
   protected readonly emptyMessage = computed(() => {
     if (this.loading() && !this.parallelData()) return 'Loading best observed trial…';
     if (this.unavailableReason()) return this.unavailableReason()!;
@@ -93,7 +78,6 @@ export class StudyBestTrialScorecard {
       ? 'Objective goal is not specified.'
       : 'No measured trials yet.';
   });
-
   protected readonly formatParamValue = (value: number | string): string =>
     value === '' ? '""' : String(value);
 }
