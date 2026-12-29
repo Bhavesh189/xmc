@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	longrunningpb "cloud.google.com/go/longrunning/autogen/longrunningpb"
 	"github.com/google/go-cmp/cmp"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -90,11 +91,13 @@ func TestBatchCreateWorkUnits_OnEveryBackend(t *testing.T) {
 				for i, trialID := range batch {
 					wus[i] = newTrialRequest(trialID)
 				}
-				if _, err := workunit.BatchCreateWorkUnits(ctx, st, batchXID, studyControllerGSA, wus); err != nil {
+				created, ops, err := workunit.BatchCreateWorkUnits(ctx, st, batchXID, studyControllerGSA, wus)
+				if err != nil {
 					t.Fatalf("BatchCreateWorkUnits(%v) failed: %v", batch, err)
 				}
+				assertCommittedCreateOps(ctx, t, st, created, ops, studyControllerGSA)
 			}
-			_, err := workunit.BatchCreateWorkUnits(ctx, st, batchXID, "alice@example.com", []*essmsgpb.WorkUnit{newTrialRequest("t6")})
+			_, _, err := workunit.BatchCreateWorkUnits(ctx, st, batchXID, "alice@example.com", []*essmsgpb.WorkUnit{newTrialRequest("t6")})
 			if status.Code(err) != codes.PermissionDenied {
 				t.Errorf("BatchCreateWorkUnits(other caller) = %v, want PermissionDenied", err)
 			}
@@ -156,7 +159,7 @@ func TestBatchCreateWorkUnits_ConcurrentBatchesGetDisjointContiguousIDs(t *testi
 					for i := range wus {
 						wus[i] = newTrialRequest(fmt.Sprintf("b%d-t%d", b, i))
 					}
-					created[b], errs[b] = workunit.BatchCreateWorkUnits(ctx, st, batchXID, studyControllerGSA, wus)
+					created[b], _, errs[b] = workunit.BatchCreateWorkUnits(ctx, st, batchXID, studyControllerGSA, wus)
 				}()
 			}
 			wg.Wait()
@@ -196,18 +199,18 @@ func TestBatchCreateWorkUnits_DuplicateTrialIDAndAmbiguousRetry(t *testing.T) {
 			createStudy(ctx, t, st, batchXID)
 
 			initial := []*essmsgpb.WorkUnit{newTrialRequest("t1"), newTrialRequest("t2")}
-			if _, err := workunit.BatchCreateWorkUnits(ctx, st, batchXID, studyControllerGSA, initial); err != nil {
+			if _, _, err := workunit.BatchCreateWorkUnits(ctx, st, batchXID, studyControllerGSA, initial); err != nil {
 				t.Fatalf("initial BatchCreateWorkUnits() failed: %v", err)
 			}
 
 			// Ambiguous commit retry: replaying the exact same committed batch must fail with AlreadyExists.
-			if _, err := workunit.BatchCreateWorkUnits(ctx, st, batchXID, studyControllerGSA, initial); !errors.Is(err, grpcerr.ErrAlreadyExists) || status.Code(err) != codes.AlreadyExists {
+			if _, _, err := workunit.BatchCreateWorkUnits(ctx, st, batchXID, studyControllerGSA, initial); !errors.Is(err, grpcerr.ErrAlreadyExists) || status.Code(err) != codes.AlreadyExists {
 				t.Errorf("ambiguous commit retry error = %v (code %v), want AlreadyExists", err, status.Code(err))
 			}
 
 			// Cross-batch partial overlap: t3 must not be persisted when t2 collides.
 			overlapping := []*essmsgpb.WorkUnit{newTrialRequest("t3"), newTrialRequest("t2")}
-			if _, err := workunit.BatchCreateWorkUnits(ctx, st, batchXID, studyControllerGSA, overlapping); !errors.Is(err, grpcerr.ErrAlreadyExists) || status.Code(err) != codes.AlreadyExists {
+			if _, _, err := workunit.BatchCreateWorkUnits(ctx, st, batchXID, studyControllerGSA, overlapping); !errors.Is(err, grpcerr.ErrAlreadyExists) || status.Code(err) != codes.AlreadyExists {
 				t.Errorf("overlapping cross-batch error = %v (code %v), want AlreadyExists", err, status.Code(err))
 			}
 
@@ -254,7 +257,7 @@ func TestBatchCreateWorkUnits_ConcurrentStaleHoldersDuplicateTrialID(t *testing.
 				go func() {
 					defer wg.Done()
 					<-start
-					_, errs[i] = workunit.BatchCreateWorkUnits(ctx, st, batchXID, studyControllerGSA, batches[i])
+					_, _, errs[i] = workunit.BatchCreateWorkUnits(ctx, st, batchXID, studyControllerGSA, batches[i])
 				}()
 			}
 			close(start)
@@ -297,7 +300,7 @@ func TestBatchCreateWorkUnits_LaunchStateAndCapacityLimits(t *testing.T) {
 			createStudy(ctx, t, st, completedXID, func(exp *essmsgpb.Experiment) {
 				exp.Status.LaunchState = essmsgpb.ExperimentStatus_COMPLETED
 			})
-			if _, err := workunit.BatchCreateWorkUnits(ctx, st, completedXID, studyControllerGSA, []*essmsgpb.WorkUnit{newTrialRequest("t1")}); !errors.Is(err, workunit.ErrStudyNotLaunching) || status.Code(err) != codes.FailedPrecondition {
+			if _, _, err := workunit.BatchCreateWorkUnits(ctx, st, completedXID, studyControllerGSA, []*essmsgpb.WorkUnit{newTrialRequest("t1")}); !errors.Is(err, workunit.ErrStudyNotLaunching) || status.Code(err) != codes.FailedPrecondition {
 				t.Errorf("non-LAUNCHING study error = %v (code %v), want ErrStudyNotLaunching (FailedPrecondition)", err, status.Code(err))
 			}
 
@@ -308,18 +311,18 @@ func TestBatchCreateWorkUnits_LaunchStateAndCapacityLimits(t *testing.T) {
 			})
 
 			// Exceeding max_parallel_trials (3 > 2) is rejected.
-			if _, err := workunit.BatchCreateWorkUnits(ctx, st, batchXID, studyControllerGSA, []*essmsgpb.WorkUnit{newTrialRequest("t1"), newTrialRequest("t2"), newTrialRequest("t3")}); !errors.Is(err, workunit.ErrStudyParallelTrialsExceeded) || status.Code(err) != codes.ResourceExhausted {
+			if _, _, err := workunit.BatchCreateWorkUnits(ctx, st, batchXID, studyControllerGSA, []*essmsgpb.WorkUnit{newTrialRequest("t1"), newTrialRequest("t2"), newTrialRequest("t3")}); !errors.Is(err, workunit.ErrStudyParallelTrialsExceeded) || status.Code(err) != codes.ResourceExhausted {
 				t.Errorf("parallel overshoot error = %v (code %v), want ErrStudyParallelTrialsExceeded (ResourceExhausted)", err, status.Code(err))
 			}
 
 			// Exact-fit batch of 2 is accepted.
-			created, err := workunit.BatchCreateWorkUnits(ctx, st, batchXID, studyControllerGSA, []*essmsgpb.WorkUnit{newTrialRequest("t1"), newTrialRequest("t2")})
+			created, _, err := workunit.BatchCreateWorkUnits(ctx, st, batchXID, studyControllerGSA, []*essmsgpb.WorkUnit{newTrialRequest("t1"), newTrialRequest("t2")})
 			if err != nil {
 				t.Fatalf("exact-fit initial batch failed: %v", err)
 			}
 
 			// Next batch of 1 exceeds max_parallel_trials (2 + 1 > 2) while both are active.
-			if _, err := workunit.BatchCreateWorkUnits(ctx, st, batchXID, studyControllerGSA, []*essmsgpb.WorkUnit{newTrialRequest("t3")}); !errors.Is(err, workunit.ErrStudyParallelTrialsExceeded) || status.Code(err) != codes.ResourceExhausted {
+			if _, _, err := workunit.BatchCreateWorkUnits(ctx, st, batchXID, studyControllerGSA, []*essmsgpb.WorkUnit{newTrialRequest("t3")}); !errors.Is(err, workunit.ErrStudyParallelTrialsExceeded) || status.Code(err) != codes.ResourceExhausted {
 				t.Errorf("active parallel cap error = %v (code %v), want ErrStudyParallelTrialsExceeded (ResourceExhausted)", err, status.Code(err))
 			}
 
@@ -356,17 +359,17 @@ func TestBatchCreateWorkUnits_LaunchStateAndCapacityLimits(t *testing.T) {
 			}
 
 			// Batch of 3 exceeds remaining max_trial_budget (2 + 3 > 4).
-			if _, err := workunit.BatchCreateWorkUnits(ctx, st, batchXID, studyControllerGSA, []*essmsgpb.WorkUnit{newTrialRequest("t3"), newTrialRequest("t4"), newTrialRequest("t5")}); !errors.Is(err, workunit.ErrStudyTrialBudgetExceeded) || status.Code(err) != codes.ResourceExhausted {
+			if _, _, err := workunit.BatchCreateWorkUnits(ctx, st, batchXID, studyControllerGSA, []*essmsgpb.WorkUnit{newTrialRequest("t3"), newTrialRequest("t4"), newTrialRequest("t5")}); !errors.Is(err, workunit.ErrStudyTrialBudgetExceeded) || status.Code(err) != codes.ResourceExhausted {
 				t.Errorf("budget overshoot error = %v (code %v), want ErrStudyTrialBudgetExceeded (ResourceExhausted)", err, status.Code(err))
 			}
 
 			// Exact-fit batch of 2 (total 2+2 == 4, active 0+2 == 2) is accepted.
-			if _, err := workunit.BatchCreateWorkUnits(ctx, st, batchXID, studyControllerGSA, []*essmsgpb.WorkUnit{newTrialRequest("t3"), newTrialRequest("t4")}); err != nil {
+			if _, _, err := workunit.BatchCreateWorkUnits(ctx, st, batchXID, studyControllerGSA, []*essmsgpb.WorkUnit{newTrialRequest("t3"), newTrialRequest("t4")}); err != nil {
 				t.Fatalf("exact-fit final batch failed: %v", err)
 			}
 
 			// Budget is now exhausted (4 + 1 > 4).
-			if _, err := workunit.BatchCreateWorkUnits(ctx, st, batchXID, studyControllerGSA, []*essmsgpb.WorkUnit{newTrialRequest("t5")}); !errors.Is(err, workunit.ErrStudyTrialBudgetExceeded) || status.Code(err) != codes.ResourceExhausted {
+			if _, _, err := workunit.BatchCreateWorkUnits(ctx, st, batchXID, studyControllerGSA, []*essmsgpb.WorkUnit{newTrialRequest("t5")}); !errors.Is(err, workunit.ErrStudyTrialBudgetExceeded) || status.Code(err) != codes.ResourceExhausted {
 				t.Errorf("exhausted budget error = %v (code %v), want ErrStudyTrialBudgetExceeded (ResourceExhausted)", err, status.Code(err))
 			}
 		})
@@ -379,31 +382,226 @@ func TestWorkUnitsUniqueTrialIDIndex_AllowsMultipleNullTrialIDsOnStandard(t *tes
 			ctx := t.Context()
 			st, _ := backend.Open(ctx, t)
 			const stdXID = batchXID + 10
-			stdExp := &essmsgpb.Experiment{
-				Name: fmt.Sprintf("experiments/%d", stdXID), Title: "standard", Creator: "test@example.com",
-				Tags: []string{}, Urls: []*essmsgpb.Url{}, Resources: []*essmsgpb.ResourceSet{},
-				Status:         &essmsgpb.ExperimentStatus{ActiveState: essmsgpb.ExperimentStatus_ACTIVE, LaunchState: essmsgpb.ExperimentStatus_LAUNCHING},
-				ExperimentType: essmsgpb.Experiment_STANDARD,
-			}
-			if _, err := experiment.CreateExperiment(ctx, st, stdExp); err != nil {
-				t.Fatalf("CreateExperiment(STANDARD) failed: %v", err)
-			}
+			createStandardExperiment(ctx, t, st, stdXID)
 			for wid := int64(1); wid <= 2; wid++ {
-				wu := &essmsgpb.WorkUnit{
-					Name:         fmt.Sprintf("experiments/%d/workUnits/%d", stdXID, wid),
-					WorkUnitType: essmsgpb.WorkUnit_STANDARD,
-					Tags:         []string{},
-					Urls:         []*essmsgpb.Url{},
-					Executable:   experimenttest.StudyConfig().GetTrialTemplate().GetExecutable(),
-					CurrentWorkUnitExecution: &essmsgpb.WorkUnitExecution{
-						Name:     fmt.Sprintf("experiments/%d/workUnits/%d/executions/1", stdXID, wid),
-						Metadata: &essmsgpb.WorkUnitExecutionMetadata{},
-						Status:   &essmsgpb.WorkUnitStatus{State: essmsgpb.WorkUnitStatus_INITIALIZING},
-					},
-				}
-				if _, err := workunit.CreateWorkUnit(ctx, st, wu); err != nil {
+				created, op, err := workunit.CreateWorkUnit(ctx, st, newStandardWorkUnitRequest(stdXID, wid), "test@example.com")
+				if err != nil {
 					t.Fatalf("CreateWorkUnit(wid=%d, empty TrialId) failed: %v", wid, err)
 				}
+				assertCommittedCreateOps(ctx, t, st, []*essmsgpb.WorkUnit{created}, []*longrunningpb.Operation{op}, "test@example.com")
+			}
+		})
+	}
+}
+
+func createStandardExperiment(ctx context.Context, t *testing.T, st storage.Storage, xid int64) {
+	t.Helper()
+	stdExp := &essmsgpb.Experiment{
+		Name: fmt.Sprintf("experiments/%d", xid), Title: "standard", Creator: "test@example.com",
+		Tags: []string{}, Urls: []*essmsgpb.Url{}, Resources: []*essmsgpb.ResourceSet{},
+		Status:         &essmsgpb.ExperimentStatus{ActiveState: essmsgpb.ExperimentStatus_ACTIVE, LaunchState: essmsgpb.ExperimentStatus_LAUNCHING},
+		ExperimentType: essmsgpb.Experiment_STANDARD,
+	}
+	if _, err := experiment.CreateExperiment(ctx, st, stdExp); err != nil {
+		t.Fatalf("CreateExperiment(STANDARD) failed: %v", err)
+	}
+}
+
+func newStandardWorkUnitRequest(xid, wid int64) *essmsgpb.WorkUnit {
+	return &essmsgpb.WorkUnit{
+		Name: fmt.Sprintf("experiments/%d/workUnits/%d", xid, wid), WorkUnitType: essmsgpb.WorkUnit_STANDARD,
+		Tags: []string{}, Urls: []*essmsgpb.Url{},
+		Executable: experimenttest.StudyConfig().GetTrialTemplate().GetExecutable(),
+		CurrentWorkUnitExecution: &essmsgpb.WorkUnitExecution{
+			Name:     fmt.Sprintf("experiments/%d/workUnits/%d/executions/1", xid, wid),
+			Metadata: &essmsgpb.WorkUnitExecutionMetadata{},
+			Status:   &essmsgpb.WorkUnitStatus{State: essmsgpb.WorkUnitStatus_INITIALIZING},
+		},
+	}
+}
+
+func assertCommittedCreateOps(ctx context.Context, t *testing.T, st storage.Storage, created []*essmsgpb.WorkUnit, ops []*longrunningpb.Operation, requester string) {
+	t.Helper()
+	if len(ops) != len(created) {
+		t.Fatalf("len(ops) = %d, want %d", len(ops), len(created))
+	}
+	for i, op := range ops {
+		xid, wid, oid, err := validator.ValidateOperationName(op.GetName())
+		if err != nil {
+			t.Fatalf("ops[%d].Name = %q invalid: %v", i, op.GetName(), err)
+		}
+		storedOp, err := st.FetchWorkUnitOperation(ctx, xid, wid, oid)
+		if err != nil {
+			t.Fatalf("FetchWorkUnitOperation(%d, %d, %s) failed: %v", xid, wid, oid, err)
+		}
+		if diff := cmp.Diff(op, storedOp, protocmp.Transform()); diff != "" {
+			t.Errorf("stored ops[%d] mismatch (-want +got):\n%s", i, diff)
+		}
+		meta := &essmsgpb.OperationMetadata{}
+		if err := storedOp.GetMetadata().UnmarshalTo(meta); err != nil {
+			t.Fatalf("ops[%d] metadata unmarshal failed: %v", i, err)
+		}
+		wantMeta := &essmsgpb.OperationMetadata{Target: created[i].GetName(), ActionType: essmsgpb.OperationMetadata_CREATE, OriginalRequester: requester}
+		if diff := cmp.Diff(wantMeta, meta, protocmp.Transform(), protocmp.IgnoreFields(&essmsgpb.OperationMetadata{}, "create_time")); diff != "" {
+			t.Errorf("ops[%d] metadata mismatch (-want +got):\n%s", i, diff)
+		}
+		if meta.GetCreateTime() == nil || storedOp.GetDone() {
+			t.Errorf("ops[%d] CreateTime=%v Done=%v, want non-nil and false", i, meta.GetCreateTime(), storedOp.GetDone())
+		}
+	}
+}
+
+type recordingOpsTx struct {
+	storage.OperationTxRepository
+	recorded *[]*longrunningpb.Operation
+}
+
+func (r *recordingOpsTx) AddWorkUnitOperation(ctx context.Context, xid, wid int64, md *essmsgpb.OperationMetadata) (*longrunningpb.Operation, error) {
+	op, err := r.OperationTxRepository.AddWorkUnitOperation(ctx, xid, wid, md)
+	if err == nil {
+		*r.recorded = append(*r.recorded, op)
+	}
+	return op, err
+}
+
+func (r *recordingOpsTx) AddWorkUnitOperations(ctx context.Context, inputs []storage.WorkUnitOperationInput) ([]*longrunningpb.Operation, error) {
+	ops, err := r.OperationTxRepository.AddWorkUnitOperations(ctx, inputs)
+	if err == nil {
+		*r.recorded = append(*r.recorded, ops...)
+	}
+	return ops, err
+}
+
+var errForcedRollback = errors.New("forced rollback")
+
+type rollbackOrRetryRunner struct {
+	storage.TransactionRunner
+	failAll    bool
+	abortedOps []*longrunningpb.Operation
+}
+
+func (r *rollbackOrRetryRunner) RunInTransaction(ctx context.Context, fn func(ctx context.Context, tx *storage.Transaction) error) error {
+	err := r.TransactionRunner.RunInTransaction(ctx, func(ctx context.Context, tx *storage.Transaction) error {
+		wrapped := *tx
+		wrapped.Operations = &recordingOpsTx{OperationTxRepository: tx.Operations, recorded: &r.abortedOps}
+		if err := fn(ctx, &wrapped); err != nil {
+			return err
+		}
+		return errForcedRollback
+	})
+	if r.failAll || !errors.Is(err, errForcedRollback) {
+		return err
+	}
+	return r.TransactionRunner.RunInTransaction(ctx, fn)
+}
+
+func TestCreateWorkUnit_RollbackAndRetryAtomicity_OnEveryBackend(t *testing.T) {
+	for _, backend := range dbstoretest.Backends() {
+		t.Run(backend.Name, func(t *testing.T) {
+			ctx := t.Context()
+			st, _ := backend.Open(ctx, t)
+			seedStudyController(ctx, t, st)
+			const stdXID = batchXID + 20
+			createStandardExperiment(ctx, t, st, stdXID)
+			createStudy(ctx, t, st, batchXID)
+
+			// Unary rollback writes neither work unit nor operation.
+			rbUnary := &rollbackOrRetryRunner{TransactionRunner: st, failAll: true}
+			if _, _, err := workunit.CreateWorkUnit(ctx, rbUnary, newStandardWorkUnitRequest(stdXID, 1), "user@example.com"); !errors.Is(err, errForcedRollback) {
+				t.Fatalf("unary rollback err = %v, want %v", err, errForcedRollback)
+			}
+			if _, err := st.FetchWorkUnit(ctx, stdXID, 1); !errors.Is(err, grpcerr.ErrNotFound) {
+				t.Errorf("FetchWorkUnit() after rollback = %v, want NotFound", err)
+			}
+			assertOpsNotFound(ctx, t, st, rbUnary.abortedOps, 1)
+
+			// Batch rollback writes neither work units nor operations.
+			rbBatch := &rollbackOrRetryRunner{TransactionRunner: st, failAll: true}
+			if _, _, err := workunit.BatchCreateWorkUnits(ctx, rbBatch, batchXID, studyControllerGSA, []*essmsgpb.WorkUnit{newTrialRequest("rb1"), newTrialRequest("rb2")}); !errors.Is(err, errForcedRollback) {
+				t.Fatalf("batch rollback err = %v, want %v", err, errForcedRollback)
+			}
+			if listed, _, err := st.ListWorkUnits(ctx, fmt.Sprintf("experiments/%d", batchXID), 10, "", "", "", 0); err != nil || len(listed) != 0 {
+				t.Errorf("ListWorkUnits() after rollback = (%d, %v), want 0", len(listed), err)
+			}
+			assertOpsNotFound(ctx, t, st, rbBatch.abortedOps, 2)
+
+			// Retried unary and batch transactions return one committed operation per work unit.
+			rtUnary := &rollbackOrRetryRunner{TransactionRunner: st}
+			createdWU, op, err := workunit.CreateWorkUnit(ctx, rtUnary, newStandardWorkUnitRequest(stdXID, 0), "user@example.com")
+			if err != nil {
+				t.Fatalf("retried CreateWorkUnit() failed: %v", err)
+			}
+			assertCommittedCreateOps(ctx, t, st, []*essmsgpb.WorkUnit{createdWU}, []*longrunningpb.Operation{op}, "user@example.com")
+			assertOpsNotFound(ctx, t, st, rtUnary.abortedOps, 1)
+
+			rtBatch := &rollbackOrRetryRunner{TransactionRunner: st}
+			createdWUs, ops, err := workunit.BatchCreateWorkUnits(ctx, rtBatch, batchXID, studyControllerGSA, []*essmsgpb.WorkUnit{newTrialRequest("rt1"), newTrialRequest("rt2")})
+			if err != nil {
+				t.Fatalf("retried BatchCreateWorkUnits() failed: %v", err)
+			}
+			assertCommittedCreateOps(ctx, t, st, createdWUs, ops, studyControllerGSA)
+			assertOpsNotFound(ctx, t, st, rtBatch.abortedOps, 2)
+		})
+	}
+}
+
+func assertOpsNotFound(ctx context.Context, t *testing.T, st storage.Storage, aborted []*longrunningpb.Operation, wantCount int) {
+	t.Helper()
+	if len(aborted) != wantCount {
+		t.Fatalf("recorded %d aborted operations, want %d", len(aborted), wantCount)
+	}
+	for _, op := range aborted {
+		xid, wid, oid, err := validator.ValidateOperationName(op.GetName())
+		if err != nil {
+			t.Fatalf("ValidateOperationName(%q) failed: %v", op.GetName(), err)
+		}
+		if _, err := st.FetchWorkUnitOperation(ctx, xid, wid, oid); !errors.Is(err, grpcerr.ErrNotFound) {
+			t.Errorf("FetchWorkUnitOperation(%q) after rollback = %v, want NotFound", op.GetName(), err)
+		}
+	}
+}
+
+func TestBatchCreateWorkUnits_500ItemBatchCommits_OnEveryBackend(t *testing.T) {
+	const batchSize = 500
+	for _, backend := range dbstoretest.Backends() {
+		t.Run(backend.Name, func(t *testing.T) {
+			ctx := t.Context()
+			st, _ := backend.Open(ctx, t)
+			hpo := experimenttest.HPOCatalog(map[string]string{
+				"studyControllerServiceAccount": studyControllerGSA,
+				"maxTrialBudget":                "500",
+				"maxParallelTrials":             "500",
+			})["hpo"]
+			hpo.Dependencies, hpo.Spec.Dependencies = nil, nil
+			if err := storagetest.SeedComponentCatalog(ctx, st, hpo); err != nil {
+				t.Fatalf("seeding hpo component failed: %v", err)
+			}
+			createStudy(ctx, t, st, batchXID, func(exp *essmsgpb.Experiment) {
+				exp.GetStudyConfig().MaxTrialBudget = batchSize
+				exp.GetStudyConfig().MaxParallelTrials = batchSize
+			})
+
+			wus := make([]*essmsgpb.WorkUnit, batchSize)
+			for i := range batchSize {
+				wus[i] = newTrialRequest(fmt.Sprintf("t%d", i+1))
+			}
+			created, ops, err := workunit.BatchCreateWorkUnits(ctx, st, batchXID, studyControllerGSA, wus)
+			if err != nil || len(created) != batchSize || len(ops) != batchSize {
+				t.Fatalf("BatchCreateWorkUnits(500) = (%d WUs, %d ops, %v), want 500 each", len(created), len(ops), err)
+			}
+			for _, idx := range []int{0, batchSize / 2, batchSize - 1} {
+				assertCommittedCreateOps(ctx, t, st, []*essmsgpb.WorkUnit{created[idx]}, []*longrunningpb.Operation{ops[idx]}, studyControllerGSA)
+				if _, err := st.FetchWorkUnit(ctx, batchXID, int64(idx+1)); err != nil {
+					t.Errorf("FetchWorkUnit(%d) failed: %v", idx+1, err)
+				}
+			}
+			exp, err := st.FetchExperiment(ctx, batchXID)
+			if err != nil {
+				t.Fatalf("FetchExperiment() failed: %v", err)
+			}
+			wantCounts := []*essmsgpb.ExperimentStatus_StateCount{{State: essmsgpb.WorkUnitStatus_INITIALIZING, Count: batchSize}}
+			if diff := cmp.Diff(wantCounts, exp.GetStatus().GetChildStateCounts(), protocmp.Transform()); diff != "" {
+				t.Errorf("experiment child state counts mismatch (-want +got):\n%s", diff)
 			}
 		})
 	}

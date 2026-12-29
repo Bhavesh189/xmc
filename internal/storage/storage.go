@@ -582,11 +582,28 @@ type StatusHistoryTxRepository interface {
 	SaveWorkUnitStatusHistory(ctx context.Context, xid, wid int64, eid *int64, queueName string, prevState, newState *essmsgpb.WorkUnitStatus_WorkUnitState, resources map[string]int64, timestamp time.Time) error
 }
 
+// WorkUnitOperationInput identifies a work unit and the metadata for a new operation to create on it.
+type WorkUnitOperationInput struct {
+	XID      int64
+	WID      int64
+	Metadata *essmsgpb.OperationMetadata
+}
+
+// OperationTxRepository defines operation writes scoped to a read-write transaction.
+type OperationTxRepository interface {
+	// AddWorkUnitOperation inserts a new pending operation for a work unit within the transaction.
+	AddWorkUnitOperation(ctx context.Context, xid int64, wid int64, operationMetadata *essmsgpb.OperationMetadata) (*longrunningpb.Operation, error)
+	// AddWorkUnitOperations inserts new pending operations for work units within the transaction in
+	// a single write, returning the created operations in the order of inputs.
+	AddWorkUnitOperations(ctx context.Context, inputs []WorkUnitOperationInput) ([]*longrunningpb.Operation, error)
+}
+
 // Transaction holds the domain repositories scoped to a single read-write transaction.
 type Transaction struct {
 	WorkUnits      WorkUnitTxRepository
 	Experiments    ExperimentTxRepository
 	XIDs           XidTxRepository
+	Operations     OperationTxRepository
 	StatusMessages StatusMessageTxRepository
 	StatusHistory  StatusHistoryTxRepository
 	PauseState     PauseStateTxRepository

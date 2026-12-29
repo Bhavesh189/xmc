@@ -104,6 +104,7 @@ func (s *Storage) newTransaction(spannerTx *spanner.ReadWriteTransaction) *stora
 		WorkUnits:      s.WorkUnitRepository.WithTx(spannerTx),
 		Experiments:    s.ExperimentRepository.WithTx(spannerTx),
 		XIDs:           s.XIDRepository.WithTx(spannerTx),
+		Operations:     s.OperationRepository.WithTx(spannerTx),
 		StatusMessages: s.StatusMessageRepository.WithTx(spannerTx),
 		StatusHistory:  s.StatusHistoryRepository.WithTx(spannerTx),
 		PauseState:     s.pauseStateRepository.WithTx(spannerTx),
