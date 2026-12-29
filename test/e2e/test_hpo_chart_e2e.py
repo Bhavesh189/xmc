@@ -41,7 +41,8 @@ from test.e2e.lib.config import (
 )
 from test.e2e.lib.dev_token import fetch_dex_oidc_token
 from test.e2e.lib.hpo_deployer import XMC_NAMESPACE
-from test.e2e.lib.jobset_verifier import DEFAULT_KUBE_CONTEXT, DEFAULT_QUEUE_NAME, E2E_IMAGE
+from test.e2e.lib.hpo_s1_3 import submit_study_config
+from test.e2e.lib.jobset_verifier import DEFAULT_KUBE_CONTEXT
 from test.e2e.lib.polling import TransientProbeError, poll_until
 
 logger = logging.getLogger("xmc_hpo_chart_e2e")
@@ -597,24 +598,16 @@ def _submit_study_via_sdk(title: str) -> int:
         max_parallel_trials=STUDY_MAX_PARALLEL_TRIALS,
         algorithm=STUDY_ALGORITHM,
     )
-    with xm_cloud.create_experiment(experiment_title=title) as experiment:
-        spec = xm_cloud.KubernetesJobExecutor.Spec()
-        [exe] = experiment.package([xm.container(image_path=E2E_IMAGE, executor_spec=spec)])
-        executor = xm_cloud.KubernetesJobExecutor(
-            requirements=xm.JobRequirements(cpu=0.1, ram=64 * xm.MiB)
-        )
-        cmd = (
-            f"echo lr={xm_cloud.param('lr')} layers={xm_cloud.param('layers')} "
-            f"batch_size={xm_cloud.param('batch_size')} "
-            f"optimizer={xm_cloud.param('optimizer')}; sleep 30"
-        )
-        job = xm.Job(executable=exe, executor=executor, args=["sh", "-c", cmd])
-        constraints = xm_cloud.SchedulingConstraints(queue_name=DEFAULT_QUEUE_NAME)
-        settings = xm_cloud.WorkUnitSettings(scheduling_constraints=constraints)
-        experiment.add_and_wait(
-            xm_cloud.study(job=job, study_config=study_proto, settings=settings)
-        )
-        return int(experiment.experiment_id)
+    cmd = (
+        f"echo lr={xm_cloud.param('lr')} layers={xm_cloud.param('layers')} "
+        f"batch_size={xm_cloud.param('batch_size')} "
+        f"optimizer={xm_cloud.param('optimizer')}; sleep 30"
+    )
+    return submit_study_config(
+        title,
+        study_proto,
+        lambda exe, ex: xm.Job(executable=exe, executor=ex, args=["sh", "-c", cmd]),
+    )
 
 
 def assert_study_running(experiment: Any) -> None:

@@ -21,14 +21,18 @@ import datetime
 import http.client
 import json
 import math
+import os
 import subprocess
+import sys
+import tempfile
 import types
 import unittest
 import urllib.error
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from test.e2e import test_hpo_chart_e2e as chart_e2e
+from test.e2e.lib.jobset_verifier import E2E_IMAGE
 
 _WIDS = {"seeded-trial-1": 1, "seeded-trial-2": 2, "seeded-trial-3": 3, "seeded-trial-4": 4}
 
@@ -363,6 +367,85 @@ class TestMockedClusterOperations(unittest.TestCase):
             mock_k.call_args.args[:4], ("kind-xmc-e2e", "exec", "deploy/clickhouse", "-i")
         )
         self.assertIn("INSERT INTO xmc_metrics", mock_k.call_args.kwargs["input_text"])
+
+    def test_submit_study_via_sdk_uses_submit_study_config_outside_git_repo(self) -> None:
+        # Strict spec ensures accessing experiment.experiment_id or experiment.package raises AttributeError.
+        experiment = MagicMock(spec=["id", "add_and_wait"])
+        experiment.id = 42
+        push_dirs: list[str] = []
+        experiment.add_and_wait.side_effect = lambda _: push_dirs.append(os.getcwd())
+
+        xm_cloud_mod: Any = types.ModuleType("xm_cloud")
+        xm_cloud_mod.create_experiment = MagicMock(
+            return_value=MagicMock(__enter__=lambda _: experiment, __exit__=lambda *_: False)
+        )
+        xm_cloud_mod.param = lambda name: f"${{trial.{name}}}"
+        xm_cloud_mod.KubernetesJobExecutor = lambda **kw: types.SimpleNamespace(**kw)
+        xm_cloud_mod.WorkUnitSettings = lambda **kw: types.SimpleNamespace(**kw)
+        xm_cloud_mod.SchedulingConstraints = lambda **kw: types.SimpleNamespace(**kw)
+        xm_cloud_mod.study = lambda **kw: types.SimpleNamespace(**kw)
+
+        xm_mod: Any = types.ModuleType("xmanager.xm")
+        xm_mod.MiB = 1024 * 1024
+        xm_mod.JobRequirements = lambda **kw: types.SimpleNamespace(**kw)
+        xm_mod.Job = lambda **kw: types.SimpleNamespace(**kw)
+        executables_mod: Any = types.ModuleType("xmanager.xm_local.executables")
+        executables_mod.GoogleContainerRegistryImage = MagicMock(
+            side_effect=lambda **kw: types.SimpleNamespace(**kw)
+        )
+        study_pb2_mod: Any = types.ModuleType(
+            "xmanager_cloud.experiment_state_server.proto.study_pb2"
+        )
+        study_pb2_mod.ParameterSpec = type(
+            "ParameterSpec", (types.SimpleNamespace,), {"LOG": 2, "LINEAR": 1}
+        )
+        study_pb2_mod.MetricSpec = type("MetricSpec", (types.SimpleNamespace,), {"MINIMIZE": 2})
+        for cls_name in (
+            "StudyConfig",
+            "DoubleValueSpec",
+            "IntegerValueSpec",
+            "DiscreteValueSpec",
+            "CategoricalValueSpec",
+        ):
+            setattr(study_pb2_mod, cls_name, types.SimpleNamespace)
+
+        modules = {
+            "xm_cloud": xm_cloud_mod,
+            "xmanager": types.ModuleType("xmanager"),
+            "xmanager.xm": xm_mod,
+            "xmanager.xm_local": types.ModuleType("xmanager.xm_local"),
+            "xmanager.xm_local.executables": executables_mod,
+            "xmanager_cloud": types.ModuleType("xmanager_cloud"),
+            "xmanager_cloud.experiment_state_server": types.ModuleType(
+                "xmanager_cloud.experiment_state_server"
+            ),
+            "xmanager_cloud.experiment_state_server.proto": types.ModuleType(
+                "xmanager_cloud.experiment_state_server.proto"
+            ),
+            "xmanager_cloud.experiment_state_server.proto.study_pb2": study_pb2_mod,
+        }
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        tmp_path = os.path.realpath(tmp.name)
+        cwd = os.getcwd()
+        with (
+            patch.dict(
+                os.environ,
+                {"PATH": os.environ["PATH"], "GIT_CEILING_DIRECTORIES": tmp_path},
+                clear=True,
+            ),
+            patch.object(tempfile, "tempdir", tmp_path),
+            patch.dict(sys.modules, modules),
+        ):
+            xid = chart_e2e._submit_study_via_sdk("hpo-seeded-chart-s4-1")
+
+        self.assertEqual(xid, 42)
+        executables_mod.GoogleContainerRegistryImage.assert_called_once_with(
+            name="busybox", image_path=E2E_IMAGE
+        )
+        self.assertEqual(len(push_dirs), 1)
+        self.assertNotEqual(push_dirs[0], cwd)
+        self.assertEqual(os.getcwd(), cwd)
 
 
 if __name__ == "__main__":
