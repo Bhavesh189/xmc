@@ -33,7 +33,7 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from tools.common.tool_utils import HandledError, run_command, run_tool  # noqa: E402
-from tools.pr_review.check_pr_body import parse_body, read_body  # noqa: E402
+from tools.pr_review.check_pr_body import CODE_SPAN_RE, parse_body, read_body  # noqa: E402
 
 SECTION = "Screenshots"
 _UI_DIR = "cmd/ui/"
@@ -47,7 +47,6 @@ _GIT_TIMEOUT_SECONDS = 60.0
 _REF_RE = re.compile(r"[A-Za-z0-9][\w./^~@{}+-]*")
 
 # The PR body is untrusted, so every repetition below is bounded or cannot backtrack.
-_CODE_SPAN_RE = re.compile(r"(?<!`)(`{1,3})(?!`)[^\n]{1,1000}?(?<!`)\1(?!`)")
 _COMMENT_RE = re.compile(r"<!--.*?(?:-->|\Z)", re.DOTALL)
 _IMAGE_RE = re.compile(
     r"!\[[^\[\]\n]{0,500}\]\([ \t]{0,10}<?https://[^\s<>()]{1,2000}>?[^()\n]{0,500}\)"
@@ -95,7 +94,7 @@ def has_screenshots_or_waiver(body_text: str) -> bool:
     # Comments are removed only within the section: a `<!--` in an earlier code sample must
     # not hide it.
     text = "\n".join(line for _, line in parse_body(body_text).sections.get(SECTION, []))
-    text = _COMMENT_RE.sub("", _CODE_SPAN_RE.sub("code", text))
+    text = _COMMENT_RE.sub("", CODE_SPAN_RE.sub("code", text))
     return bool(_WAIVER_RE.search(text) or _IMAGE_RE.search(text))
 
 

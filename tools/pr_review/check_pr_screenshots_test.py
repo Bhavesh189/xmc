@@ -138,10 +138,13 @@ class HasScreenshotsOrWaiverTest(unittest.TestCase):
 
     def test_hostile_text_is_scanned_in_bounded_time(self) -> None:
         size = 65_536  # GitHub's limit for a PR description.
-        for unit in ("<img ", "![", "`", "` ", "<!--", '<img src="https://a" ', "![a](https://"):
-            with self.subTest(unit):
+        units = ("<img ", "![", "`", "` ", "<!--", '<img src="https://a" ', "![a](https://")
+        texts = [unit * (size // len(unit)) for unit in units]
+        texts += [f"## {'#' * size}x", f"## a{' ' * size}x"]
+        for text in texts:
+            with self.subTest(text[:20]):
                 start = time.monotonic()
-                cli.has_screenshots_or_waiver(_body(unit * (size // len(unit))))
+                cli.has_screenshots_or_waiver(_body(text))
                 self.assertLess(time.monotonic() - start, 5.0)
 
 
@@ -226,10 +229,14 @@ class CheckPrScreenshotsTest(unittest.TestCase):
     def test_unreadable_inputs_are_handled_errors(self) -> None:
         with self.assertRaisesRegex(HandledError, "bad revision"):
             cli.changed_files("missing")
-        self._commit("cmd/ui/app/page.ts")
         args = argparse.Namespace(body_file=str(self.repo / "absent.md"), base_ref="main")
-        with self.assertRaisesRegex(HandledError, "Cannot read PR body file"):
-            cli.check_pr_screenshots(args)
+        for path in ("docs/a.md", "cmd/ui/app/page.ts"):
+            self._commit(path)
+            with (
+                self.subTest(path),
+                self.assertRaisesRegex(HandledError, "Cannot read PR body file"),
+            ):
+                cli.check_pr_screenshots(args)
 
     def test_rejects_refs_that_git_could_read_as_options(self) -> None:
         for ref in (f"--output={self.repo}/pwned", "-z", "", "a\0b", "main\n", "a b"):
@@ -257,7 +264,10 @@ class CheckPrScreenshotsTest(unittest.TestCase):
             self.assertRaises(SystemExit) as exit_ctx,
         ):
             cli.main()
-        return int(exit_ctx.exception.code or 0), json.loads(out.getvalue() or err.getvalue())
+        code = int(exit_ctx.exception.code or 0)
+        used, unused = (err, out) if code else (out, err)
+        self.assertEqual(unused.getvalue(), "")
+        return code, json.loads(used.getvalue())
 
     def test_main_reports_exit_code_and_json(self) -> None:
         self._commit("cmd/ui/app/page.ts")
