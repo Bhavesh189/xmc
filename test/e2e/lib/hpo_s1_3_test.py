@@ -441,6 +441,19 @@ class TestHpoS13Orchestration(unittest.TestCase):
         with patch.dict(sys.modules, modules):
             return s13.submit_study_config("t", "cfg", lambda exe, ex: exe), create
 
+    def _isolated_tmp_dir(self, **env: str) -> str:
+        """Makes a fresh TMPDIR and drops all ambient environment, such as ``GIT_*``."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = os.path.realpath(tmp.name)
+        for patcher in (
+            patch.dict(os.environ, {"PATH": os.environ["PATH"], **env}, clear=True),
+            patch.object(tempfile, "tempdir", path),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        return path
+
     def test_submit_study_config_uses_public_image_outside_git_checkout(self) -> None:
         # Without a spec entry, reading experiment_id or package raises AttributeError.
         experiment = MagicMock(spec=["id", "add_and_wait"])
@@ -449,6 +462,8 @@ class TestHpoS13Orchestration(unittest.TestCase):
         push_dirs: list[str] = []
         experiment.add_and_wait.side_effect = lambda _: push_dirs.append(os.getcwd())
         cwd = os.getcwd()
+        # The ceiling keeps git from searching above TMPDIR, wherever the test itself runs.
+        os.environ["GIT_CEILING_DIRECTORIES"] = self._isolated_tmp_dir()
 
         xid, create = self._submit_with_fake_sdk(experiment)
 
@@ -464,19 +479,21 @@ class TestHpoS13Orchestration(unittest.TestCase):
 
     def test_submit_study_config_refuses_when_git_still_finds_a_repo(self) -> None:
         experiment = MagicMock(spec=["id", "add_and_wait"])
-        with tempfile.TemporaryDirectory() as repo:
-            subprocess.run(["git", "init", "-q", repo], check=True)
-            for label, env, tmpdir in (
-                ("GIT_DIR", {"GIT_DIR": os.path.join(repo, ".git")}, None),
-                ("TMPDIR inside a checkout", {}, repo),
+        tmp = self._isolated_tmp_dir()
+        repo = os.path.join(tmp, "repo")
+        subprocess.run(["git", "init", "-q", repo], check=True)
+        ceiling = {"GIT_CEILING_DIRECTORIES": tmp}
+        for label, env, tmpdir in (
+            ("GIT_DIR", {**ceiling, "GIT_DIR": os.path.join(repo, ".git")}, tmp),
+            ("TMPDIR inside a checkout", ceiling, repo),
+        ):
+            with (
+                self.subTest(label),
+                patch.dict(os.environ, env),
+                patch.object(tempfile, "tempdir", tmpdir),
+                self.assertRaisesRegex(RuntimeError, "Refusing to submit"),
             ):
-                with (
-                    self.subTest(label),
-                    patch.dict(os.environ, env),
-                    patch.object(tempfile, "tempdir", tmpdir),
-                    self.assertRaisesRegex(RuntimeError, "Refusing to submit"),
-                ):
-                    self._submit_with_fake_sdk(experiment)
+                self._submit_with_fake_sdk(experiment)
         experiment.add_and_wait.assert_not_called()
 
     def test_every_s1_3_study_logs_its_loss_last(self) -> None:

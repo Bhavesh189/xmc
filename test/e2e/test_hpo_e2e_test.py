@@ -216,7 +216,18 @@ class TestControllerIdentityBoundaries(unittest.TestCase):
         want = self.ess.get_experiment.return_value.study_config.trial_template.executable
         self.assertEqual(req.parent, "experiments/7")
         self.assertIs(req.work_unit.executable, want)
+        self.assertEqual(req.work_unit.work_unit_type, 1)
+
+        launch = self.ess.update_experiment_launch_state.call_args.args[0]
+        self.assertEqual((launch.name, launch.launch_state), ("experiments/7", 2))
+
         self.stub.BatchCreateWorkUnits.assert_called_once()
+        batch = self.stub.BatchCreateWorkUnits.call_args.args[0]
+        self.assertEqual(batch.parent, "experiments/7")
+        self.assertEqual(
+            [(r.parent, r.work_unit.trial_id) for r in batch.requests],
+            [("experiments/7", "unauthorized-trial-1")],
+        )
 
     def test_rejects_controller_in_allowed_emails(self) -> None:
         with self.assertRaisesRegex(AssertionError, "must be omitted"):
