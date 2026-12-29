@@ -161,9 +161,9 @@ func TestOSSVizier0124Integration(t *testing.T) {
 		}
 		t0, t1, t2 := suggestions[0].TrialID, suggestions[1].TrialID, suggestions[2].TrialID
 
-		initialTerminal, err := engine.ListTerminalTrialIDs(ctx, studyName)
+		initialTerminal, err := engine.ListTerminalTrialStates(ctx, studyName)
 		if err != nil || len(initialTerminal) != 0 {
-			t.Fatalf("initial ListTerminalTrialIDs() = (%v, %v), want empty map", initialTerminal, err)
+			t.Fatalf("initial ListTerminalTrialStates() = (%v, %v), want empty map", initialTerminal, err)
 		}
 
 		// 1. Feasible completion with measured FinalMeasurement.
@@ -196,13 +196,13 @@ func TestOSSVizier0124Integration(t *testing.T) {
 			t.Fatalf("GetTrial(%s) = (state=%s, reason=%q, err=%v), want (INFEASIBLE, %q, nil)", t1, gotT1.GetState(), gotT1.GetInfeasibleReason(), err, "work unit failed")
 		}
 
-		// 3. ListTerminalTrialIDs returns SUCCEEDED and INFEASIBLE trials while omitting ACTIVE t2.
-		terminalAfterTwo, err := engine.ListTerminalTrialIDs(ctx, studyName)
+		// 3. ListTerminalTrialStates returns SUCCEEDED and INFEASIBLE trials while omitting ACTIVE t2.
+		terminalAfterTwo, err := engine.ListTerminalTrialStates(ctx, studyName)
 		if err != nil {
-			t.Fatalf("ListTerminalTrialIDs() error = %v", err)
+			t.Fatalf("ListTerminalTrialStates() error = %v", err)
 		}
-		if diff := cmp.Diff(map[string]bool{t0: true, t1: true}, terminalAfterTwo); diff != "" {
-			t.Fatalf("ListTerminalTrialIDs() mismatch (-want +got):\n%s", diff)
+		if diff := cmp.Diff(map[string]study.TrialState{t0: study.TrialStateSucceeded, t1: study.TrialStateInfeasible}, terminalAfterTwo); diff != "" {
+			t.Fatalf("ListTerminalTrialStates() mismatch (-want +got):\n%s", diff)
 		}
 
 		// 4. Duplicate CompleteTrial checks GetTrial before calling CompleteTrial, so OSS Vizier does not overwrite stored values.
@@ -271,7 +271,7 @@ func TestOSSVizier0124Integration(t *testing.T) {
 		if diff := cmp.Diff(wantPoints, seenPoints); diff != "" {
 			t.Fatalf("bounded GRID_SEARCH points mismatch (-want +got):\n%s", diff)
 		}
-		terminal, err := engine.ListTerminalTrialIDs(ctx, boundedStudy)
+		terminal, err := engine.ListTerminalTrialStates(ctx, boundedStudy)
 		if err != nil || len(terminal) != gridCardinality {
 			t.Fatalf("bounded GRID_SEARCH terminal trials = (%d, %v), want %d", len(terminal), err, gridCardinality)
 		}
