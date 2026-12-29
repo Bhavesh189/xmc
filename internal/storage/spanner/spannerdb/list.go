@@ -52,6 +52,12 @@ func List[Proto any](
 	rowToProto func(*spanner.Row) (Proto, error),
 	extractCursor func(Proto) (map[string]any, error),
 ) ([]Proto, string, error) {
+	if rowToProto == nil {
+		return nil, "", fmt.Errorf("rowToProto callback must not be nil: %w", grpcerr.ErrFailedPrecondition)
+	}
+	if extractCursor == nil {
+		return nil, "", fmt.Errorf("extractCursor callback must not be nil: %w", grpcerr.ErrFailedPrecondition)
+	}
 	stmt, err := buildListStatement(ctx, pageToken, params)
 	if err != nil {
 		return nil, "", err
@@ -74,6 +80,9 @@ func List[Proto any](
 func buildListStatement(ctx context.Context, pageToken string, params liststatement.ListParams) (*spannerdialect.Statement, error) {
 	if params.QueryGen == nil || len(params.QueryGen.Tables()) == 0 {
 		return nil, fmt.Errorf("query generator or tables must not be empty: %w", grpcerr.ErrFailedPrecondition)
+	}
+	if params.PageSize <= 0 {
+		return nil, fmt.Errorf("page size must be greater than zero: %w", grpcerr.ErrInvalidArgument)
 	}
 	normalizedFilter, err := normalizer.Normalize(params.Filter, params.QueryGen.Tables()[0])
 	if err != nil {
@@ -104,7 +113,6 @@ func collectRows[Proto any](
 	if err := iter.Do(func(row *spanner.Row) error {
 		item, err := rowToProto(row)
 		if err != nil {
-			logging.Error(ctx, "Failed to convert row to proto", "entity", entityName, "error", err)
 			return err
 		}
 		items = append(items, item)

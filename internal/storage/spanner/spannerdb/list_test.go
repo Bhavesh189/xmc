@@ -91,18 +91,24 @@ func TestList_ValidationAndQueryErrors(t *testing.T) {
 	}
 
 	tests := []struct {
-		name      string
-		pageToken string
-		mutate    func(*liststatement.ListParams)
-		wantCode  codes.Code
+		name          string
+		pageToken     string
+		mutate        func(*liststatement.ListParams)
+		rowToProto    func(*spanner.Row) (int64, error)
+		extractCursor func(int64) (map[string]any, error)
+		wantCode      codes.Code
 	}{
-		{name: "nil QueryGen", mutate: func(p *liststatement.ListParams) { p.QueryGen = nil }, wantCode: codes.FailedPrecondition},
-		{name: "empty QueryGen tables", mutate: func(p *liststatement.ListParams) { p.QueryGen = emptyQGen }, wantCode: codes.FailedPrecondition},
-		{name: "invalid filter syntax", mutate: func(p *liststatement.ListParams) { p.Filter = "id = = 1" }, wantCode: codes.InvalidArgument},
-		{name: "unclosed quote in filter", mutate: func(p *liststatement.ListParams) { p.Filter = `name = "unclosed` }, wantCode: codes.InvalidArgument},
-		{name: "invalid page token", pageToken: "not-valid-base64!!!", wantCode: codes.InvalidArgument},
-		{name: "invalid orderBy field", mutate: func(p *liststatement.ListParams) { p.OrderBy = "unknown_field" }, wantCode: codes.InvalidArgument},
-		{name: "nil RowQuerier", wantCode: codes.FailedPrecondition},
+		{name: "nil rowToProto", rowToProto: nil, extractCursor: cursor, wantCode: codes.FailedPrecondition},
+		{name: "nil extractCursor", rowToProto: identity, extractCursor: nil, wantCode: codes.FailedPrecondition},
+		{name: "nil QueryGen", rowToProto: identity, extractCursor: cursor, mutate: func(p *liststatement.ListParams) { p.QueryGen = nil }, wantCode: codes.FailedPrecondition},
+		{name: "empty QueryGen tables", rowToProto: identity, extractCursor: cursor, mutate: func(p *liststatement.ListParams) { p.QueryGen = emptyQGen }, wantCode: codes.FailedPrecondition},
+		{name: "zero page size", rowToProto: identity, extractCursor: cursor, mutate: func(p *liststatement.ListParams) { p.PageSize = 0 }, wantCode: codes.InvalidArgument},
+		{name: "negative page size", rowToProto: identity, extractCursor: cursor, mutate: func(p *liststatement.ListParams) { p.PageSize = -5 }, wantCode: codes.InvalidArgument},
+		{name: "invalid filter syntax", rowToProto: identity, extractCursor: cursor, mutate: func(p *liststatement.ListParams) { p.Filter = "id = = 1" }, wantCode: codes.InvalidArgument},
+		{name: "unclosed quote in filter", rowToProto: identity, extractCursor: cursor, mutate: func(p *liststatement.ListParams) { p.Filter = `name = "unclosed` }, wantCode: codes.InvalidArgument},
+		{name: "invalid page token", rowToProto: identity, extractCursor: cursor, pageToken: "not-valid-base64!!!", wantCode: codes.InvalidArgument},
+		{name: "invalid orderBy field", rowToProto: identity, extractCursor: cursor, mutate: func(p *liststatement.ListParams) { p.OrderBy = "unknown_field" }, wantCode: codes.InvalidArgument},
+		{name: "nil RowQuerier", rowToProto: identity, extractCursor: cursor, wantCode: codes.FailedPrecondition},
 	}
 
 	for _, tc := range tests {
@@ -111,7 +117,7 @@ func TestList_ValidationAndQueryErrors(t *testing.T) {
 			if tc.mutate != nil {
 				tc.mutate(&params)
 			}
-			_, _, err := List(ctx, nil, "item", tc.pageToken, params, identity, cursor)
+			_, _, err := List(ctx, nil, "item", tc.pageToken, params, tc.rowToProto, tc.extractCursor)
 			if got := status.Code(err); got != tc.wantCode {
 				t.Errorf("status.Code(err) = %v, want %v (err: %v)", got, tc.wantCode, err)
 			}
