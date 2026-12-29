@@ -84,6 +84,7 @@ describe('StudySearchSpaceScorecard', () => {
     const harness = await getHarness(StudySearchSpaceScorecardHarness);
 
     expect(await harness.getParameterCountText()).toBe('3 parameters');
+    expect(await harness.hasToggleButton()).toBe(false);
     expect(await harness.getChipNames()).toEqual(['learning_rate', 'fixed_seed', 'optimizer']);
     expect(await harness.getChipScales()).toEqual(['Log', 'Unspecified', 'Not applicable']);
     expect(await harness.isChipFixed(0)).toBe(false);
@@ -94,6 +95,11 @@ describe('StudySearchSpaceScorecard', () => {
     expect(await harness.getChipTooltipText(1)).toBe(
       'fixed_seed | Integer · Unspecified | Domain: [42, 42] | Fixed',
     );
+
+    await harness.clickChip(0);
+    expect(await harness.isChipTooltipOpen(0)).toBe(true);
+    await harness.clickChip(0);
+    expect(await harness.isChipTooltipOpen(0)).toBe(false);
 
     await harness.focusChip(1);
     expect(await harness.isChipFocused(1)).toBe(true);

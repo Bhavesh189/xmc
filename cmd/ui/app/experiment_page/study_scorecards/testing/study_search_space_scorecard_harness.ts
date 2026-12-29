@@ -60,13 +60,23 @@ export class StudySearchSpaceScorecardHarness extends ComponentHarness {
   async getChipAriaLabel(index: number): Promise<string | null> {
     return (await this.getChip(index)).getAttribute('aria-label');
   }
-  async getChipTooltipText(index: number): Promise<string> {
+  private async getChipTooltip(index: number): Promise<MatTooltipHarness> {
     const tooltip = (await this._chipTooltips())[index];
     if (!tooltip) throw new Error(`Search space chip tooltip at index ${index} not found.`);
+    return tooltip;
+  }
+  async getChipTooltipText(index: number): Promise<string> {
+    const tooltip = await this.getChipTooltip(index);
     await tooltip.show();
     const text = await tooltip.getTooltipText();
     await tooltip.hide();
     return text;
+  }
+  async clickChip(index: number): Promise<void> {
+    await (await this.getChip(index)).click();
+  }
+  async isChipTooltipOpen(index: number): Promise<boolean> {
+    return (await this.getChipTooltip(index)).isOpen();
   }
   async focusChip(index: number): Promise<void> {
     await (await this.getChip(index)).focus();

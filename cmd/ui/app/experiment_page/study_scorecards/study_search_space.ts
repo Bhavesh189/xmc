@@ -42,8 +42,11 @@ const isFiniteNum = (v: unknown): v is number => typeof v === 'number' && Number
 const isStr = (v: unknown): v is string => typeof v === 'string';
 const formatNum = (v: number): string => (Object.is(v, -0) ? '0' : String(v));
 const parseFiniteNum = (v: unknown): number | null => (isFiniteNum(v) ? v : null);
-const parseInt64 = (v: unknown): bigint | null =>
-  typeof v === 'string' && INT64_PATTERN.test(v) ? BigInt(v) : null;
+const parseInt64 = (v: unknown): bigint | null => {
+  if (typeof v === 'bigint') return v;
+  if (typeof v === 'number') return Number.isSafeInteger(v) ? BigInt(v) : null;
+  return typeof v === 'string' && INT64_PATTERN.test(v) ? BigInt(v) : null;
+};
 const unknownDomain = (kind: StudyParameterKind): DecodedDomain => ({
   kind,
   domainText: UNKNOWN_DOMAIN,
@@ -63,10 +66,11 @@ function decodeRange<T extends number | bigint>(
   spec: unknown,
   parse: (raw: unknown) => T | null,
   format: (value: T) => string,
+  defaultZero: T,
 ): DecodedDomain {
   if (!isRecord(spec)) return unknownDomain(kind);
-  const min = parse(spec['minValue']);
-  const max = parse(spec['maxValue']);
+  const min = spec['minValue'] === undefined ? defaultZero : parse(spec['minValue']);
+  const max = spec['maxValue'] === undefined ? defaultZero : parse(spec['maxValue']);
   if (min === null || max === null || min > max) return unknownDomain(kind);
   return { kind, domainText: `[${format(min)}, ${format(max)}]`, isFixed: min === max };
 }
@@ -88,8 +92,8 @@ function decodeList<T>(
 const DOMAIN_DECODERS: ReadonlyArray<
   readonly [keyof StudyParameterSpec, (spec: unknown) => DecodedDomain]
 > = [
-  ['doubleValueSpec', (s) => decodeRange('double', s, parseFiniteNum, formatNum)],
-  ['integerValueSpec', (s) => decodeRange('integer', s, parseInt64, (v) => v.toString())],
+  ['doubleValueSpec', (s) => decodeRange('double', s, parseFiniteNum, formatNum, 0)],
+  ['integerValueSpec', (s) => decodeRange('integer', s, parseInt64, (v) => v.toString(), 0n)],
   [
     'categoricalValueSpec',
     (s) => decodeList('categorical', s, isStr, (v) => (v === '' ? '""' : v)),
