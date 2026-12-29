@@ -40,6 +40,8 @@ type CompleteTrialParams struct {
 	Infeasible       bool
 	InfeasibleReason string
 	MetricID         string
+	Value            float64
+	Step             int64
 }
 
 // StudyEngine registers and orchestrates hyperparameter optimization studies in an external engine.

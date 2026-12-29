@@ -51,6 +51,10 @@ with xm_cloud.create_experiment(experiment_title="resnet-hpo") as experiment:
             requirements=xm.JobRequirements(cpu=4, ram=16 * xm.GiB),
         ),
         args={"epochs": 20},
+        env_vars={
+            # Required: without it, the trainer's metrics are silently dropped.
+            "XMC_GATEWAY_URL": "http://ingestion-gateway-service.xmc.svc.cluster.local:8080/api/v1/metrics",
+        },
     )
     experiment.add(
         xm_cloud.study(
@@ -96,6 +100,34 @@ experiment.add(
     )
 )
 ```
+
+### Report the objective from every trial
+
+The study reads each trial's result from the metrics store, so your training code must log the
+study's metric with the [`xmc` SDK](../xmc/README.md), under exactly the name passed to
+`vz.MetricInformation`:
+
+```python
+import xmc
+
+try:
+    for step in range(num_steps):
+        accuracy = train_and_evaluate(step)
+        xmc.log_metric("accuracy", accuracy, step=step)
+finally:
+    xmc.shutdown()  # Sends buffered metrics before the container exits.
+```
+
+- **Set `XMC_GATEWAY_URL`** on the job that logs the metric. The other `XMC_*` variables are injected
+  for you. If it is unset, `log_metric()` does nothing and reports no error.
+- **Pass an increasing `step`.** The value at the highest step is the trial's result, not the best
+  value seen.
+- **Log it from one job** in an `xm.JobGroup`. Values that several jobs log at the same step are
+  averaged.
+
+A trial that completes without logging the metric keeps its parallel slot for 5 minutes and is then
+marked `INFEASIBLE`, so it contributes no result to the study. See
+[Study Lifecycle](../../../docs/flows/study_lifecycle.md#trial-reporting-dispatch--study-completion).
 
 See [STUDY Experiments](../../../cmd/experiment_state_server/README.md#study-experiments) for the
 full Experiment State Server validation rules on `StudyConfig` and `TrialTemplate`.

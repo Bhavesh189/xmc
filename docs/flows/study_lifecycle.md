@@ -13,18 +13,20 @@ profile values and actuation details.
 > [`stable-2026b`](../../deploy/profiles/stable-2026b/README.md) profile (disabled by default;
 > enabling requires `acknowledgeExperimental: true`). Today `xmc-study-controller` resolves the
 > `vizier` Component CR endpoint at startup (`503` on `/readyz` until resolved and reachable via
-> `Health/Check`), serializes per-study execution under an advisory Redis lease lock,
-> authenticates to ESS with its Workload Identity Google ID token to re-read each ticked
+> `Health/Check`), connects lazily to ClickHouse via `Component/clickhouse` and `Secret/clickhouse-secret`
+> (never gating startup or `/readyz`), serializes per-study execution under an advisory Redis lease
+> lock, authenticates to ESS with its Workload Identity Google ID token to re-read each ticked
 > experiment (`STUDY` + `ACTIVE` or `study_finalization_pending` gate), idempotently registers
 > studies in OSS Vizier via `VizierService.CreateStudy`, reports newly terminal `WorkUnit`s via
-> `ListTrials` + idempotent `CompleteTrial` (using an M1 synthetic zero `FinalMeasurement` for
-> `COMPLETED` trials and `INFEASIBLE` for `FAILED`/`STOPPED` trials), computes open trial slots
-> from `ListWorkUnits` against the effective budget (including finite discrete `GRID_SEARCH`
-> capping), polls `SuggestTrials` LROs deterministically, dispatches new `WorkUnit`s via
-> `BatchCreateWorkUnits`, closes launching via `UpdateExperimentLaunchState(COMPLETED)` on budget
-> or search-space exhaustion, drains active trials, and durably finalizes inactive studies via
-> `CompleteStudyFinalization`; ClickHouse objective measurement reporting into Vizier and
-> early-stopping are not yet wired.
+> `ListTrials` + `GetTrial`-pre-checked `CompleteTrial` (reading measured highest-step objectives
+> from ClickHouse after a `15s` settle window, marking permanently missing metrics `INFEASIBLE`
+> after a `5m` deadline, and reporting `FAILED`/`STOPPED` trials `INFEASIBLE`), computes open trial
+> slots from `ListWorkUnits` against the effective budget (counting trials awaiting objectives as
+> active and including finite discrete `GRID_SEARCH` capping), polls `SuggestTrials` LROs
+> deterministically, dispatches new `WorkUnit`s via `BatchCreateWorkUnits`, closes launching via
+> `UpdateExperimentLaunchState(COMPLETED)` on budget or search-space exhaustion, drains active and
+> awaiting trials, and durably finalizes inactive studies via `CompleteStudyFinalization`;
+> early-stopping (`AddTrialMeasurement`) is not yet wired.
 
 ---
 
@@ -70,12 +72,15 @@ flowchart LR
     Bridge -.->|"Readiness probe :7077<br/>(TCP, or gRPC health opt-in)"| Viz
     Bridge -.->|"Readiness check"| CH
     Bridge -.->|"Helm install when<br/>vizier & clickhouse Ready"| SC
-    Prof -.->|"Startup: read vizier CR<br/>spec.parameters.endpoint"| SC
+    Prof -.->|"Startup: read vizier CR<br/>Lazy: read clickhouse CR + clickhouse-secret"| SC
+    SC -.->|"Lazy batched QueryLatestByWorkUnit<br/>(10s timeout; re-resolve on error)"| CH
 
     Client -->|"CreateExperiment(STUDY)"| ESS
     ESS -->|"CreateXidEntry"| XID
     ESS -->|"1 txn: evaluate deps, clamp budget,<br/>insert STUDY, pin snapshots"| DB
     ESS -.->|"XADD StudyReconcilePayload<br/>(best-effort, 2s timeout)"| Stream
+    ESS -.->|"15s studysweep: EXISTS lock,<br/>ZADD delay=0 dedup:{xid}"| Delayed
+    ESS -.->|"15s studysweep: EXISTS"| Lock
     ESS -.->|"Post-commit CreateXidEntry<br/>(study chart artifact, 10s bound)"| XID
     ESS -.->|"Post-commit background: insert study ChartArtifact (10s bound);<br/>async UpdateArtifact(status, chart)"| DB
     ESS -.->|"Async CreateChart / GetChart read-back<br/>(study-{xid}-parallel-coordinates)"| DS
@@ -164,22 +169,40 @@ After `CreateStudy` succeeds for an `ACTIVE` `STUDY`, `xmc-study-controller` rep
 outcomes, runs deterministic slot accounting and trial dispatch, closes launching on budget or
 search-space exhaustion, and durably finalizes the study once all work units finish:
 
-1. **Terminal trial reporting (`ListTrials` + idempotent `CompleteTrial`)**: Pages through all
-   existing `WorkUnit`s for `experiments/{xid}` (`page_size = 100`, `order_by = "work_unit_id"`,
-   rejecting repeating `next_page_token` cycles) and calls `VizierService.ListTrials` to discover
-   trials already in a terminal Vizier state (`SUCCEEDED` or `INFEASIBLE`). For every remaining
+1. **Terminal trial reporting (`ListTrials` + ClickHouse objective lookup + `GetTrial`-pre-checked
+   `CompleteTrial`)**: Pages through all existing `WorkUnit`s for `experiments/{xid}`
+   (`page_size = 100`, `order_by = "work_unit_id"`, rejecting repeating `next_page_token` cycles)
+   and calls `VizierService.ListTrials` to discover trials already in a terminal Vizier state
+   (`SUCCEEDED` or `INFEASIBLE`). At most **one** batched ClickHouse query
+   (`metricsquery.QueryLatestByWorkUnit`, bounded by a `10s` per-query timeout) runs per tick, and
+   only when at least one unreported `COMPLETED` trial is past its `15s` settle window (measured
+   from `current_work_unit_execution.complete_time`, falling back to `status.state_update_time` if
+   `complete_time` is absent). The query reuses `dedupedStepMetricsCTE` (maximum `execution_id` per
+   `(work_unit_id, metric_name, step)` across jobs and replicas, finite average per step, highest
+   step with latest timestamp on a tie; BigQuery returns `Unimplemented`). For every remaining
    terminal `WorkUnit` with a non-empty `trial_id`:
-   - `COMPLETED` calls `CompleteTrial` with an M1 synthetic zero `FinalMeasurement`
-     (`step_count = 1`, primary objective `metric_id` with `value = 0.0`). In OSS Vizier `0.1.24`,
-     `CompleteTrial` requires either `final_measurement` or `trial_infeasible = true`; real
-     ClickHouse objective reporting into Vizier is wired in a subsequent milestone.
+   - `COMPLETED` before the `15s` settle window stays **awaiting its objective** (occupies a
+     parallel slot; ClickHouse is not queried for it yet). Once settled, if the batched query
+     returns a finite value (including a real `0.0`), the controller calls `CompleteTrial` with
+     `FinalMeasurement{step_count = max(step, 0), metrics = [{metric_id, value}]}`. If a
+     **successful** query returns no value and `5m` have elapsed since completion, it reports the
+     trial `INFEASIBLE` with `infeasible_reason = "objective metric not reported"`; before `5m`,
+     the trial remains awaiting.
+   - **ClickHouse outage**: A failed query never marks any trial infeasible. The controller logs a
+     warning, increments `xmc_study_controller_objective_query_errors_total`, invalidates its lazy
+     ClickHouse connection so the next tick re-resolves `Component/clickhouse` and
+     `Secret/clickhouse-secret`, still reports `FAILED` and `STOPPED` trials, skips trial dispatch
+     (and study finalization) for that tick, and retries cleanly on the next `10s` tick. `/readyz`
+     does not depend on ClickHouse.
    - `FAILED` (`infeasible_reason = "work unit failed"`) and `STOPPED`
      (`infeasible_reason = "work unit stopped"`) call `CompleteTrial` with `trial_infeasible = true`.
-   - On `codes.FailedPrecondition` (for example, a crash retry after an ambiguous server commit),
-     the Vizier adapter calls `GetTrial` and treats the trial as converged if its Vizier state
-     already matches the expected terminal state (`SUCCEEDED` vs. `INFEASIBLE`). Partial failures
-     continue reporting remaining terminal trials on the same tick and return a joined retryable
-     error before any `SuggestTrials` or `CompleteStudyFinalization` call.
+   - Before calling `CompleteTrial`, the Vizier adapter validates finite objective values and
+     non-empty `infeasible_reason` and calls `GetTrial`: if the trial is already in the expected
+     terminal state (`SUCCEEDED` vs. `INFEASIBLE`), it returns `nil` without calling
+     `CompleteTrial` (preventing OSS Vizier `0.1.24` from overwriting terminal trials even when
+     returning `FAILED_PRECONDITION`). Partial failures continue reporting remaining terminal
+     trials on the same tick and return a joined retryable error before any `SuggestTrials` or
+     `CompleteStudyFinalization` call.
 2. **Effective budget & discrete finite-grid cap**: Starts from ESS's persisted clamped
    `study_config.max_trial_budget`. When `algorithm == "GRID_SEARCH"` and every parameter is finite
    and discrete (`CATEGORICAL`, `DISCRETE`, or `INTEGER`), `xmc-study-controller` computes the
@@ -190,8 +213,8 @@ search-space exhaustion, and durably finalizes the study once all work units fin
    `DOUBLE` parameter, `effective_budget` stays equal to `max_trial_budget` so XMC does not couple
    to OSS Vizier's internal double grid resolution.
 3. **Slot accounting & deterministic `SuggestTrials` LRO polling (`launch_state == LAUNCHING`)**:
-   Computes `total_trials = len(work_units)`, `active_trials` (excluding terminal states `STOPPED`,
-   `COMPLETED`, `FAILED`), and `existing_trial_ids`. Open slots are
+   Computes `total_trials = len(work_units)`, `active_trials` (non-terminal work units plus
+   `COMPLETED` trials still awaiting their objectives), and `existing_trial_ids`. Open slots are
    `M = min(max_parallel_trials - active_trials, effective_budget - total_trials, 500)`. When
    `M > 0`, calls `SuggestTrials` with `client_id = "study-{xid}-trial-{total_trials}"` and polls
    `GetOperation` with bounded exponential backoff (`50ms`–`2s`). Anchoring `client_id` to
@@ -228,19 +251,24 @@ search-space exhaustion, and durably finalizes the study once all work units fin
      and re-arms the `10s` tick so newly terminal trials are reported as running work units finish.
    - **Last WU finishes between drain ticks (Scenario a)**: ESS transitions the study to
      `active_state = INACTIVE` while keeping `status.study_finalization_pending = true`. The next
-     tick enters the one-shot finalization path (never calling `SuggestTrials` or
-     `BatchCreateWorkUnits`): pre-arm `10s`, `CreateStudy`, `ListWorkUnits`, `ListTrials` +
-     idempotent `CompleteTrial`, and — only after every terminal trial is confirmed reported in
-     Vizier — call `CompleteStudyFinalization` to clear `study_finalization_pending`, cancel the
+     tick enters the finalization path (never calling `SuggestTrials` or `BatchCreateWorkUnits`):
+     pre-arm `10s`, `CreateStudy`, `ListWorkUnits`, `ListTrials` + ClickHouse objective lookup +
+     `GetTrial`-pre-checked `CompleteTrial`. While any `COMPLETED` trial is still awaiting its
+     objective (within the `15s` settle window, waiting up to `5m` for late metrics, or blocked on
+     a ClickHouse outage), `finalize` keeps ticking every `10s` without calling
+     `CompleteStudyFinalization`. Only after every terminal trial is confirmed reported in Vizier
+     does it call `CompleteStudyFinalization` to clear `study_finalization_pending`, cancel the
      pre-armed tick, and return `nextTick = 0`. Subsequent ticks see
      `!ACTIVE && !study_finalization_pending` and exit immediately with zero ESS `ListWorkUnits` or
      Vizier RPCs and zero periodic inactive ticks.
    - **Last WU finishes before `UpdateExperimentLaunchState(COMPLETED)` commits (Scenario b)**:
      If `UpdateExperimentLaunchState(COMPLETED)` returns `active_state != ACTIVE`, the controller
-     does not drop ticks early; it immediately runs the same durable finalization sequence
-     (re-listing work units to catch any trial that completed after the first `ListWorkUnits`,
-     reporting remaining terminal trials, calling `CompleteStudyFinalization`, and cancelling the
-     pending tick).
+     does not drop ticks early; if no trials are awaiting objectives, it immediately runs the same
+     durable finalization sequence (re-listing work units to catch any trial that completed after
+     the first `ListWorkUnits`, reporting remaining terminal trials, calling
+     `CompleteStudyFinalization`, and cancelling the pending tick); if any trial is already
+     awaiting, it returns `10s` so `finalize` runs on the next tick without running a second
+     ClickHouse query in the same tick.
 8. **Last-reconcile heartbeat (`RecordStudyReconcileHeartbeat`)**: At the end of every healthy
    active reconcile tick (`nextTick > 0`, including trial dispatch, full-parallelism `M <= 0`
    no-op ticks, deduplicated `len(reqs) == 0` ticks, and `ACTIVE` drain ticks), the controller
@@ -267,6 +295,7 @@ search-space exhaustion, and durably finalizes the study once all work units fin
 | Release timeout | `2s` (detached) | Runs `if GET == token then DEL` on `context.WithoutCancel(ctx)` so `SIGTERM` shutdown still frees the lock in Redis rather than leaving a `70s` orphan. |
 | Consumer drain | `10s` (`5s` HTTP first, promoter `Stop`+`Wait` first) | Stops and waits for `DelayedPromoter` before draining `ConsumerClient` (`2s` `XREADGROUP` block or `2s` detached lock release plus `5s` `SettleTimeout`), then closes the shared Redis client. |
 | Abandoned PEL claim | `5m` (`XAUTOCLAIM`) | Reclaims unacknowledged stream entries if a controller pod crashes (`SIGKILL` / OOM) mid-reconcile after its `70s` Redis lease has expired. |
+| ESS liveness sweep | `15s` interval / `30s` stale threshold | Every ESS replica scans `ListStaleStudies` (`ACTIVE` or `study_finalization_pending = true`, `COALESCE(LastReconcileTime, CreateTime) < now - 30s`), skips studies holding `xmc:study-reconcile-lock:{xid}` (`locked`), and enqueues a `delay == 0` tick via `AddDelayedMessage` (first-wins `dedup:{xid}` preserves `75s` postponed retries and deduplicates concurrent ESS replicas). Exported metrics: `xmc_ess_study_liveness_sweeps_total` and `xmc_ess_study_liveness_studies_total`. |
 
 ### Outcomes & Observability
 

@@ -15,8 +15,8 @@
       "sha256": "ca140b45d5325a9478f880e351484f62fef15f336462e449ca0c03c873d589c2"
     },
     "go": {
-      "version": "1.26.11",
-      "sha256": "9849f4e04ee35303714e34fbc3ac8ab44ea3e448a95aa182f91e3b9b79c710ec"
+      "version": "1.26.12",
+      "sha256": "625e6b3f7170876645a980a9c5813c1bba8b3182ba2d06f002b8dcbb599b9f1f"
     },
     "ruff": {
       "version": "0.16.4"

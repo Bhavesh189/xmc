@@ -97,12 +97,18 @@ func listenAndServe(ctx context.Context, cfg config.Config) error {
 	}()
 	consumerClient := worker.NewRedisConsumer(cfg.RedisAddr)
 	scheduler := redisclient.NewDelayedPublisherWithClient(consumerClient.Client, constants.RedisStudyReconcileStream)
+	metricsReader := newLazyClickHouseReader(cfg.ComponentsNamespace, crreader.NewK8sGetter, crreader.NewK8sSecretReader)
+	defer func() {
+		if closeErr := metricsReader.Close(); closeErr != nil {
+			logging.Warn(ctx, "Failed to close ClickHouse metrics reader", "error", closeErr)
+		}
+	}()
 	newReconciler := func(vc *vizier.Client) (worker.ReconcileFunc, error) {
 		engine, err := vizier.NewEngine(vc)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create Vizier engine: %w", err)
 		}
-		return worker.NewESSReconciler(essClient, engine, scheduler)
+		return worker.NewESSReconciler(essClient, engine, scheduler, metricsReader)
 	}
 	return serveWithClient(ctx, lis, consumerClient, newReconciler, cfg.ComponentsNamespace, crreader.NewK8sGetter)
 }

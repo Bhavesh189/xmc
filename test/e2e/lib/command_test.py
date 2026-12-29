@@ -109,9 +109,16 @@ class TestRunCmd(unittest.TestCase):
 
         self.assertEqual(ctx.exception.timeout, 2400.0)
 
+    def _abort_attempt_soon(self) -> None:
+        """Aborts the attempt from another thread, which is joined when the test ends."""
+        timer = threading.Timer(0.2, self.controller.abort_attempt)
+        self.addCleanup(timer.join, _KILL_BOUND_SECONDS)
+        self.addCleanup(timer.cancel)
+        timer.start()
+
     def test_run_cmd_kills_process_group_when_harness_halts(self):
         killpg = self._start_patch(patch.object(command.os, "killpg", wraps=os.killpg))
-        threading.Timer(0.2, self.controller.abort_attempt).start()
+        self._abort_attempt_soon()
         start = time.monotonic()
         with self.assertRaises(HarnessStoppedError):
             run_cmd(["sleep", "30"])
@@ -138,6 +145,22 @@ class TestRunCmd(unittest.TestCase):
 
         process.kill.assert_called_once_with()
         process.wait.assert_called_once_with()
+
+    def test_run_cmd_sends_input_across_halt_polls(self) -> None:
+        # The payload exceeds the pipe buffer and outlives one 0.5 s poll before it is read.
+        text = "x" * 200_000
+
+        res = run_cmd(["sh", "-c", "sleep 0.7; wc -c"], capture_output=True, input_text=text)
+
+        self.assertEqual(res.stdout.strip(), "200000")
+
+    def test_run_cmd_with_input_is_killed_when_harness_halts(self) -> None:
+        self._abort_attempt_soon()
+        start = time.monotonic()
+        with self.assertRaises(HarnessStoppedError):
+            run_cmd(["sleep", "30"], input_text="sql")
+
+        self.assertLess(time.monotonic() - start, _KILL_BOUND_SECONDS)
 
     def test_run_cmd_skips_command_when_harness_halted(self):
         self.controller.request_stop(signal.SIGTERM)
