@@ -175,6 +175,25 @@ func isGRPCRetryableError(err error) bool {
 	}
 }
 
+// PostgreSQL SQLSTATE codes and class prefixes that represent transient, retryable failures.
+// See https://www.postgresql.org/docs/current/errcodes-appendix.html.
+const (
+	// Class 08: Connection Exception (e.g., connection_failure, sqlclient_unable_to_establish_sqlconnection).
+	pgSQLStateClassConnectionException = "08"
+	// Class 53: Insufficient Resources (e.g., too_many_connections, out_of_memory).
+	pgSQLStateClassInsufficientResources = "53"
+	// 40001: serialization_failure (concurrent transaction conflict).
+	pgSQLStateSerializationFailure = "40001"
+	// 40P01: deadlock_detected.
+	pgSQLStateDeadlockDetected = "40P01"
+	// 57P01: admin_shutdown (server shutting down / restarting).
+	pgSQLStateAdminShutdown = "57P01"
+	// 57P02: crash_shutdown (server crash recovery).
+	pgSQLStateCrashShutdown = "57P02"
+	// 57P03: cannot_connect_now (server starting up).
+	pgSQLStateCannotConnectNow = "57P03"
+)
+
 func isPostgresRetryableError(err error) bool {
 	var connectErr *pgconn.ConnectError
 	if errors.As(err, &connectErr) && connectErr != nil {
@@ -185,8 +204,13 @@ func isPostgresRetryableError(err error) bool {
 		return false
 	}
 	switch pgErr.Code {
-	case "40001", "40P01", "57P01", "57P02", "57P03":
+	case pgSQLStateSerializationFailure,
+		pgSQLStateDeadlockDetected,
+		pgSQLStateAdminShutdown,
+		pgSQLStateCrashShutdown,
+		pgSQLStateCannotConnectNow:
 		return true
 	}
-	return strings.HasPrefix(pgErr.Code, "08") || strings.HasPrefix(pgErr.Code, "53")
+	return strings.HasPrefix(pgErr.Code, pgSQLStateClassConnectionException) ||
+		strings.HasPrefix(pgErr.Code, pgSQLStateClassInsufficientResources)
 }
