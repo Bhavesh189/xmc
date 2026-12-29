@@ -155,26 +155,22 @@ stale threshold) recovers it (see [Study Liveness Sweeper](#study-liveness-sweep
 [Create Experiment](../../docs/flows/experiment_lifecycle.md#1-create-experiment)).
 
 When `ess_dashboard_service_addr` is configured (via environment variable or the `ess-config`
-ConfigMap), `CreateExperiment` also provisions the study's
-parallel-coordinates chart post-commit ([`server/studychart.go`](server/studychart.go)). On a
-background goroutine tracked by the server's shutdown wait group (so `CreateExperiment` returns right
-after commit), using a cancellation-detached context bounded at 10s that preserves the caller's
-incoming auth metadata, it
-creates a server-provisioned experiment-level `ChartArtifact` under `experiments/{xid}` (title and
-display name `"Parallel Coordinates"`, `metric_names` set to the study's objective metric ID,
-status `PROVISIONING`; external `CreateArtifact` calls continue to reject experiment-level
-`ChartArtifact` payloads with `INVALID_ARGUMENT`). The Dashboard artifact observer then
-asynchronously calls `DashboardService.CreateChart` with the creating user's forwarded credentials,
-`parent = experiments/{xid}`, deterministic `chart_id = study-{xid}-parallel-coordinates` (reserved
-by [`internal/validator/studychart.go`](../../internal/validator/studychart.go) for that experiment
-parent), and a single `PARALLEL_COORDINATES` plot, writing `SUCCESS` and the created `Chart` (or
-`FAILED` and `error_message`) back to the artifact. If `CreateChart` returns `ALREADY_EXISTS` or
-`DEADLINE_EXCEEDED` (the chart may have been committed), the observer reads the chart back with
-`GetChart` and records `SUCCESS` when it exists. Provisioning failures never fail
-`CreateExperiment`: ESS logs the error and increments
-`xmc_ess_study_chart_provisioning_failures_total` with `stage="artifact"` (artifact XID or storage
-creation failure) or `stage="chart"` (`CreateChart` or artifact status write-back failure). When
-`ess_dashboard_service_addr` is empty, ESS skips provisioning without incrementing the counter (see
+ConfigMap), `CreateExperiment` allocates a child artifact XID (parent `xids/{xid}`) after the root
+XID and before the creation transaction, then writes the study's experiment-level
+parallel-coordinates `Chart` (deterministic `chart_id = study-{xid}-parallel-coordinates`,
+reserved by [`internal/validator/studychart.go`](../../internal/validator/studychart.go) for
+`experiments/{xid}`, one `PARALLEL_COORDINATES` plot with ID `parallel_coordinates`, one-column
+`GRID` layout) and its `SUCCESS` `ChartArtifact` (title and display name `"Parallel Coordinates"`,
+`metric_names` set to the study's objective metric ID, embedded `Chart`) in the **same storage
+transaction** as the `STUDY` experiment ([`server/studychart.go`](server/studychart.go),
+[`internal/experiment/studychart.go`](../../internal/experiment/studychart.go)). External
+`CreateArtifact` calls continue to reject experiment-level `ChartArtifact` payloads with
+`INVALID_ARGUMENT`, and `DashboardService.CreateChart` is not called for study charts. If child XID
+allocation fails, ESS logs the error, increments
+`xmc_ess_study_chart_provisioning_failures_total{stage="artifact"}`, and fails `CreateExperiment`
+before committing anything or enqueueing a reconcile tick; any storage failure rolls back the entire
+transaction. When `ess_dashboard_service_addr` is empty, ESS skips the child XID call and chart
+creation without incrementing the counter (see
 [Study Lifecycle §3](../../docs/flows/study_lifecycle.md#3-study-visualization-parallel-coordinates-chart)).
 
 A study's work units are its trials, which only the study controller creates. `CreateWorkUnit` on a

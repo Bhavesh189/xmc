@@ -33,7 +33,7 @@ profile values and actuation details.
 ## 1. Runtime Topology
 
 The diagram below shows every live runtime edge involved in actuating `hpo`, submitting a `STUDY`
-experiment (including post-commit reconcile enqueueing and study chart provisioning), consuming
+experiment (including atomic study chart creation and post-commit reconcile enqueueing), consuming
 study reconcile ticks, and reading the study's parallel-coordinates chart. Solid arrows are
 synchronous requests or in-transaction writes; dashed arrows are asynchronous probes, post-commit
 side effects, or Redis stream operations.
@@ -76,14 +76,11 @@ flowchart LR
     SC -.->|"Lazy batched QueryLatestByWorkUnit<br/>(10s timeout; re-resolve on error)"| CH
 
     Client -->|"CreateExperiment(STUDY)"| ESS
-    ESS -->|"CreateXidEntry"| XID
-    ESS -->|"1 txn: evaluate deps, clamp budget,<br/>insert STUDY, pin snapshots"| DB
+    ESS -->|"CreateXidEntry (root + chart artifact<br/>when Dashboard configured)"| XID
+    ESS -->|"1 txn: evaluate deps, clamp budget,<br/>insert STUDY, pin snapshots,<br/>insert Charts + ChartPlots + SUCCESS ChartArtifact"| DB
     ESS -.->|"XADD StudyReconcilePayload<br/>(best-effort, 2s timeout)"| Stream
     ESS -.->|"15s studysweep: EXISTS lock,<br/>ZADD delay=0 dedup:{xid}"| Delayed
     ESS -.->|"15s studysweep: EXISTS"| Lock
-    ESS -.->|"Post-commit CreateXidEntry<br/>(study chart artifact, 10s bound)"| XID
-    ESS -.->|"Post-commit background: insert study ChartArtifact (10s bound);<br/>async UpdateArtifact(status, chart)"| DB
-    ESS -.->|"Async CreateChart / GetChart read-back<br/>(study-{xid}-parallel-coordinates)"| DS
 
     Stream -.->|"XREADGROUP / XAUTOCLAIM"| SC
     SC -.->|"ZADD 10s (30s fallback)<br/>& 1s Lua promoter -> XADD"| Delayed
@@ -332,10 +329,11 @@ search-space exhaustion, and durably finalizes the study once all work units fin
 ## 3. Study Visualization (Parallel-Coordinates Chart)
 
 When a `STUDY` experiment is created and `ess_dashboard_service_addr` is configured on `ESS` (via
-environment variable or the `ess-config` ConfigMap), `ESS`
-automatically provisions an experiment-level `PARALLEL_COORDINATES` chart for the study through its
-artifact observer pipeline and the dashboard API
-([`dashboard_service.proto`](../../api/protos/dashboard/dashboard_service.proto)).
+environment variable or the `ess-config` ConfigMap), `ESS` creates the study's experiment-level
+`PARALLEL_COORDINATES` chart and its `ChartArtifact` atomically in the same storage transaction as
+the `STUDY` experiment. `ESS` and the Dashboard Service open the same ESS database, so `ESS` writes
+the `Charts`, `ChartPlots`, and `Artifacts` rows directly without calling
+`DashboardService.CreateChart`.
 
 ```mermaid
 sequenceDiagram
@@ -347,15 +345,12 @@ sequenceDiagram
     participant DS as Dashboard Service
 
     Client->>ESS: CreateExperiment(STUDY)
-    ESS->>DB: commit STUDY + pin snapshots
+    ESS->>XID: CreateXidEntry (root experiment XID)
+    opt Dashboard configured
+        ESS->>XID: CreateXidEntry(parent=xids/{xid}) (child artifact XID, pre-commit)
+    end
+    ESS->>DB: 1 txn: insert STUDY + pin snapshots + insert Charts/ChartPlots (study-{xid}-parallel-coordinates, Wid NULL) + insert Artifacts (ChartArtifact SUCCESS)
     ESS-->>Client: Experiment
-    ESS--)XID: background CreateXidEntry(parent=xids/{xid}) (post-commit, 10s bound)
-    ESS--)DB: background insert Artifacts row (parent=experiments/{xid}, ChartArtifact PROVISIONING)
-    ESS--)DS: async CreateChart(parent=experiments/{xid}, chart_id=study-{xid}-parallel-coordinates)
-    DS->>XID: CheckUserAuthorization(xids/{xid}, WRITER)
-    DS->>DB: insert Charts row (Wid NULL)
-    DS-->>ESS: Chart, or ALREADY_EXISTS / DEADLINE_EXCEEDED (ESS then GetChart charts/study-{xid}-parallel-coordinates and checks Xid, Wid==0)
-    ESS->>DB: UpdateArtifact(status=SUCCESS, chart)
     Client->>DS: GET /v1/experiments/{xid}/charts
     DS->>XID: CheckUserAuthorization(xids/{xid}, READER)
     DS->>DB: list Charts rows (Xid = xid AND Wid IS NULL)
@@ -367,30 +362,30 @@ sequenceDiagram
     DS-->>Client: ParallelCoordinatesData (axes, objective + bounds, populated trajectories)
 ```
 
-- **Post-commit auto-provisioning**: after the `STUDY` creation transaction commits (next to the
-  initial reconcile tick enqueue), `ESS` creates a server-provisioned `ChartArtifact` under
-  `experiments/{xid}` (`WorkUnitId` `NULL`, display name and title `"Parallel Coordinates"`,
-  `metric_names` listing the study's objective metric ID, initial status `PROVISIONING`) on a
-  background goroutine tracked by the server's shutdown wait group, bounded at `10s` on a
-  cancellation-detached context that preserves caller auth metadata, so `CreateExperiment` returns
-  right after commit and a slow XID or database call cannot make clients time out and retry a
-  committed study. User
-  `CreateArtifact` calls continue to reject experiment-level `ChartArtifact` payloads with
-  `INVALID_ARGUMENT`. The `dashboardObserver` then asynchronously calls `DashboardService.CreateChart`
-  with the creating user's forwarded credentials, `parent = experiments/{xid}`, deterministic
-  `chart_id = study-{xid}-parallel-coordinates`, and a single `PARALLEL_COORDINATES` plot, writing
-  `SUCCESS` and the created `Chart` (or `FAILED` and `error_message`) back to the artifact. Because the
-  chart ID is deterministic, a `CreateChart` that returns `ALREADY_EXISTS` or `DEADLINE_EXCEEDED`
-  (the chart may already be committed) makes the observer read
-  `charts/study-{xid}-parallel-coordinates` back with `GetChart`, verify `Xid == xid` and `Wid == 0`,
-  and record `SUCCESS` when it matches. Note that
-  `dashboard-service` gRPC validates `CLIENT_ID` on forwarded tokens and supports
-  `IAP_EXPECTED_ISSUER` and JWKS validator parity with `ESS` (full
-  `IAP_EXPECTED_HTTP_AUDIENCE` and `IAP_EXPECTED_GRPC_AUDIENCE` parity with `ESS` lands in a
-  follow-up change, so IAP-fronted gRPC `CreateExperiment` callers such as `xm_cloud` record
-  `ChartArtifact` `FAILED` with `Unauthenticated` until then). When no Dashboard Service is configured (`ess_dashboard_service_addr`
-  empty, the Helm default when `dashboardServiceDeployment.enabled` is `false`), `ESS` skips
-  provisioning so no artifact is left stuck in `PROVISIONING`.
+- **Atomic in-transaction creation**: when `ess_dashboard_service_addr` is configured, `ESS`
+  allocates the child artifact XID (`parent = xids/{xid}`) after the root experiment XID and before
+  the creation transaction, forwarding the caller's credentials. Inside the same serializable
+  storage transaction that inserts the `STUDY` and pins its component snapshots, `ESS` inserts:
+  1. the experiment-level `Chart` (`name = experiments/{xid}/charts/study-{xid}-parallel-coordinates`,
+     `title = "Parallel Coordinates"`, `wid = 0` / `NULL`, one `PARALLEL_COORDINATES` plot with ID
+     `parallel_coordinates`, one-column `GRID` layout), and
+  2. the experiment-level `ChartArtifact` under `experiments/{xid}` (`WorkUnitId` `NULL`, display
+     name and title `"Parallel Coordinates"`, `url = /v1/experiments/{xid}/charts/study-{xid}-parallel-coordinates`,
+     tags `["study", "parallel-coordinates"]`, lifecycle phase `OUTPUT`, `metric_names` listing the
+     study's objective metric ID, status `SUCCESS`, and the embedded `Chart`).
+  Because both rows are written directly to the shared ESS database in the creation transaction,
+  `ESS` never calls `DashboardService.CreateChart` for study charts, and a crash or Dashboard
+  Service outage cannot leave a new study with a missing, `FAILED`, or stuck-`PROVISIONING` chart.
+  (Work-unit `ChartArtifact` provisioning still calls `DashboardService.CreateChart` asynchronously
+  with forwarded caller credentials: `dashboard-service` gRPC validates `CLIENT_ID` on forwarded
+  tokens and supports `IAP_EXPECTED_ISSUER` and JWKS validator parity with `ESS`, while full
+  `IAP_EXPECTED_HTTP_AUDIENCE` and `IAP_EXPECTED_GRPC_AUDIENCE` parity lands in a follow-up change,
+  so IAP-fronted gRPC callers creating work-unit `ChartArtifact`s record `FAILED` with
+  `Unauthenticated` until then; study charts are unaffected.)
+  User `CreateArtifact` calls continue to reject experiment-level `ChartArtifact` payloads with
+  `INVALID_ARGUMENT`. When no Dashboard Service is configured (`ess_dashboard_service_addr` empty,
+  the Helm default when `dashboardServiceDeployment.enabled` is `false`), `ESS` skips the child XID
+  call and commits the study without a chart or artifact.
 - **Deterministic chart ID**: the study chart's resource name is computable from the experiment XID
   as `experiments/{xid}/charts/study-{xid}-parallel-coordinates` (parent-binding reservation rules are
   listed under Experiment-level charts below).
@@ -425,24 +420,23 @@ sequenceDiagram
   and returns trajectories with `objective_value` unset and `[0, 1]` bounds. Because work units are
   bounded by `maxTrialBudget` and objectives are fetched in one batched query per study rather than
   per work unit, no extra trajectory cap is needed.
-- **Failure modes & recovery**: provisioning failures never fail `CreateExperiment(STUDY)` — `ESS`
-  logs the error and increments `xmc_ess_study_chart_provisioning_failures_total` with
-  `stage="artifact"` (child XID allocation or artifact insert failure) or `stage="chart"`
-  (`DashboardService.CreateChart` failure or `UpdateArtifact` status write-back failure). Failed or
-  missing study charts are not automatically re-provisioned yet (deferred to future sweeper or
-  controller recovery). That sweeper must reconcile both uncounted crash windows (when ESS is
-  killed or rolled past its shutdown grace period before finishing) and failure states that increment
-  the counter without identifying which study or artifact needs repair: a committed `STUDY` with no
-  `ChartArtifact` row at all (ESS terminated or `persistArtifact` failed when a Dashboard Service is
-  configured), a `ChartArtifact` left in `PROVISIONING` past the observer bound (ESS terminated
-  mid-provisioning or status write-back after `CreateChart` failed), a study chart that exists while
-  its artifact is `FAILED` (for example, `GetChart` read-back after `ALREADY_EXISTS` or a deadline
-  also failed), and orphan child XID entries left when `persistArtifact` fails after `CreateXidEntry`.
-  On the read path, `GetChartData` returns `FAILED_PRECONDITION` when the
-  experiment is not a `STUDY` with a `StudyConfig`, and, like every chart, when no metrics store
-  (ClickHouse or BigQuery) is configured; it also fails while a configured metrics store is
-  unreachable, because the chart data engine is built on it. A missing experiment-level chart, or an
-  experiment-level name that points at a work unit chart or another experiment's chart, returns
-  `NOT_FOUND` (unlike work unit charts, no default chart is synthesized).
+- **Failure modes & recovery**:
+  - **Fail before commit**: if the child artifact XID cannot be allocated (or fails validation),
+    `CreateExperiment(STUDY)` logs the error, increments
+    `xmc_ess_study_chart_provisioning_failures_total{stage="artifact"}`, commits nothing, enqueues no
+    reconcile tick, and returns the error (preserving gRPC status codes from the XID service, or
+    `INTERNAL` otherwise). If the storage transaction itself fails (for example, a chart-ID or
+    artifact-ID collision), the entire transaction rolls back so no experiment, chart, plot, or
+    artifact row is left behind. Pre-commit or transaction failures can leave unused XID entries, as
+    root XID allocation already can.
+  - **No retroactive repair**: existing studies with missing or broken charts (including studies
+    created by older pods during a rollout, or while the Dashboard Service was disabled) are not
+    automatically repaired, and deliberately deleting a study's chart or artifact leaves it deleted.
+  - **Read path**: `GetChartData` returns `FAILED_PRECONDITION` when the experiment is not a `STUDY`
+    with a `StudyConfig`, and, like every chart, when no metrics store (ClickHouse or BigQuery) is
+    configured; it also fails while a configured metrics store is unreachable, because the chart data
+    engine is built on it. A missing experiment-level chart, or an experiment-level name that points
+    at a work unit chart or another experiment's chart, returns `NOT_FOUND` (unlike work unit charts,
+    no default chart is synthesized).
 - **Other chart RPCs**: `GetChart`, `UpdateChart`, and `DeleteChart` accept only `charts/{chart}`
   names, for experiment-level and work unit charts alike.

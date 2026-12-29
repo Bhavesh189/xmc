@@ -582,6 +582,19 @@ type StatusHistoryTxRepository interface {
 	SaveWorkUnitStatusHistory(ctx context.Context, xid, wid int64, eid *int64, queueName string, prevState, newState *essmsgpb.WorkUnitStatus_WorkUnitState, resources map[string]int64, timestamp time.Time) error
 }
 
+// ArtifactTxRepository defines insert-only artifact operations scoped to a read-write transaction.
+type ArtifactTxRepository interface {
+	// InsertArtifact inserts a new artifact within the transaction.
+	InsertArtifact(ctx context.Context, artifact *essmsgpb.Artifact) error
+}
+
+// ChartTxRepository defines insert-only chart operations scoped to a read-write transaction.
+type ChartTxRepository interface {
+	// InsertChart inserts a new chart and its plot specifications within the transaction. A
+	// duplicate chart ID fails with grpcerr.ErrAlreadyExists without overwriting the existing chart.
+	InsertChart(ctx context.Context, chart *dpb.Chart) error
+}
+
 // WorkUnitOperationInput identifies a work unit and the metadata for a new operation to create on it.
 type WorkUnitOperationInput struct {
 	XID      int64
@@ -602,6 +615,8 @@ type OperationTxRepository interface {
 type Transaction struct {
 	WorkUnits      WorkUnitTxRepository
 	Experiments    ExperimentTxRepository
+	Artifacts      ArtifactTxRepository
+	Charts         ChartTxRepository
 	XIDs           XidTxRepository
 	Operations     OperationTxRepository
 	StatusMessages StatusMessageTxRepository

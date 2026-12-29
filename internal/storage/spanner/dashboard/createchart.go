@@ -27,6 +27,19 @@ import (
 	"xmanager_cloud/internal/storage/spanner/dashboard/data"
 )
 
+// InsertChart buffers mutations to insert a new chart and its plot specifications in the bound
+// read-write transaction. A duplicate chart ID fails on commit with grpcerr.ErrAlreadyExists.
+func (r *TxRepository) InsertChart(_ context.Context, chart *dpb.Chart) error {
+	if r == nil || r.tx == nil {
+		return fmt.Errorf("spanner transaction must not be nil: %w", grpcerr.ErrFailedPrecondition)
+	}
+	mutations, err := data.ChartProtoToInsertMutations(chart)
+	if err != nil {
+		return err
+	}
+	return r.tx.BufferWrite(mutations)
+}
+
 // CreateChart writes a new chart and its plot specifications to Spanner. It never overwrites an
 // existing chart: a duplicate chart ID returns grpcerr.ErrAlreadyExists and writes nothing.
 func (r *Repository) CreateChart(ctx context.Context, chart *dpb.Chart) error {

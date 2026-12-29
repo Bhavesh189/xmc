@@ -106,3 +106,21 @@ func TestExperimentLevelChart_NullWidRoundTrip(t *testing.T) {
 	storagetest.VerifyExperimentLevelChartRoundTrip(ctx, t, repo, e1)
 	assertWidNull()
 }
+
+func TestTxRepository_InsertChart(t *testing.T) {
+	ctx := context.Background()
+	repo := setupDashboardRepository(ctx, t)
+	chart := storagetest.ExperimentChartProto("tx-chart-1", 100)
+	if _, err := repo.client.ReadWriteTransaction(ctx, func(ctx context.Context, tx *spanner.ReadWriteTransaction) error {
+		return repo.WithTx(tx).InsertChart(ctx, chart)
+	}); err != nil {
+		t.Fatalf("InsertChart() failed: %v", err)
+	}
+	got, err := repo.GetChart(ctx, "tx-chart-1")
+	if err != nil || got.GetTitle() != chart.GetTitle() {
+		t.Fatalf("GetChart() = (%v, %v), want title %q", got, err, chart.GetTitle())
+	}
+	if err := (*TxRepository)(nil).InsertChart(ctx, chart); err == nil {
+		t.Error("nil TxRepository.InsertChart() = nil, want error")
+	}
+}
