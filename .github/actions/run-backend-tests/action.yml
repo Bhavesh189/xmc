@@ -124,6 +124,7 @@ runs:
       shell: bash
       run: |
         COMPARE_BRANCH="$(python3 -c 'import os; from tools.benchmark import resolve_test_scope as r; b = os.environ.get("GITHUB_BASE_REF") or "main"; print(r.resolve_effective_base_ref(f"origin/{b}", "HEAD", b))')"
+        printf '%s\n' "${COMPARE_BRANCH}" > "${RUNNER_TEMP:-/tmp}/backend-compare-branch.txt"
         diff_out="$(git -c core.quotePath=false diff --name-only --diff-filter=ACMR "${COMPARE_BRANCH}...HEAD" -- '*.go' '*.py')"
         if [[ -z "${diff_out}" ]]; then
           echo "NOTICE: No modified .go or .py files in diff; skipping backend diff-cover."
@@ -180,9 +181,178 @@ runs:
           echo "::error::Expected non-empty LCOV report at ${LCOV_REPORT} after bazel coverage." >&2
           exit 1
         fi
+        cp "${LCOV_REPORT}" "${RUNNER_TEMP:-/tmp}/head-backend.lcov"
         "${DIFF_COVER_VENV}/bin/diff-cover" "${LCOV_REPORT}" \
           --compare-branch="${COMPARE_BRANCH}" \
           --fail-under=80
+
+    - name: 'Compute Backend Coverage Delta (base vs. head)'
+      id: 'backend_cov_delta'
+      if: steps.classify.outputs.run_backend == 'true' && github.event_name == 'pull_request'
+      env:
+        SPANNER_EMULATOR_HOST: ${{ inputs.spanner-emulator-host }}
+        TEST_TIMEOUT: ${{ inputs.test-timeout-seconds }}
+        BASE_REF_NAME: ${{ github.base_ref }}
+        PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        REPO_ROOT="$(pwd)"
+        TMP_ROOT="${RUNNER_TEMP:-/tmp}"
+        DELTA_JSON="${TMP_ROOT}/coverage-delta-backend.json"
+        PKG_FILE="${TMP_ROOT}/backend-cov-packages.txt"
+        HEAD_LCOV="${TMP_ROOT}/head-backend.lcov"
+        COMPARE_BRANCH="origin/${BASE_REF_NAME:-main}"
+        if [[ -s "${TMP_ROOT}/backend-compare-branch.txt" ]]; then
+          COMPARE_BRANCH="$(cat "${TMP_ROOT}/backend-compare-branch.txt")"
+        fi
+
+        python3 tools/coverage/check_coverage_delta.py \
+          --scope backend \
+          --check-trigger \
+          --base-ref "${COMPARE_BRANCH}" \
+          --head-ref HEAD \
+          --packages-out "${PKG_FILE}" \
+          --github-output "${TMP_ROOT}/backend-cov-trigger.env" > /dev/null
+
+        SHOULD_RUN="$(awk -F= '$1=="should_run"{print $2}' "${TMP_ROOT}/backend-cov-trigger.env")"
+        REASON="$(awk -F= '$1=="reason"{print $2}' "${TMP_ROOT}/backend-cov-trigger.env")"
+        NON_INSTR="$(awk -F= '$1=="non_instrumented"{print $2}' "${TMP_ROOT}/backend-cov-trigger.env")"
+
+        if [[ "${SHOULD_RUN}" != "true" ]]; then
+          if [[ "${NON_INSTR}" == "true" ]]; then
+            python3 tools/coverage/check_coverage_delta.py \
+              --scope backend \
+              --base-sha "${PR_BASE_SHA}" \
+              --head-sha "${PR_HEAD_SHA}" \
+              --status-override NOT_INSTRUMENTED \
+              --trigger-reason "${REASON}" \
+              --output "${DELTA_JSON}" \
+              --summary-out "${GITHUB_STEP_SUMMARY}" > /dev/null
+            echo "artifact_path=${DELTA_JSON}" >> "${GITHUB_OUTPUT}"
+          else
+            echo "NOTICE: Skipping backend coverage delta (${REASON})."
+          fi
+          exit 0
+        fi
+
+        mapfile -t AFFECTED_PKGS < "${PKG_FILE}"
+        if [[ "${#AFFECTED_PKGS[@]}" -eq 0 ]]; then
+          echo "NOTICE: No affected backend packages for coverage delta."
+          exit 0
+        fi
+
+        BASE_WT="${TMP_ROOT}/xmc-base-backend-cov"
+        rm -rf "${BASE_WT}"
+        cleanup_base_wt() {
+          git -c core.hooksPath=/dev/null -C "${REPO_ROOT}" worktree remove --force "${BASE_WT}" 2>/dev/null || rm -rf "${BASE_WT}"
+        }
+        trap cleanup_base_wt EXIT
+
+        if ! git -c core.hooksPath=/dev/null -C "${REPO_ROOT}" worktree add --detach "${BASE_WT}" "${COMPARE_BRANCH}"; then
+          python3 tools/coverage/check_coverage_delta.py \
+            --scope backend \
+            --base-sha "${PR_BASE_SHA}" \
+            --head-sha "${PR_HEAD_SHA}" \
+            --status-override ERROR \
+            --trigger-reason "${REASON}" \
+            --detail "Failed to check out base worktree at ${COMPARE_BRANCH}." \
+            --output "${DELTA_JSON}" \
+            --summary-out "${GITHUB_STEP_SUMMARY}" > /dev/null
+          echo "artifact_path=${DELTA_JSON}" >> "${GITHUB_OUTPUT}"
+          exit 0
+        fi
+
+        BASE_TARGETS=()
+        DELETED_TARGET_ARGS=()
+        TEST_QUERY_SUFFIX="except attr(tags, '\\b(e2e|integration|manual)\\b', \$t) except set(//cmd/ui:ui_unit_tests)"
+        for pkg in "${AFFECTED_PKGS[@]}"; do
+          base_q="$(cd "${BASE_WT}" && bazel --output_base="${TMP_ROOT}/bazel-base-cov-out" query --noimplicit_deps --repository_cache="${HOME}/.cache/bazel-repo" "let t = kind('.*_test rule', ${pkg}) in \$t ${TEST_QUERY_SUFFIX}" 2>/dev/null || true)"
+          head_q="$(bazel query --noimplicit_deps --repository_cache="${HOME}/.cache/bazel-repo" "let t = kind('.*_test rule', ${pkg}) in \$t ${TEST_QUERY_SUFFIX}" 2>/dev/null || true)"
+          if [[ -n "${base_q}" ]]; then
+            while IFS= read -r tgt; do
+              [[ -n "${tgt}" ]] && BASE_TARGETS+=("${tgt}")
+            done <<< "${base_q}"
+            if [[ -z "${head_q}" ]]; then
+              DELETED_TARGET_ARGS+=(--deleted-test-target "${pkg}")
+            fi
+          fi
+        done
+
+        if [[ "${#BASE_TARGETS[@]}" -eq 0 ]]; then
+          python3 tools/coverage/check_coverage_delta.py \
+            --scope backend \
+            --base-sha "${PR_BASE_SHA}" \
+            --head-sha "${PR_HEAD_SHA}" \
+            --status-override UNCHANGED \
+            --trigger-reason "no_base_unit_test_targets" \
+            --output "${DELTA_JSON}" \
+            --summary-out "${GITHUB_STEP_SUMMARY}" > /dev/null
+          echo "artifact_path=${DELTA_JSON}" >> "${GITHUB_OUTPUT}"
+          exit 0
+        fi
+
+        TEST_ENV_FLAGS=()
+        if [[ -n "${SPANNER_EMULATOR_HOST:-}" && "${SPANNER_EMULATOR_HOST}" != "localhost:9010" && "${SPANNER_EMULATOR_HOST}" != "127.0.0.1:9010" ]]; then
+          TEST_ENV_FLAGS+=("--test_env=SPANNER_EMULATOR_HOST=${SPANNER_EMULATOR_HOST}")
+        fi
+
+        BASE_LCOV="${TMP_ROOT}/base-backend.lcov"
+        if (cd "${BASE_WT}" && bazel --output_base="${TMP_ROOT}/bazel-base-cov-out" coverage \
+          --repository_cache="${HOME}/.cache/bazel-repo" \
+          --config=ci \
+          --disk_cache="${HOME}/.cache/bazel-disk" \
+          --experimental_repository_cache_hardlinks \
+          --test_output=errors \
+          --test_tag_filters=-e2e,-integration,-manual \
+          --test_timeout="${TEST_TIMEOUT},300,300,300" \
+          "${TEST_ENV_FLAGS[@]}" \
+          -- "${BASE_TARGETS[@]}"); then
+          RAW_BASE_LCOV="$(cd "${BASE_WT}" && bazel --output_base="${TMP_ROOT}/bazel-base-cov-out" info --repository_cache="${HOME}/.cache/bazel-repo" output_path)/_coverage/_coverage_report.dat"
+          if [[ -s "${RAW_BASE_LCOV}" ]]; then
+            cp "${RAW_BASE_LCOV}" "${BASE_LCOV}"
+          else
+            : > "${BASE_LCOV}"
+          fi
+          HEAD_ARGS=()
+          if [[ -s "${HEAD_LCOV}" ]]; then
+            HEAD_ARGS+=(--head-lcov "${HEAD_LCOV}")
+          fi
+          python3 tools/coverage/check_coverage_delta.py \
+            --scope backend \
+            --base-ref "${COMPARE_BRANCH}" \
+            --head-ref HEAD \
+            --base-sha "${PR_BASE_SHA}" \
+            --head-sha "${PR_HEAD_SHA}" \
+            --base-lcov "${BASE_LCOV}" \
+            "${HEAD_ARGS[@]}" \
+            "${DELETED_TARGET_ARGS[@]}" \
+            --trigger-reason "${REASON}" \
+            --output "${DELTA_JSON}" \
+            --summary-out "${GITHUB_STEP_SUMMARY}" > /dev/null
+        else
+          python3 tools/coverage/check_coverage_delta.py \
+            --scope backend \
+            --base-sha "${PR_BASE_SHA}" \
+            --head-sha "${PR_HEAD_SHA}" \
+            --status-override ERROR \
+            --trigger-reason "${REASON}" \
+            --detail "Base-branch bazel coverage run failed; see CI logs." \
+            --output "${DELTA_JSON}" \
+            --summary-out "${GITHUB_STEP_SUMMARY}" > /dev/null
+        fi
+        (cd "${BASE_WT}" && bazel --output_base="${TMP_ROOT}/bazel-base-cov-out" shutdown) || true
+        echo "artifact_path=${DELTA_JSON}" >> "${GITHUB_OUTPUT}"
+
+    - name: 'Upload Backend Coverage Delta Artifact'
+      if: steps.backend_cov_delta.outputs.artifact_path != ''
+      uses: 'actions/upload-artifact@4cec3d8aa04e39d1a68397de0c4cd6fb9dce8ec1' # v4.6.1
+      with:
+        name: coverage-delta-backend
+        path: ${{ steps.backend_cov_delta.outputs.artifact_path }}
+        retention-days: 14
+        if-no-files-found: error
 
     - name: 'Save Bazel Repository Cache'
       uses: 'actions/cache/save@d4323d4df104b026a6aa633fdb11d772146be0bf' # v4.2.2
