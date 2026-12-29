@@ -14,6 +14,8 @@
 package querytools
 
 import (
+	"bytes"
+	"log/slog"
 	"maps"
 	"strings"
 	"sync"
@@ -1880,6 +1882,71 @@ func TestDeduplicateSelects_MatchesSelectSQLStringOnPageTokenFields(t *testing.T
 			}
 			if diff := cmp.Diff(map[TableField]int{SingerIDTableField: 0, widField: 1}, tfToIdx); diff != "" {
 				t.Errorf("tfToIdx diff (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestGenerateQuery_TracingLogsAtDebugOnly(t *testing.T) {
+	qg, err := NewQueryGenerator(AllTables, nil, []TableField{AlbumSingerIDTableField}, nil)
+	if err != nil {
+		t.Fatalf("NewQueryGenerator() failed: %v", err)
+	}
+	userFilterExp, err := filter.ParseExpressionWithOptions(
+		fpb.ExpressionParserOptions_builder{RejectLegacyOperatorPrecedence: true}.Build(),
+		`AlbumId = "1"`,
+	)
+	if err != nil {
+		t.Fatalf("filter.ParseExpressionWithOptions() failed: %v", err)
+	}
+	baseFilterExp := predicate.Conjunction(predicate.String{Field: string(AlbumSingerIDTableField), Value: "1"})
+	selectFields := []TableField{AlbumSingerIDTableField, SingerNameTableField, SingerNameCountTableField}
+
+	origDefault := slog.Default()
+	t.Cleanup(func() { slog.SetDefault(origDefault) })
+
+	testCases := []struct {
+		name           string
+		level          slog.Level
+		wantEmpty      bool
+		wantSubstrings []string
+	}{
+		{
+			name:      "info level emits no query planner tracing",
+			level:     slog.LevelInfo,
+			wantEmpty: true,
+		},
+		{
+			name:  "debug level emits table and join tracing",
+			level: slog.LevelDebug,
+			wantSubstrings: []string{
+				`"Removing tables that don't have the fields to satisfy filters"`,
+				`"Finding the best table to select from based on available tables"`,
+				`"Processing join fields"`,
+				`"Join field not in existing joins, checking prospective joins"`,
+				`"Join field is selectable from join table"`,
+			},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: tc.level})))
+
+			stmt := spannerdialect.NewStatement(nil)
+			if _, _, err := qg.GenerateQuery(stmt, selectFields, nil, baseFilterExp, userFilterExp, nil, 0, 0, nil, nil); err != nil {
+				t.Fatalf("GenerateQuery() failed: %v", err)
+			}
+
+			gotLogs := logs.String()
+			if tc.wantEmpty && gotLogs != "" {
+				t.Errorf("GenerateQuery() at %s emitted unexpected logs:\n%s", tc.level, gotLogs)
+			}
+			for _, want := range tc.wantSubstrings {
+				if !strings.Contains(gotLogs, want) {
+					t.Errorf("logs missing %q:\n%s", want, gotLogs)
+				}
 			}
 		})
 	}
