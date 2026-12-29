@@ -207,8 +207,8 @@ def classify_outcome(
         Tuple of (classification, status_code, response_body).
     """
     if result_or_exc in (SendResult.UNAUTHORIZED, SendResult.INVALID_PAYLOAD):
-        code = 401 if result_or_exc == SendResult.UNAUTHORIZED else 400
-        return "terminal", code, None
+        terminal_code = 401 if result_or_exc == SendResult.UNAUTHORIZED else 400
+        return "terminal", terminal_code, None
     if result_or_exc == SendResult.TRANSIENT_FAILURE or not isinstance(result_or_exc, Exception):
         code = 500 if result_or_exc == SendResult.TRANSIENT_FAILURE else None
         return "transient", code, None
