@@ -74,6 +74,11 @@ class AssumptionViolationTest(unittest.TestCase):
             "no_spaces_around_dash": ("a—b—c", "0 ' — '"),
             "empty_middle": ("a —  — c", "empty part"),
             "empty_last": ("a — b — ", "empty part"),
+            "all_placeholders": (
+                "<Assumption made during development> — <why it was assumed> — <impact if wrong>",
+                "template placeholders",
+            ),
+            "code_span_angle_brackets": ("`<a>` — `<b>` — `<c>`", None),
         }
         for name, (text, expected) in cases.items():
             with self.subTest(name=name):
@@ -112,9 +117,7 @@ class CheckBodyTest(unittest.TestCase):
                     ctx.exception.details["violations"],
                 )
                 self.assertEqual(ctx.exception.details["required_sections"], expected_required)
-                self.assertIn(
-                    "keep ## Summary alongside ## Motivation & Context", ctx.exception.instruction
-                )
+                self.assertIn("details.required_sections", ctx.exception.instruction)
                 self.assertIn("--print-template", ctx.exception.instruction)
 
     def test_missing_multiple_sections_includes_full_required_list(self) -> None:
@@ -145,12 +148,14 @@ class CheckBodyTest(unittest.TestCase):
             [{"line": None, "text": "TAG=agy", "reason": "missing TAG=agy line"}],
         )
         self.assertNotIn("required_sections", ctx.exception.details)
+        self.assertNotIn("details.required_sections", ctx.exception.instruction)
 
     def test_assumption_only_violation_omits_required_sections(self) -> None:
         with self.assertRaises(HandledError) as ctx:
             cli.check_body(_body("- incomplete — missing impact"))
         assert ctx.exception.details is not None
         self.assertNotIn("required_sections", ctx.exception.details)
+        self.assertNotIn("details.required_sections", ctx.exception.instruction)
 
     def test_none_forms(self) -> None:
         for name, assumptions in {
@@ -209,34 +214,45 @@ class CheckBodyTest(unittest.TestCase):
 
 
 class RenderTemplateTest(unittest.TestCase):
-    """Canonical PR body template rendering and self-validation."""
+    """Canonical PR body template rendering and validation against .github template."""
 
-    def test_template_contains_all_required_elements(self) -> None:
+    _TEMPLATE_PLACEHOLDER = (
+        "- <Assumption made during development> — <why it was assumed> — <impact if wrong>"
+    )
+
+    def test_template_matches_required_sections_and_trailers(self) -> None:
         template = cli.render_template()
-        for name in cli.REQUIRED_SECTIONS:
-            self.assertIn(f"## {name}\n", template)
-        self.assertIn(
-            f"- <assumption>{cli.SEPARATOR}<why it was assumed>{cli.SEPARATOR}<impact if wrong>",
-            template,
+        parsed = cli.parse_body(template)
+        self.assertEqual(
+            [name for name in parsed.sections if name in cli.REQUIRED_SECTIONS],
+            list(cli.REQUIRED_SECTIONS),
         )
+        self.assertIn(self._TEMPLATE_PLACEHOLDER, template)
         self.assertIn(cli.NONE_BULLET, template)
         self.assertIn("\nTAG=agy\n", template)
         self.assertIn("\nCONV=<conversation_id>\n", template)
 
-    def test_template_passes_validation_as_is(self) -> None:
-        result = cli.check_body(cli.render_template())
-        self.assertEqual(result["sections"], list(cli.REQUIRED_SECTIONS))
-        self.assertEqual(result["assumption_count"], 1)
+    def test_unedited_template_fails_only_on_placeholder_assumption(self) -> None:
+        with self.assertRaises(HandledError) as ctx:
+            cli.check_body(cli.render_template())
+        assert ctx.exception.details is not None
+        self.assertNotIn("required_sections", ctx.exception.details)
+        self.assertEqual(len(ctx.exception.details["violations"]), 1)
+        self.assertIn("template placeholders", ctx.exception.details["violations"][0]["reason"])
 
     def test_template_passes_validation_when_filled_in(self) -> None:
-        filled = cli.render_template().replace(
-            f"- <assumption>{cli.SEPARATOR}<why it was assumed>{cli.SEPARATOR}<impact if wrong>",
-            f"- {cli.NONE_BULLET}",
-        )
+        filled = cli.render_template().replace(self._TEMPLATE_PLACEHOLDER, f"- {cli.NONE_BULLET}")
         filled = filled.replace("CONV=<conversation_id>", "CONV=conv-123")
         result = cli.check_body(filled)
-        self.assertEqual(result["sections"], list(cli.REQUIRED_SECTIONS))
+        self.assertEqual(
+            [name for name in result["sections"] if name in cli.REQUIRED_SECTIONS],
+            list(cli.REQUIRED_SECTIONS),
+        )
         self.assertEqual(result["assumption_count"], 0)
+
+    def test_unreadable_template_raises_handled_error(self) -> None:
+        with self.assertRaisesRegex(HandledError, "Cannot read PR body template"):
+            cli.render_template(Path("/nonexistent/PULL_REQUEST_TEMPLATE.md"))
 
 
 class CliTest(unittest.TestCase):
@@ -286,19 +302,38 @@ class CliTest(unittest.TestCase):
             payload["details"]["required_sections"],
             [f"## {name}" for name in cli.REQUIRED_SECTIONS],
         )
-        self.assertIn("keep ## Summary alongside ## Motivation & Context", payload["instruction"])
+        self.assertIn("details.required_sections", payload["instruction"])
         self.assertIn("--print-template", payload["instruction"])
 
-    def test_print_template_outputs_valid_markdown_and_exits_zero(self) -> None:
+    def test_print_template_outputs_template_and_exits_zero(self) -> None:
         code, stdout, stderr = self._run_raw("--print-template")
         self.assertEqual(code, 0)
         self.assertEqual(stderr, "")
         self.assertEqual(stdout, cli.render_template())
 
-        validate_code, payload = self._run("--body-file", "-", stdin=stdout)
+        unedited_code, unedited_payload = self._run("--body-file", "-", stdin=stdout)
+        self.assertEqual(unedited_code, 1)
+        self.assertNotIn("required_sections", unedited_payload["details"])
+        self.assertEqual(len(unedited_payload["details"]["violations"]), 1)
+        self.assertIn(
+            "template placeholders", unedited_payload["details"]["violations"][0]["reason"]
+        )
+
+        filled = stdout.replace(
+            "- <Assumption made during development> — <why it was assumed> — <impact if wrong>",
+            _VALID_ASSUMPTION,
+        )
+        validate_code, payload = self._run("--body-file", "-", stdin=filled)
         self.assertEqual(validate_code, 0)
         self.assertEqual(payload["status"], "success")
-        self.assertEqual(payload["result"]["sections"], list(cli.REQUIRED_SECTIONS))
+        self.assertEqual(payload["result"]["assumption_count"], 1)
+
+    def test_print_template_unreadable_exits_one_with_handled_json(self) -> None:
+        with mock.patch.object(cli, "PR_TEMPLATE_PATH", Path("/nonexistent/template.md")):
+            code, payload = self._run("--print-template")
+        self.assertEqual(code, 1)
+        self.assertEqual(payload["error_type"], "handled")
+        self.assertIn("Cannot read PR body template", payload["message"])
 
     def test_mutually_exclusive_and_missing_args_exit_two(self) -> None:
         for name, argv in {

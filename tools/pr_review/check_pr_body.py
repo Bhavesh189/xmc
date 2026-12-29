@@ -48,30 +48,7 @@ REQUIRED_SECTIONS = (
 NONE_BULLET = "None — requirements were fully specified."
 SEPARATOR = " — "
 MAX_BODY_CHARS = 1 << 20
-
-_SECTION_PLACEHOLDERS: dict[str, str] = {
-    "Summary": "<!-- Concise 2-3 sentence overview of what this PR introduces or fixes. -->",
-    "Motivation & Context": (
-        "<!-- Explanation of the underlying problem, business/technical rationale, "
-        "and design choices. -->"
-    ),
-    "Key Changes": (
-        "- <!-- Bulleted highlight of structural code adjustments -->\n"
-        "- <!-- Targeted package, binary, or deployment modifications -->"
-    ),
-    "Assumptions": (
-        f"<!-- List each assumption as: `<assumption>{SEPARATOR}<why it was assumed>"
-        f"{SEPARATOR}<impact if wrong>` -->\n"
-        f"<!-- Replace the bullet below with `{NONE_BULLET}` when no assumptions were made. -->\n"
-        f"- <assumption>{SEPARATOR}<why it was assumed>{SEPARATOR}<impact if wrong>"
-    ),
-    "Verification & Testing": (
-        "- **Commands Executed**: `<!-- e.g. python3 ./tools/run_affected_tests.py -->`\n"
-        "- **Coverage & Test Status**: <!-- Summary of unit/integration test results "
-        "and pass state. -->"
-    ),
-    "Related Issues / Bugs": "<!-- Fixes #<issue_number> / Fixes bug <bug_id> (or N/A) -->",
-}
+PR_TEMPLATE_PATH = _REPO_ROOT / ".github" / "PULL_REQUEST_TEMPLATE.md"
 
 # PR bodies are untrusted, so every pattern here must scan hostile text in linear time.
 CODE_SPAN_RE = re.compile(r"(?<!`)(`{1,3})(?!`)[^\n]{1,1000}?(?<!`)\1(?!`)")
@@ -79,6 +56,7 @@ _FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 _HEADING_RE = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.*)$")
 _TAG_RE = re.compile(r"^TAG=agy\s*$")
 _BULLET_RE = re.compile(r"^(?P<indent>[ \t]*)[-*+][ \t]+(?P<text>.*)$")
+_PLACEHOLDER_RE = re.compile(r"^<[^<>]+>$")
 
 
 @dataclass
@@ -192,17 +170,21 @@ def assumption_violation(text: str) -> str | None:
         )
     if any(not part.strip() for part in parts):
         return "has an empty part between ' — ' separators"
+    if all(_PLACEHOLDER_RE.fullmatch(part.strip()) for part in parts):
+        return (
+            "still contains template placeholders; replace with concrete assumptions "
+            f"or '{NONE_BULLET}'"
+        )
     return None
 
 
-def _section_violations(body: _Body) -> list[dict[str, Any]]:
+def _section_violations(missing: list[str], has_tag: bool) -> list[dict[str, Any]]:
     """Reports missing required sections and a missing TAG line."""
-    violations = [
+    violations: list[dict[str, Any]] = [
         {"line": None, "text": f"## {name}", "reason": "missing required section"}
-        for name in REQUIRED_SECTIONS
-        if name not in body.sections
+        for name in missing
     ]
-    if not body.has_tag:
+    if not has_tag:
         violations.append({"line": None, "text": "TAG=agy", "reason": "missing TAG=agy line"})
     return violations
 
@@ -218,25 +200,47 @@ def _assumption_violations(bullets: list[_Bullet], present: bool) -> list[dict[s
     ]
 
 
-def render_template() -> str:
-    """Returns the canonical markdown PR body template.
+def render_template(template_path: Path | None = None) -> str:
+    """Returns the canonical markdown PR body template from `.github/PULL_REQUEST_TEMPLATE.md`.
+
+    Args:
+        template_path: Path to the markdown template file (defaults to PR_TEMPLATE_PATH).
 
     Returns:
-        Markdown template containing all required sections, a valid example
-        `## Assumptions` bullet, and `TAG=agy` / `CONV=<conversation_id>` trailers.
+        Template text with `TAG=agy` and `CONV=<conversation_id>` trailers appended.
+
+    Raises:
+        HandledError: If the template file cannot be read as UTF-8.
     """
-    blocks = [f"## {name}\n{_SECTION_PLACEHOLDERS[name]}" for name in REQUIRED_SECTIONS]
-    return "\n\n".join(blocks) + "\n\nTAG=agy\nCONV=<conversation_id>\n"
+    path = template_path or PR_TEMPLATE_PATH
+    try:
+        content = path.read_text(encoding="utf-8").rstrip("\r\n")
+    except (OSError, UnicodeDecodeError) as e:
+        raise HandledError(
+            f"Cannot read PR body template {path}: {e}",
+            "Ensure .github/PULL_REQUEST_TEMPLATE.md exists and is valid UTF-8.",
+        ) from e
+    return f"{content}\n\nTAG=agy\nCONV=<conversation_id>\n"
 
 
-def _build_violation_details(
-    violations: list[dict[str, Any]], has_missing_sections: bool
-) -> dict[str, Any]:
-    """Builds structured HandledError details for template violations."""
-    details: dict[str, Any] = {"violations": violations}
+def _violation_instruction(has_missing_sections: bool) -> str:
+    """Builds the remediation instruction for PR body violations."""
+    bullet_hint = (
+        "rewrite every flagged ## Assumptions bullet as '<assumption> — <why it was assumed> — "
+        f"<impact if wrong>' (or exactly '{NONE_BULLET}'), then rerun this check."
+    )
     if has_missing_sections:
-        details["required_sections"] = [f"## {name}" for name in REQUIRED_SECTIONS]
-    return details
+        return (
+            f"All {len(REQUIRED_SECTIONS)} sections in details.required_sections are required "
+            "(do not replace one with another). Run ./tools/pr_review/check_pr_body.py "
+            "--print-template for the canonical template, add each missing section or TAG=agy "
+            f"line, and {bullet_hint}"
+        )
+    return (
+        "Add the missing TAG=agy line if flagged, and "
+        f"{bullet_hint} Run ./tools/pr_review/check_pr_body.py --print-template for the "
+        "canonical template."
+    )
 
 
 def check_body(text: str) -> dict[str, Any]:
@@ -252,20 +256,19 @@ def check_body(text: str) -> dict[str, Any]:
         HandledError: If any required element is missing or an assumption is malformed.
     """
     body = parse_body(text)
+    missing = [name for name in REQUIRED_SECTIONS if name not in body.sections]
     bullets = collect_bullets(body.sections.get("Assumptions", []))
-    violations = _section_violations(body) + _assumption_violations(
+    violations = _section_violations(missing, body.has_tag) + _assumption_violations(
         bullets, "Assumptions" in body.sections
     )
     if violations:
-        has_missing_sections = any(name not in body.sections for name in REQUIRED_SECTIONS)
+        details: dict[str, Any] = {"violations": violations}
+        if missing:
+            details["required_sections"] = [f"## {name}" for name in REQUIRED_SECTIONS]
         raise HandledError(
             f"PR body has {len(violations)} template violation(s).",
-            f"All {len(REQUIRED_SECTIONS)} sections are required (keep ## Summary alongside "
-            "## Motivation & Context). Run ./tools/pr_review/check_pr_body.py --print-template "
-            "for the canonical template, add each missing section or TAG=agy line, and rewrite "
-            "every flagged ## Assumptions bullet as '<assumption> — <why it was assumed> — "
-            f"<impact if wrong>' (or exactly '{NONE_BULLET}'), then rerun this check.",
-            details=_build_violation_details(violations, has_missing_sections),
+            _violation_instruction(bool(missing)),
+            details=details,
         )
     return {
         "sections": list(body.sections),
@@ -308,14 +311,17 @@ def read_body(body_file: str) -> str:
 
 
 def check_pr_body(args: argparse.Namespace) -> dict[str, Any]:
-    """Runs the PR body check for the CLI.
+    """Runs the PR body check or prints the template for the CLI.
 
     Args:
-        args: Parsed CLI namespace containing body_file.
+        args: Parsed CLI namespace containing body_file or print_template.
 
     Returns:
-        Result of check_body.
+        Result of check_body when validating a body file.
     """
+    if getattr(args, "print_template", False):
+        sys.stdout.write(render_template())
+        sys.exit(0)
     return check_body(read_body(args.body_file))
 
 
@@ -344,12 +350,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main() -> None:
     """Run the PR body checker CLI."""
-    parser = build_parser()
-    args = parser.parse_args()
-    if args.print_template:
-        sys.stdout.write(render_template())
-        sys.exit(0)
-    run_tool(parser, check_pr_body)
+    run_tool(build_parser(), check_pr_body)
 
 
 if __name__ == "__main__":
