@@ -640,6 +640,9 @@ describe('ExperimentPage Component', () => {
       const navigateSpy = vi.spyOn(TestBed.inject(Router), 'navigate').mockResolvedValue(true);
       const harness = await getHarness(ExperimentPageHarness);
 
+      await harness.selectTab('Work Units');
+      expect(navigateSpy).not.toHaveBeenCalled();
+
       state.queryParamMap.next(convertToParamMap({ tab: 'artifacts' }));
       expect(await harness.getSelectedTabLabel()).toBe('Artifacts');
       state.queryParamMap.next(convertToParamMap({ tab: 'work-units' }));

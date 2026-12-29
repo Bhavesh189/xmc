@@ -387,6 +387,8 @@ describe('artifact_mapper', () => {
         [{ payload: { chart: { name: 'experiments/20/charts/c' } } }, '20'],
         [{ artifact: { name: 'experiments/30/workUnits/1/artifacts/1' } }, '30'],
         [{ payload: { chart: { xid: 40 } } }, '40'],
+        [{ payload: { chart: { xid: '41' as unknown as number } } }, '41'],
+        [{ payload: { chart: { xid: '0' as unknown as number } } }, null],
         [{}, null],
       ];
       for (const [ov, xid] of xidCases) expect(extractChartExperimentId(mkChart(ov))).toBe(xid);

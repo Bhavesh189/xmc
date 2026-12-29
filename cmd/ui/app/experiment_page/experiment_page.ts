@@ -184,9 +184,9 @@ export class ExperimentPage {
   protected onTabIndexChange(index: number): void {
     this.selectedTabIndex.set(index);
     const tab = EXPERIMENT_TABS[index];
-    if (!tab || !this.route.snapshot || this.route.snapshot.queryParamMap?.get('tab') === tab) {
-      return;
-    }
+    if (!tab || !this.route.snapshot) return;
+    const currentTab = this.route.snapshot.queryParamMap?.get('tab') ?? null;
+    if (currentTab === tab || (currentTab === null && tab === 'work-units')) return;
     void this.router.navigate([], {
       relativeTo: this.route,
       queryParams: { tab },

@@ -233,6 +233,11 @@ export function isStudyParallelCoordinatesArtifact(artifact: ChartTypedArtifact)
   );
 }
 
+function parsePositiveXid(xid: unknown): string | null {
+  const trimmed = typeof xid === 'string' ? xid.trim() : String(xid ?? '');
+  return /^\d+$/.test(trimmed) && Number(trimmed) > 0 ? trimmed : null;
+}
+
 /** Extracts the parent experiment ID (xid) from a ChartTypedArtifact, or null. */
 export function extractChartExperimentId(artifact: ChartTypedArtifact): string | null {
   for (const raw of [
@@ -243,6 +248,5 @@ export function extractChartExperimentId(artifact: ChartTypedArtifact): string |
     const match = raw?.match(EXPERIMENT_PREFIX_REGEX);
     if (match) return match[1];
   }
-  const xid = artifact.payload.chart?.xid;
-  return typeof xid === 'number' && Number.isFinite(xid) && xid > 0 ? String(xid) : null;
+  return parsePositiveXid(artifact.payload.chart?.xid);
 }

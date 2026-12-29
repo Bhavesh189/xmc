@@ -82,112 +82,114 @@ limitations under the License.
           <mat-icon aria-hidden="true">refresh</mat-icon>
         </button>
       </div>
-      <table class="trajectories-table" mat-table [dataSource]="st.page.rows">
-        <ng-container matColumnDef="pin">
-          <th *matHeaderCellDef mat-header-cell class="pin-col"></th>
-          <td *matCellDef="let row" mat-cell class="pin-col">
-            @let pinMeta = view.pinMeta(row.wid, xid());
-            <button
-              type="button"
-              data-testid="pin-row-btn"
-              [class]="pinMeta.cssClass"
-              [attr.aria-pressed]="view.isPinned(row.wid, xid())"
-              [attr.aria-label]="pinMeta.verb + ' trial ' + row.wid"
-              (click)="view.handlePinButtonClick($event, xid(), row.wid)"
-            >
-              <mat-icon aria-hidden="true">push_pin</mat-icon>
-            </button>
-          </td>
-        </ng-container>
-        <ng-container matColumnDef="wid">
-          <th *matHeaderCellDef mat-header-cell>WID</th>
-          <td *matCellDef="let row" mat-cell>
-            <a
-              class="work-unit-link"
-              [routerLink]="['/experiments', xid(), 'workUnits', row.wid]"
-              >{{ row.wid }}</a
-            >
-          </td>
-        </ng-container>
-        <ng-container matColumnDef="state">
-          <th *matHeaderCellDef mat-header-cell>Status</th>
-          <td *matCellDef="let row" mat-cell>
-            <xmc-status-chip [status]="getStatusOption(row.state)" />
-          </td>
-        </ng-container>
-        @for (axis of axes(); track axis.parameterId) {
-          <ng-container [matColumnDef]="'param_' + axis.parameterId">
-            <th *matHeaderCellDef mat-header-cell>{{ axis.parameterId }}</th>
-            <td *matCellDef="let row" mat-cell>
-              @let paramVal = formatParamValue(row, axis);
-              @if (paramVal !== null) {
-                <span class="param-value">{{ paramVal }}</span>
-              } @else {
-                <span class="absent-value">—</span>
-              }
-            </td>
-          </ng-container>
-        }
-        @if (data.objective; as objective) {
-          <ng-container matColumnDef="objective">
-            <th *matHeaderCellDef mat-header-cell [attr.aria-sort]="sortDisplay[st.sortDir].aria">
+      <div class="trajectories-table-scroll" data-testid="trajectories-table-scroll">
+        <table class="trajectories-table" mat-table [dataSource]="st.page.rows">
+          <ng-container matColumnDef="pin">
+            <th *matHeaderCellDef mat-header-cell class="pin-col"></th>
+            <td *matCellDef="let row" mat-cell class="pin-col">
+              @let pinMeta = view.pinMeta(row.wid, xid());
               <button
                 type="button"
-                class="inline-btn"
-                data-testid="objective-sort-btn"
-                (click)="view.toggleSort()"
+                data-testid="pin-row-btn"
+                [class]="pinMeta.cssClass"
+                [attr.aria-pressed]="view.isPinned(row.wid, xid())"
+                [attr.aria-label]="pinMeta.verb + ' trial ' + row.wid"
+                (click)="view.handlePinButtonClick($event, xid(), row.wid)"
               >
-                <span>{{ objective.metricId }}</span>
-                <mat-icon aria-hidden="true">{{ sortDisplay[st.sortDir].icon }}</mat-icon>
+                <mat-icon aria-hidden="true">push_pin</mat-icon>
               </button>
-            </th>
-            <td *matCellDef="let row" mat-cell>
-              @if (row.objectiveValue !== undefined) {
-                <span class="objective-value">{{ row.objectiveValue }}</span>
-              } @else {
-                <span class="absent-value">—</span>
-              }
             </td>
           </ng-container>
-        }
-        <ng-container matColumnDef="created">
-          <th *matHeaderCellDef mat-header-cell>Created</th>
-          <td *matCellDef="let row" mat-cell>
-            {{ row.createTime ? (row.createTime | date: 'short') : '—' }}
-          </td>
-        </ng-container>
-        <ng-container matColumnDef="completed">
-          <th *matHeaderCellDef mat-header-cell>Completed</th>
-          <td *matCellDef="let row" mat-cell>
-            {{ row.completeTime ? (row.completeTime | date: 'short') : '—' }}
-          </td>
-        </ng-container>
-        <tr *matHeaderRowDef="displayedColumns()" mat-header-row></tr>
-        <tr
-          *matRowDef="let row; columns: displayedColumns()"
-          data-testid="trajectory-row"
-          mat-row
-          tabindex="0"
-          [class]="view.rowClass(row.wid, xid())"
-          [attr.aria-selected]="view.isPinned(row.wid, xid())"
-          [attr.data-wid]="row.wid"
-          (mouseenter)="view.setHover(xid(), row.wid)"
-          (mouseleave)="view.clearHover(xid(), row.wid)"
-          (focus)="view.setHover(xid(), row.wid)"
-          (blur)="view.clearHover(xid(), row.wid)"
-          (click)="view.handleRowClick($event, xid(), row.wid)"
-          (keydown)="view.handleRowKeydown($event, xid(), row.wid)"
-        ></tr>
-        <tr *matNoDataRow class="mat-row">
-          <td class="mat-cell no-trajectories-cell" [attr.colspan]="displayedColumns().length">
-            @if (data.trajectories.length) {
-              No trials match the active axis filters.
-            } @else {
-              No trials recorded for this study yet.
-            }
-          </td>
-        </tr>
-      </table>
+          <ng-container matColumnDef="wid">
+            <th *matHeaderCellDef mat-header-cell>WID</th>
+            <td *matCellDef="let row" mat-cell>
+              <a
+                class="work-unit-link"
+                [routerLink]="['/experiments', xid(), 'workUnits', row.wid]"
+                >{{ row.wid }}</a
+              >
+            </td>
+          </ng-container>
+          <ng-container matColumnDef="state">
+            <th *matHeaderCellDef mat-header-cell>Status</th>
+            <td *matCellDef="let row" mat-cell>
+              <xmc-status-chip [status]="getStatusOption(row.state)" />
+            </td>
+          </ng-container>
+          @for (axis of axes(); track axis.parameterId) {
+            <ng-container [matColumnDef]="'param_' + axis.parameterId">
+              <th *matHeaderCellDef mat-header-cell>{{ axis.parameterId }}</th>
+              <td *matCellDef="let row" mat-cell>
+                @let paramVal = formatParamValue(row, axis);
+                @if (paramVal !== null) {
+                  <span class="param-value">{{ paramVal }}</span>
+                } @else {
+                  <span class="absent-value">—</span>
+                }
+              </td>
+            </ng-container>
+          }
+          @if (data.objective; as objective) {
+            <ng-container matColumnDef="objective">
+              <th *matHeaderCellDef mat-header-cell [attr.aria-sort]="sortDisplay[st.sortDir].aria">
+                <button
+                  type="button"
+                  class="inline-btn"
+                  data-testid="objective-sort-btn"
+                  (click)="view.toggleSort()"
+                >
+                  <span>{{ objective.metricId }}</span>
+                  <mat-icon aria-hidden="true">{{ sortDisplay[st.sortDir].icon }}</mat-icon>
+                </button>
+              </th>
+              <td *matCellDef="let row" mat-cell>
+                @if (row.objectiveValue !== undefined) {
+                  <span class="objective-value">{{ row.objectiveValue }}</span>
+                } @else {
+                  <span class="absent-value">—</span>
+                }
+              </td>
+            </ng-container>
+          }
+          <ng-container matColumnDef="created">
+            <th *matHeaderCellDef mat-header-cell>Created</th>
+            <td *matCellDef="let row" mat-cell>
+              {{ row.createTime ? (row.createTime | date: 'short') : '—' }}
+            </td>
+          </ng-container>
+          <ng-container matColumnDef="completed">
+            <th *matHeaderCellDef mat-header-cell>Completed</th>
+            <td *matCellDef="let row" mat-cell>
+              {{ row.completeTime ? (row.completeTime | date: 'short') : '—' }}
+            </td>
+          </ng-container>
+          <tr *matHeaderRowDef="displayedColumns()" mat-header-row></tr>
+          <tr
+            *matRowDef="let row; columns: displayedColumns()"
+            data-testid="trajectory-row"
+            mat-row
+            tabindex="0"
+            [class]="view.rowClass(row.wid, xid())"
+            [attr.aria-selected]="view.isPinned(row.wid, xid())"
+            [attr.data-wid]="row.wid"
+            (mouseenter)="view.setHover(xid(), row.wid)"
+            (mouseleave)="view.clearHover(xid(), row.wid)"
+            (focus)="view.setHover(xid(), row.wid)"
+            (blur)="view.clearHover(xid(), row.wid)"
+            (click)="view.handleRowClick($event, xid(), row.wid)"
+            (keydown)="view.handleRowKeydown($event, xid(), row.wid)"
+          ></tr>
+          <tr *matNoDataRow class="mat-row">
+            <td class="mat-cell no-trajectories-cell" [attr.colspan]="displayedColumns().length">
+              @if (data.trajectories.length) {
+                No trials match the active axis filters.
+              } @else {
+                No trials recorded for this study yet.
+              }
+            </td>
+          </tr>
+        </table>
+      </div>
       <div class="bar-row paginator" data-testid="trajectories-paginator">
         <xmc-page-size-selector
           [pageSize]="view.pageSize()"

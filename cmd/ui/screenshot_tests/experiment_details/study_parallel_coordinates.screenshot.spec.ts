@@ -292,7 +292,7 @@ test.describe('Study Parallel Coordinates Dashboard', () => {
       .first()
       .evaluate((el) => ({ sw: el.scrollWidth, cw: el.clientWidth }));
     expect(bar.sw).toBeLessThanOrEqual(bar.cw + 1);
-    const tbl = await page.locator(`${DASHBOARD} .trajectories-table`).evaluate((el) => ({
+    const tbl = await page.locator('[data-testid="trajectories-table-scroll"]').evaluate((el) => ({
       sw: el.scrollWidth,
       cw: el.clientWidth,
       ox: getComputedStyle(el).overflowX,
