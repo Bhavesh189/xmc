@@ -83,16 +83,11 @@ runs:
           python3 -m venv "${DIFF_COVER_VENV}"
           "${DIFF_COVER_VENV}/bin/pip" install --no-cache-dir "diff-cover==9.2.0"
         fi
-        NORMALIZED_LCOV="${RUNNER_TEMP:-/tmp}/ui-lcov.info"
-        # diff-cover==9.2.0 ignores --src-roots for LCOV reports, so SF: paths must be
-        # repo-root-relative. angular.json emits SF:cmd/ui/... via lcovonly projectRoot, and
-        # lcov_normalizer.py idempotently normalizes SF: paths for custom UI_DIR values or
-        # upstream reporter changes without double-prefixing.
-        python3 cmd/ui/lcov_normalizer.py \
-          --prefix "${UI_DIR}" \
-          --output "${NORMALIZED_LCOV}" \
-          "${LCOV_FILE}"
-        "${DIFF_COVER_VENV}/bin/diff-cover" "${NORMALIZED_LCOV}" \
+        if ! grep -q -- "^SF:${UI_DIR}/" "${LCOV_FILE}"; then
+          echo "::error::${LCOV_FILE} has no SF:${UI_DIR}/ paths, so diff-cover would match nothing. Check lcovonly projectRoot in ${UI_DIR}/angular.json." >&2
+          exit 1
+        fi
+        "${DIFF_COVER_VENV}/bin/diff-cover" "${LCOV_FILE}" \
           --compare-branch="${COMPARE_BRANCH}" \
           --fail-under=80
 

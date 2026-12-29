@@ -164,19 +164,3 @@ py_test(
         ":run_ui_tests_lib",
     ],
 )
-
-py_library(
-    name = "lcov_normalizer_lib",
-    srcs = ["lcov_normalizer.py"],
-    imports = ["."],
-    visibility = ["//visibility:public"],
-)
-
-py_test(
-    name = "lcov_normalizer_test",
-    srcs = ["lcov_normalizer_test.py"],
-    data = ["angular.json"],
-    deps = [
-        ":lcov_normalizer_lib",
-    ],
-)
