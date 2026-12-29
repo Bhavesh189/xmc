@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package actuationerrors centralizes retryability classification and skip error types shared by
-// the actuator Kubernetes client and task handler.
+// Package actuationerrors centralizes retryability classification shared by the actuator
+// Kubernetes client and task handler.
 package actuationerrors
 
 import (
@@ -29,72 +29,12 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"xmanager_cloud/internal/grpcerr"
 )
-
-// ErrCreateSkipped signals that a CREATE actuation task was intentionally skipped because the
-// stored work unit is no longer eligible (stopped, terminal, superseded execution, or missing).
-// Callers close the operation with the error and acknowledge the task without retrying or DLQ.
-var ErrCreateSkipped = errors.New("create work unit skipped")
-
-type createSkippedError struct {
-	code   codes.Code
-	reason string
-}
-
-// NewCreateSkippedError constructs an error matching ErrCreateSkipped with a gRPC status code and
-// human-readable reason for recording on the work unit operation.
-func NewCreateSkippedError(code codes.Code, reason string) error {
-	return &createSkippedError{code: code, reason: reason}
-}
-
-func (e *createSkippedError) Error() string {
-	return e.reason
-}
-
-func (e *createSkippedError) Unwrap() []error {
-	switch e.code {
-	case codes.NotFound:
-		return []error{ErrCreateSkipped, grpcerr.ErrNotFound}
-	case codes.FailedPrecondition:
-		return []error{ErrCreateSkipped, grpcerr.ErrFailedPrecondition}
-	default:
-		return []error{ErrCreateSkipped}
-	}
-}
-
-func (e *createSkippedError) GRPCStatus() *status.Status {
-	return status.New(e.code, e.reason)
-}
-
-type retryableError struct {
-	err error
-}
-
-// MarkRetryable wraps err so IsRetryable reports it as retryable regardless of underlying type.
-func MarkRetryable(err error) error {
-	if err == nil {
-		return nil
-	}
-	return &retryableError{err: err}
-}
-
-func (e *retryableError) Error() string {
-	return e.err.Error()
-}
-
-func (e *retryableError) Unwrap() error {
-	return e.err
-}
 
 // IsRetryable is the single retryability classifier for actuator operations and Redis tasks.
 func IsRetryable(err error) bool {
-	if err == nil || errors.Is(err, ErrCreateSkipped) {
+	if err == nil {
 		return false
-	}
-	var marked *retryableError
-	if errors.As(err, &marked) && marked != nil {
-		return true
 	}
 	return isTimeoutOrNetworkError(err) ||
 		isHTTPRetryableError(err) ||

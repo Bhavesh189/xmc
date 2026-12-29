@@ -18,7 +18,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"log/slog"
 	"time"
@@ -215,10 +214,6 @@ func (h *Handler) handleActuatorPayload(ctx context.Context, payload *actuatorta
 	case action.GetCreate() != nil:
 		logging.Info(ctx, "Received create request for work unit")
 		if err := h.k8sClient.CreateWorkUnit(ctx, payload); err != nil {
-			if errors.Is(err, actuationerrors.ErrCreateSkipped) {
-				logging.Info(ctx, "Work unit creation skipped; acknowledging task", "target", payload.GetTarget(), "reason", err)
-				return nil
-			}
 			return err
 		}
 		workUnitsCreated.WithLabelValues().Inc()

@@ -58,11 +58,6 @@ func TestIsRetryable(t *testing.T) {
 	}{
 		{name: "nil_error", err: nil, want: false},
 		{name: "unknown_error", err: errors.New("unknown error"), want: false},
-		{name: "create_skipped_not_retryable", err: NewCreateSkippedError(codes.FailedPrecondition, "stopped"), want: false},
-		{name: "wrapped_create_skipped_not_retryable", err: fmt.Errorf("wrap: %w", NewCreateSkippedError(codes.NotFound, "missing")), want: false},
-		{name: "marked_retryable", err: MarkRetryable(errors.New("opaque db error")), want: true},
-		{name: "wrapped_marked_retryable", err: fmt.Errorf("outer: %w", MarkRetryable(errors.New("read failed"))), want: true},
-		{name: "mark_retryable_nil", err: MarkRetryable(nil), want: false},
 
 		// Context and network errors.
 		{name: "context_deadline_exceeded", err: context.DeadlineExceeded, want: true},
@@ -135,54 +130,6 @@ func TestIsRetryable(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := IsRetryable(tc.err); got != tc.want {
 				t.Errorf("IsRetryable(%v) = %v, want %v", tc.err, got, tc.want)
-			}
-		})
-	}
-}
-
-func TestCreateSkippedError(t *testing.T) {
-	testCases := []struct {
-		name         string
-		code         codes.Code
-		reason       string
-		wantSentinel error
-	}{
-		{
-			name:         "failed_precondition",
-			code:         codes.FailedPrecondition,
-			reason:       "work unit is in state STOPPING",
-			wantSentinel: grpcerr.ErrFailedPrecondition,
-		},
-		{
-			name:         "not_found",
-			code:         codes.NotFound,
-			reason:       "work unit not found",
-			wantSentinel: grpcerr.ErrNotFound,
-		},
-		{
-			name:   "other_code",
-			code:   codes.Aborted,
-			reason: "custom skip",
-		},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			err := NewCreateSkippedError(tc.code, tc.reason)
-			if !errors.Is(err, ErrCreateSkipped) {
-				t.Errorf("errors.Is(err, ErrCreateSkipped) = false, want true")
-			}
-			if tc.wantSentinel != nil && !errors.Is(err, tc.wantSentinel) {
-				t.Errorf("errors.Is(err, %v) = false, want true", tc.wantSentinel)
-			}
-			if got := status.Code(err); got != tc.code {
-				t.Errorf("status.Code(err) = %v, want %v", got, tc.code)
-			}
-			if err.Error() != tc.reason {
-				t.Errorf("err.Error() = %q, want %q", err.Error(), tc.reason)
-			}
-			if IsRetryable(err) {
-				t.Errorf("IsRetryable(err) = true, want false")
 			}
 		})
 	}

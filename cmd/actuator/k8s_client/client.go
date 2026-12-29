@@ -16,7 +16,6 @@ package k8sclient
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"strconv"
@@ -27,7 +26,6 @@ import (
 	anypb "google.golang.org/protobuf/types/known/anypb"
 	fmpb "google.golang.org/protobuf/types/known/fieldmaskpb"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
@@ -37,7 +35,6 @@ import (
 	actuatortaskpb "xmanager_cloud/api/protos/task_queue"
 	"xmanager_cloud/cmd/actuator/actuationerrors"
 	preconditionsvalidator "xmanager_cloud/cmd/actuator/k8s_client/preconditions_validator"
-	"xmanager_cloud/internal/grpcerr"
 	constants "xmanager_cloud/internal/kubernetes/common/constants"
 	"xmanager_cloud/internal/logging"
 	"xmanager_cloud/internal/storage"
@@ -186,11 +183,6 @@ func (c *Client) executeWorkUnitAction(ctx context.Context, payload *actuatortas
 		return uErr
 	}
 
-	if errors.Is(err, actuationerrors.ErrCreateSkipped) {
-		logging.Info(ctx, "Skipped create JobSet for target; operation closed with error", "target", payload.GetTarget(), "reason", err)
-		return err
-	}
-
 	if err != nil {
 		logging.Warn(ctx, fmt.Sprintf("Failed to %s JobSet for target", actionName), "target", payload.GetTarget(), "error", err)
 		return fmt.Errorf("failed to %s JobSet for target %q: %w", actionName, payload.GetTarget(), err)
@@ -199,66 +191,58 @@ func (c *Client) executeWorkUnitAction(ctx context.Context, payload *actuatortas
 	return nil
 }
 
-func (c *Client) verifyDuplicateJobSet(ctx context.Context, payload *actuatortaskpb.ActuatorPayload) (*unstructured.Unstructured, error) {
+func (c *Client) verifyDuplicateJobSet(ctx context.Context, payload *actuatortaskpb.ActuatorPayload) error {
 	target := payload.GetTarget()
 	_, _, targetEid, err := validator.ValidateWorkUnitExecutionName(target)
 	if err != nil {
-		return nil, fmt.Errorf("failed to extract execution ID from target %q: %w", target, err)
+		return fmt.Errorf("failed to extract execution ID from target %q: %w", target, err)
 	}
 
 	namespace, err := c.getNamespaceFromWorkUnitWithFallback(ctx, payload.GetWorkUnit(), target)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get namespace for target %q: %w", target, err)
+		return fmt.Errorf("failed to get namespace for target %q: %w", target, err)
 	}
 
 	jobSet, err := c.getJobSetByTargetAndNamespace(ctx, target, namespace)
 	if err != nil {
-		return nil, fmt.Errorf("failed to query existing JobSet for target %q in namespace %q: %w", target, namespace, err)
+		return fmt.Errorf("failed to query existing JobSet for target %q in namespace %q: %w", target, namespace, err)
 	}
 	if jobSet == nil {
-		return nil, fmt.Errorf("conflict creating JobSet: existing resource for target %q was deleted concurrently", target)
+		return fmt.Errorf("conflict creating JobSet: existing resource for target %q was deleted concurrently", target)
 	}
 	if jobSet.GetDeletionTimestamp() != nil {
-		return nil, fmt.Errorf("conflict creating JobSet: existing resource for target %q is terminating", target)
+		return fmt.Errorf("conflict creating JobSet: existing resource for target %q is terminating", target)
 	}
 	if jobSet.GetLabels()[constants.ManagedByLabel] != constants.XmcLabelValue {
-		return nil, fmt.Errorf("naming conflict: JobSet for target %q is not managed by XMC", target)
+		return fmt.Errorf("naming conflict: JobSet for target %q is not managed by XMC", target)
 	}
 
 	eidStr := strconv.FormatInt(targetEid, 10)
 	if jobSet.GetLabels()[constants.ExecutionIDLabel] != eidStr && jobSet.GetAnnotations()[constants.ExecutionIDLabel] != eidStr {
-		return nil, fmt.Errorf("naming conflict: JobSet for target %q execution ID does not match", target)
+		return fmt.Errorf("naming conflict: JobSet for target %q execution ID does not match", target)
 	}
 
-	return jobSet, nil
-}
-
-func (c *Client) createOrFindJobSet(ctx context.Context, payload *actuatortaskpb.ActuatorPayload) (*unstructured.Unstructured, error) {
-	act := payload.GetAction().GetCreate()
-	priorities := Priorities{
-		WorkUnitPriority:   payload.GetWorkUnit().GetPriority(),
-		ExperimentPriority: act.GetExperimentPriority(),
-	}
-
-	created, err := c.createJobSet(ctx, payload.GetWorkUnit(), payload.GetTarget(), act.GetAuthor(), payload.GetCreateTime().AsTime(), priorities)
-	if err == nil {
-		return created, nil
-	}
-	if !apierrors.IsAlreadyExists(err) {
-		return nil, err
-	}
-	existing, vErr := c.verifyDuplicateJobSet(ctx, payload)
-	if vErr != nil {
-		return nil, vErr
-	}
-	logging.Info(ctx, "JobSet already exists for target and matches execution ID, treating as duplicate success", "target", payload.GetTarget())
-	return existing, nil
+	return nil
 }
 
 // CreateWorkUnit creates a new WorkUnit in Kubernetes.
 func (c *Client) CreateWorkUnit(ctx context.Context, payload *actuatortaskpb.ActuatorPayload) error {
 	return c.executeWorkUnitAction(ctx, payload, "create", func(ctx context.Context) error {
-		return c.createWorkUnitWithStateGuard(ctx, payload)
+		act := payload.GetAction().GetCreate()
+		priorities := Priorities{
+			WorkUnitPriority:   payload.GetWorkUnit().GetPriority(),
+			ExperimentPriority: act.GetExperimentPriority(),
+		}
+
+		err := c.createJobSet(ctx, payload.GetWorkUnit(), payload.GetTarget(), act.GetAuthor(), payload.GetCreateTime().AsTime(), priorities)
+		if err != nil && apierrors.IsAlreadyExists(err) {
+			if vErr := c.verifyDuplicateJobSet(ctx, payload); vErr != nil {
+				return vErr
+			}
+			logging.Info(ctx, "JobSet already exists for target and matches execution ID, treating as duplicate success", "target", payload.GetTarget())
+			return nil
+		}
+		return err
 	})
 }
 
@@ -313,9 +297,6 @@ func (c *Client) updateOperation(ctx context.Context, payload *actuatortaskpb.Ac
 	ctx = logging.WithOperationName(ctx, payload.GetMetadata().GetOperationName())
 
 	operationName := payload.GetMetadata().GetOperationName()
-	if operationName == "" {
-		return nil
-	}
 	xid, wid, oid, vErr := validator.ValidateOperationName(operationName)
 	if vErr != nil {
 		logging.Warn(ctx, "Failed to parse operation name to update work unit operation", "operationName", operationName, "error", vErr)
@@ -335,10 +316,6 @@ func (c *Client) updateOperation(ctx context.Context, payload *actuatortaskpb.Ac
 
 	_, sErr := c.storage.UpdateWorkUnitOperation(ctx, update)
 	if sErr != nil {
-		if errors.Is(jobSetErr, grpcerr.ErrNotFound) && isStorageNotFound(sErr) {
-			logging.Info(ctx, "Work unit operation not found while closing skipped create for missing work unit", "operationName", operationName)
-			return nil
-		}
 		return fmt.Errorf("failed to update work unit operation for %q: %w", payload.GetTarget(), sErr)
 	}
 	return nil

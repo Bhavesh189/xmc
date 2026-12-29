@@ -21,7 +21,6 @@ go_library(
     srcs = ["errors.go"],
     importpath = "xmanager_cloud/cmd/actuator/actuationerrors",
     deps = [
-        "//internal/grpcerr",
         "@com_github_jackc_pgx_v5//pgconn",
         "@io_k8s_apimachinery//pkg/api/errors",
         "@org_golang_google_api//googleapi",

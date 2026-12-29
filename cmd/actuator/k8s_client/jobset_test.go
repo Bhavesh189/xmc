@@ -267,7 +267,7 @@ func TestConstructJobSet_GPU_H100Mega(t *testing.T) {
 func TestCreateJobSet(t *testing.T) {
 	ctx, client, dynamicClient := setupTestClient(true /* createNewNamespaces */, &alwaysPassingPreconditionsValidator{})
 
-	if _, err := client.createJobSet(ctx, testWorkUnitWithJob, testTarget, "test-author", testTime, Priorities{}); err != nil {
+	if err := client.createJobSet(ctx, testWorkUnitWithJob, testTarget, "test-author", testTime, Priorities{}); err != nil {
 		t.Fatalf("createJobSet(%v, %q) returned unexpected error: %v", testWorkUnitWithJob, testTarget, err)
 	}
 
@@ -295,7 +295,7 @@ func TestCreateJobSet_CreationFails(t *testing.T) {
 		return true, nil, fmt.Errorf("simulated creation failure")
 	})
 
-	_, err := client.createJobSet(ctx, testWorkUnitWithJob, testTarget, "test-author", testTime, Priorities{})
+	err := client.createJobSet(ctx, testWorkUnitWithJob, testTarget, "test-author", testTime, Priorities{})
 	if err == nil {
 		t.Fatalf("createJobSet(%v, %q) succeeded, want error", testWorkUnitWithJob, testTarget)
 	}

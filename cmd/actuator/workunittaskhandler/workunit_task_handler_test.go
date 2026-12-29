@@ -28,7 +28,6 @@ import (
 	"github.com/tink-crypto/tink-go/v2/jwt"
 	"google.golang.org/api/googleapi"
 	"google.golang.org/api/idtoken"
-	"google.golang.org/grpc/codes"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -1462,36 +1461,6 @@ func TestHandleActuatorPayload_PauseHandler_ResumedOnResumptionTime(t *testing.T
 	}
 }
 
-func TestHandleWorkUnitRedisTask_CreateSkippedAcknowledged(t *testing.T) {
-	workUnitsCreated.Reset()
-	ctMessagesProcessed.Reset()
-	ctMessagesFailed.Reset()
-
-	skipErr := actuationerrors.NewCreateSkippedError(codes.FailedPrecondition, "work unit is in state STOPPING")
-	handler := newTestTaskHandler(t, withK8sClient(&mockK8sClient{err: skipErr}))
-
-	payload := []byte(`{
-		"kind": "WORK_UNIT_ACTUATION_REQUEST",
-		"target": "experiments/12345/workUnits/678/executions/1",
-		"action": {"create": {}},
-		"metadata": {},
-		"createTime": "2025-10-29T10:00:00Z"
-	}`)
-	signature := issueTestJWT(t, validJWTOptions(payload, testAudience, testServiceAccount))
-	redisMsg := fmt.Sprintf(`{"payload": %q, "signature": %q, "oidcToken": "valid-token"}`, base64.StdEncoding.EncodeToString(payload), signature)
-
-	result := handler.HandleWorkUnitRedisTask(context.Background(), "test-worker", redisMsg)
-	if !result.WasRunSuccessful || result.ShouldBeRetried || result.Error != nil {
-		t.Fatalf("HandleWorkUnitRedisTask() = %+v, want WasRunSuccessful=true ShouldBeRetried=false Error=nil", result)
-	}
-	if val := testutil.ToFloat64(workUnitsCreated.WithLabelValues()); val != 0 {
-		t.Errorf("workUnitsCreated = %v, want 0 for skipped create", val)
-	}
-	if val := testutil.ToFloat64(ctMessagesFailed.WithLabelValues()); val != 0 {
-		t.Errorf("ctMessagesFailed = %v, want 0 for skipped create", val)
-	}
-}
-
 func TestHandleWorkUnitRedisTask_DatabaseErrorRetryability(t *testing.T) {
 	testCases := []struct {
 		name        string
@@ -1502,7 +1471,6 @@ func TestHandleWorkUnitRedisTask_DatabaseErrorRetryability(t *testing.T) {
 		{name: "spanner_aborted", k8sErr: fmt.Errorf("tx: %w", grpcerr.ErrAborted), wantRetried: true},
 		{name: "postgres_serialization_failure", k8sErr: fmt.Errorf("pg: %w", &pgconn.PgError{Code: "40001"}), wantRetried: true},
 		{name: "postgres_connection_exception", k8sErr: fmt.Errorf("pg: %w", &pgconn.PgError{Code: "08006"}), wantRetried: true},
-		{name: "marked_retryable_read_error", k8sErr: actuationerrors.MarkRetryable(errors.New("transient read failure")), wantRetried: true},
 		{name: "permanent_invalid_argument", k8sErr: fmt.Errorf("invalid: %w", grpcerr.ErrInvalidArgument), wantRetried: false},
 	}
 
