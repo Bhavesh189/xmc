@@ -44,6 +44,7 @@ py_library(
         "work_unit_state.py",
     ],
     visibility = ["//visibility:public"],
+    deps = ["//tools/common:tool_utils"],
 )
 
 py_test(

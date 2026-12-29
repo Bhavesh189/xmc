@@ -27,6 +27,7 @@ from collections.abc import Iterator
 from typing import IO
 
 from test.e2e.lib import cancellation
+from tools.common.tool_utils import captured_text
 
 DEFAULT_TIMEOUT_SECONDS: float = 2400.0  # 40 minutes
 # Timeout of a teardown command. Teardown commands still run after a stop, so this bounds
@@ -37,16 +38,12 @@ _HALT_POLL_SECONDS = 0.5
 
 logger = logging.getLogger("xmc_e2e_runner")
 
-
-def captured_text(stream: str | bytes | None) -> str:
-    """Returns captured subprocess output as text.
-
-    ``subprocess.TimeoutExpired`` carries bytes even for text-mode commands, and output
-    that was not captured is None.
-    """
-    if isinstance(stream, bytes):
-        return stream.decode("utf-8", errors="replace")
-    return stream or ""
+__all__ = [
+    "DEFAULT_TIMEOUT_SECONDS",
+    "TEARDOWN_TIMEOUT_SECONDS",
+    "captured_text",
+    "run_cmd",
+]
 
 
 def run_cmd(
@@ -58,6 +55,7 @@ def run_cmd(
     capture_output: bool = False,
     stoppable: bool = True,
     input_text: str | None = None,
+    log_cmd: bool = True,
 ) -> subprocess.CompletedProcess[str]:
     """Runs a subprocess command with structured logging and timeout bounds.
 
@@ -74,6 +72,7 @@ def run_cmd(
         stoppable: Whether a halted harness skips or kills the command. Teardown commands
             pass False so that they still run after a stop.
         input_text: Text to send to the command's stdin; None inherits the harness stdin.
+        log_cmd: Whether to log the command line at INFO level before executing.
 
     Returns:
         The finished process.
@@ -85,7 +84,8 @@ def run_cmd(
     """
     if stoppable:
         cancellation.CONTROLLER.raise_if_halted()
-    logger.info("Executing: %s", " ".join(cmd))
+    if log_cmd:
+        logger.info("Executing: %s", " ".join(cmd))
     pipe = subprocess.PIPE if capture_output else None
     with (
         _stdin_file(input_text) as stdin,

@@ -176,6 +176,11 @@ class TestRunCmd(unittest.TestCase):
 
         self.assertEqual(res.stdout, "done\n")
 
+    def test_run_cmd_suppresses_log_when_log_cmd_false(self):
+        with self.assertNoLogs("xmc_e2e_runner", level="INFO"):
+            res = run_cmd(["sh", "-c", "echo quiet"], capture_output=True, log_cmd=False)
+        self.assertEqual(res.stdout, "quiet\n")
+
 
 class TestCapturedText(unittest.TestCase):
     """Tests for captured_text."""

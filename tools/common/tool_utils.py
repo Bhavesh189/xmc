@@ -260,9 +260,70 @@ DISABLED_COMPONENTS_FLAG_ERROR = (
 )
 
 
+_TRUTHY_STRINGS: frozenset[str] = frozenset({"true", "1", "yes", "y", "t", "on"})
+_FALSY_STRINGS: frozenset[str] = frozenset({"false", "0", "no", "n", "f", "off"})
+
+
 def parse_bool_flag(val: Any) -> bool:
     """Parses a boolean configuration flag from a boolean or string."""
     return val.strip().lower() in ("true", "1", "yes") if isinstance(val, str) else bool(val)
+
+
+def parse_optional_bool(val: Any) -> bool | None:
+    """Parses a boolean value; returns True/False if recognized, else None."""
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(val)
+    if isinstance(val, str):
+        normalized = val.strip().lower()
+        if normalized in _TRUTHY_STRINGS:
+            return True
+        if normalized in _FALSY_STRINGS:
+            return False
+    return None
+
+
+def clean_str(val: Any) -> str | None:
+    """Returns stripped string if val is non-empty, else None."""
+    if val is None:
+        return None
+    stripped = str(val).strip()
+    return stripped or None
+
+
+def resolve_bool_option(*values: Any, default: bool = False) -> bool:
+    """Resolves the first recognized boolean value in precedence order, or default."""
+    for val in values:
+        parsed = parse_optional_bool(val)
+        if parsed is not None:
+            return parsed
+    return default
+
+
+def resolve_str_option(*values: Any, default: str = "") -> str:
+    """Resolves the first non-empty string value in precedence order, or default."""
+    for val in values:
+        cleaned = clean_str(val)
+        if cleaned is not None:
+            return cleaned
+    return default
+
+
+def kube_context_for_cluster(cluster_name: str) -> str:
+    """Returns the standard kubectl context name for a KinD cluster."""
+    return f"kind-{cluster_name}"
+
+
+def captured_text(stream: str | bytes | None) -> str:
+    """Returns captured subprocess output as UTF-8 text.
+
+    ``subprocess.TimeoutExpired`` carries bytes even for text-mode commands, and output
+    that was not captured is None.
+    """
+    if isinstance(stream, bytes):
+        return stream.decode("utf-8", errors="replace")
+    return stream or ""
 
 
 # Deployment YAML keys retired in XMC 1.0.0. The Cluster Toolkit blueprint no longer maps them, and
@@ -565,7 +626,7 @@ def _command_error(cmd: list[str], error: Exception, instruction: str) -> Handle
     if isinstance(error, subprocess.TimeoutExpired):
         return HandledError(f"Command timed out after {error.timeout}s: {command}", instruction)
     if isinstance(error, subprocess.CalledProcessError):
-        stderr = error.stderr.strip() if isinstance(error.stderr, str) else ""
+        stderr = captured_text(error.stderr).strip()
         message = f"Command failed with exit code {error.returncode}: {command}"
         return HandledError(f"{message}\n{stderr}" if stderr else message, instruction)
     return HandledError(f"Cannot run {cmd[0]}: {error}", instruction)
@@ -900,14 +961,20 @@ def _installed_component_profile(namespace: str, release_name: str = "xmc-profil
 _PROFILE_STATUS_RE = re.compile(r"^status:[ \t]*(?P<value>[^#\n]*?)[ \t]*(?:#.*)?$", re.MULTILINE)
 
 
-def component_profile_status(profile: str) -> str:
-    """Returns the release status that profile's profile.yaml declares, stable when omitted.
+def read_profile_release_status(profile_yaml: Path | str) -> str:
+    """Reads the top-level release status declared in ``profile_yaml``, or stable when omitted.
+
+    Args:
+        profile_yaml: Path to a component profile's ``profile.yaml`` manifest.
+
+    Returns:
+        ``PROFILE_STATUS_PREVIEW`` or ``PROFILE_STATUS_STABLE``.
 
     Raises:
-        OSError: If the profile.yaml of profile cannot be read.
+        OSError: If ``profile_yaml`` cannot be read.
         ValueError: If the top-level status field is repeated or not preview or stable.
     """
-    path = _resolve_profile_chart(profile) / "profile.yaml"
+    path = Path(profile_yaml)
     values = [v.strip("\"'") for v in _PROFILE_STATUS_RE.findall(path.read_text(encoding="utf-8"))]
     if not values:
         return PROFILE_STATUS_STABLE
@@ -917,6 +984,16 @@ def component_profile_status(profile: str) -> str:
         f"{path}: status must be '{PROFILE_STATUS_PREVIEW}' or '{PROFILE_STATUS_STABLE}' "
         f"(or omitted for {PROFILE_STATUS_STABLE}), found {values}."
     )
+
+
+def component_profile_status(profile: str) -> str:
+    """Returns the release status that profile's profile.yaml declares, stable when omitted.
+
+    Raises:
+        OSError: If the profile.yaml of profile cannot be read.
+        ValueError: If the top-level status field is repeated or not preview or stable.
+    """
+    return read_profile_release_status(_resolve_profile_chart(profile) / "profile.yaml")
 
 
 def check_component_profile_status(

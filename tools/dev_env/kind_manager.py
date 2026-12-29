@@ -43,7 +43,13 @@ from test.e2e.lib.kind import (
     generate_self_signed_tls_cert,
     resolve_adc_file,
 )
-from tools.common.tool_utils import log_error, log_info, log_success, run_command
+from tools.common.tool_utils import (
+    kube_context_for_cluster,
+    log_error,
+    log_info,
+    log_success,
+    run_command,
+)
 from tools.dev_env.config import LocalDevConfig
 
 _LOGGER = logging.getLogger("xmc.dev_env.kind")
@@ -104,7 +110,7 @@ class KindManager:
     @property
     def kube_context(self) -> str:
         """Returns the kubectl context name for this KinD cluster."""
-        return f"kind-{self.config.cluster_name}"
+        return kube_context_for_cluster(self.config.cluster_name)
 
     def check_prerequisites(self, required_tools: list[str] | None = None) -> None:
         """Validates host tools necessary to provision and manage KinD clusters."""
