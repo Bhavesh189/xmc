@@ -271,10 +271,10 @@ deployment_groups:
       project_id: $(vars.project_id)
       environment: $(vars.environment)
       domains: '$(concat([
-        "$(vars.environment).$(vars.domain_name)",
-        "api.$(vars.environment).$(vars.domain_name)",
-        "grpc.$(vars.environment).$(vars.domain_name)"
-      ], vars.gateway_metrics_ingest_enabled ? ["metrics-ingest.$(vars.environment).$(vars.domain_name)"] : []))'
+        "${vars.environment}.${vars.domain_name}",
+        "api.${vars.environment}.${vars.domain_name}",
+        "grpc.${vars.environment}.${vars.domain_name}"
+      ], vars.gateway_metrics_ingest_enabled ? ["metrics-ingest.${vars.environment}.${vars.domain_name}"] : []))'
 
 - group: compute
   modules:

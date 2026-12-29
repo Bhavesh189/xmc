@@ -156,7 +156,7 @@ To configure this:
    ```
    *(Replace `<project_id>` with your Google Cloud Project ID)*
 
-2. After compiling and deploying the core infrastructure to retrieve the Gateway's global static IP address (Step 6 of the deployment process), you must register the three subdomains. Create three YAML configuration files containing the Endpoint configurations:
+2. After compiling and deploying the core infrastructure to retrieve the Gateway's global static IP address (Step 6 of the deployment process), you must register the three required subdomains (and optionally a fourth for external metrics ingestion when `gateway_metrics_ingest_enabled: true` / `gateway.metricsIngestEnabled: true`). Create YAML configuration files containing the Endpoint configurations:
 
    **`ui-dns.yaml`**:
    ```yaml
@@ -200,11 +200,27 @@ To configure this:
    paths: {}
    ```
 
+   **`metrics-ingest-dns.yaml`** *(optional — only needed when `gateway_metrics_ingest_enabled: true` / `gateway.metricsIngestEnabled: true`)*:
+   ```yaml
+   swagger: "2.0"
+   info:
+     description: "Metrics Ingestion DNS for XMC"
+     title: "XMC Metrics Ingestion DNS"
+     version: "1.0.0"
+   host: "metrics-ingest.<environment>.endpoints.<project_id>.cloud.goog"
+   x-google-endpoints:
+   - name: "metrics-ingest.<environment>.endpoints.<project_id>.cloud.goog"
+     target: "<gateway_external_ip>"
+   paths: {}
+   ```
+
 3. Deploy these service configurations to Google Cloud Endpoints:
    ```bash
    gcloud endpoints services deploy ui-dns.yaml
    gcloud endpoints services deploy api-dns.yaml
    gcloud endpoints services deploy grpc-dns.yaml
+   # Optional: only when enabling external metrics ingestion
+   gcloud endpoints services deploy metrics-ingest-dns.yaml
    ```
    *Note: Creating these Endpoints automatically registers public DNS A records pointing to `<gateway_external_ip>` under the `cloud.goog` zone.*
 

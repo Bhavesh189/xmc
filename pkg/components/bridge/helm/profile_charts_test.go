@@ -206,10 +206,9 @@ func TestDefaultProfileCharts_Stable2026bIngestionGatewayRendersWorkload(t *test
 		}
 	})
 
-	t.Run("explicit gatewayEnabled false overrides umbrella gateway.enabled true", func(t *testing.T) {
+	t.Run("explicit gatewayEnabled false omits httproute", func(t *testing.T) {
 		rendered, err := render(map[string]any{
 			"deployWorkload": true,
-			"gateway":        map[string]any{"enabled": true},
 			"parameters":     map[string]any{"gatewayEnabled": false},
 		})
 		if err != nil {
@@ -217,6 +216,12 @@ func TestDefaultProfileCharts_Stable2026bIngestionGatewayRendersWorkload(t *test
 		}
 		if got := strings.TrimSpace(rendered["ingestion-gateway/templates/httproute.yaml"]); got != "" {
 			t.Errorf("expected empty httproute.yaml when parameters.gatewayEnabled=false, got:\n%s", got)
+		}
+		dep := rendered["ingestion-gateway/templates/deployment.yaml"]
+		for _, forbidden := range []string{"-require_auth=true", `xmc.google.com/metrics-auth: "true"`} {
+			if strings.Contains(dep, forbidden) {
+				t.Errorf("deployment.yaml should omit %q when requireAuth=false:\n%s", forbidden, dep)
+			}
 		}
 	})
 
@@ -250,7 +255,7 @@ func TestDefaultProfileCharts_Stable2026bIngestionGatewayRendersWorkload(t *test
 		}
 	})
 
-	t.Run("gatewayEnabled true with requireAuth true renders route, policy, and umbrella jwt secret", func(t *testing.T) {
+	t.Run("gatewayEnabled true with requireAuth true renders auth-labeled external service, route, policy, and jwt secret", func(t *testing.T) {
 		rendered, err := render(map[string]any{
 			"ingestionGatewayDeployment": map[string]any{
 				"enabled":         true,
@@ -265,10 +270,14 @@ func TestDefaultProfileCharts_Stable2026bIngestionGatewayRendersWorkload(t *test
 		}
 		route := rendered["ingestion-gateway/templates/httproute.yaml"]
 		for _, want := range []string{
+			"kind: Service",
+			"name: ingestion-gateway-external-service",
+			`xmc.google.com/metrics-auth: "true"`,
 			"kind: HTTPRoute",
 			"name: metrics-ingest-route",
 			`name: "xmc-gateway"`,
 			`"metrics-ingest.prod.example.com"`,
+			"name: ingestion-gateway-external-service",
 			"kind: HealthCheckPolicy",
 			"name: ingestion-gateway-hc-policy",
 			"kind: NetworkPolicy",
@@ -278,8 +287,13 @@ func TestDefaultProfileCharts_Stable2026bIngestionGatewayRendersWorkload(t *test
 				t.Errorf("httproute.yaml missing %q:\n%s", want, route)
 			}
 		}
+		if strings.Contains(route, "name: ingestion-gateway-service\n") {
+			t.Errorf("httproute.yaml must target ingestion-gateway-external-service, not ingestion-gateway-service:\n%s", route)
+		}
 		dep := rendered["ingestion-gateway/templates/deployment.yaml"]
 		for _, want := range []string{
+			`xmc.google.com/metrics-auth: "true"`,
+			`"-require_auth=true"`,
 			`secretName: "backend-oauth-secrets"`,
 			`key: jwt-secret`,
 			`path: jwt-secret`,
@@ -290,6 +304,133 @@ func TestDefaultProfileCharts_Stable2026bIngestionGatewayRendersWorkload(t *test
 		} {
 			if !strings.Contains(dep, want) {
 				t.Errorf("deployment.yaml missing %q:\n%s", want, dep)
+			}
+		}
+	})
+
+	t.Run("requireAuth parsing table via shared helper agrees across deployment and httproute", func(t *testing.T) {
+		cases := []struct {
+			name      string
+			set       bool
+			val       any
+			wantAllow bool
+		}{
+			{name: "bool true", set: true, val: true, wantAllow: true},
+			{name: "string true", set: true, val: "true", wantAllow: true},
+			{name: "string 1", set: true, val: "1", wantAllow: true},
+			{name: "padded uppercase TRUE", set: true, val: " TRUE ", wantAllow: true},
+			{name: "bool false", set: true, val: false, wantAllow: false},
+			{name: "empty string", set: true, val: "", wantAllow: false},
+			{name: "unset", set: false, wantAllow: false},
+			{name: "string yes rejected", set: true, val: "yes", wantAllow: false},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				igVals := map[string]any{
+					"enabled":         true,
+					"gatewayEnabled":  true,
+					"gatewayHostname": "metrics-ingest.prod.example.com",
+				}
+				if tc.set {
+					igVals["requireAuth"] = tc.val
+				}
+				rendered, err := render(map[string]any{"ingestionGatewayDeployment": igVals})
+				if !tc.wantAllow {
+					if err == nil || !strings.Contains(err.Error(), "requires requireAuth=true") {
+						t.Fatalf("requireAuth=%v: expected fail-closed error, got err=%v", tc.val, err)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatalf("requireAuth=%v: unexpected render error: %v", tc.val, err)
+				}
+				route := rendered["ingestion-gateway/templates/httproute.yaml"]
+				dep := rendered["ingestion-gateway/templates/deployment.yaml"]
+				if !strings.Contains(route, "name: metrics-ingest-route") || !strings.Contains(route, "name: ingestion-gateway-external-service") {
+					t.Errorf("requireAuth=%v: expected route and external service in httproute.yaml:\n%s", tc.val, route)
+				}
+				for _, want := range []string{`"-require_auth=true"`, `xmc.google.com/metrics-auth: "true"`, "name: INGESTION_REQUIRE_AUTH", "name: JWT_SECRET_FILE"} {
+					if !strings.Contains(dep, want) {
+						t.Errorf("requireAuth=%v: deployment.yaml missing %q:\n%s", tc.val, want, dep)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("gatewayLbProxyCidrs trims whitespace and rejects empty CIDR lists", func(t *testing.T) {
+		rendered, err := render(map[string]any{
+			"deployWorkload": true,
+			"parameters": map[string]any{
+				"gatewayEnabled":      "true",
+				"requireAuth":         "true",
+				"gatewayHostname":     "metrics-ingest.prod.example.com",
+				"gatewayLbProxyCidrs": " 10.0.0.0/8 , 192.168.1.0/24 , ",
+			},
+		})
+		if err != nil {
+			t.Fatalf("render failed: %v", err)
+		}
+		route := rendered["ingestion-gateway/templates/httproute.yaml"]
+		for _, want := range []string{`cidr: "10.0.0.0/8"`, `cidr: "192.168.1.0/24"`} {
+			if !strings.Contains(route, want) {
+				t.Errorf("httproute.yaml missing %q:\n%s", want, route)
+			}
+		}
+		for _, bad := range []string{",", " , ", ""} {
+			_, err := render(map[string]any{
+				"deployWorkload": true,
+				"parameters": map[string]any{
+					"gatewayEnabled":      "true",
+					"requireAuth":         "true",
+					"gatewayHostname":     "metrics-ingest.prod.example.com",
+					"gatewayLbProxyCidrs": bad,
+				},
+			})
+			if err == nil || !strings.Contains(err.Error(), "gatewayLbProxyCidrs must contain at least one valid CIDR") {
+				t.Errorf("gatewayLbProxyCidrs=%q: expected fail-closed CIDR error, got: %v", bad, err)
+			}
+		}
+	})
+
+	t.Run("bridge BuildHelmValues string parameters render CSI secret, auth pod, and external route", func(t *testing.T) {
+		bridgeVals := BuildHelmValues(HelmComponentOptions{
+			Ref:     ComponentRef{Namespace: "xmc", Name: "ingestion-gateway"},
+			Profile: "stable-2026b",
+			Enabled: true,
+			Parameters: map[string]string{
+				"requireAuth":       "true",
+				"gatewayEnabled":    "true",
+				"gatewayHostname":   "metrics-ingest.dev.example.com",
+				"secretsCsiEnabled": "true",
+			},
+		})
+		rendered, err := render(bridgeVals)
+		if err != nil {
+			t.Fatalf("render(BuildHelmValues) failed: %v", err)
+		}
+		dep := rendered["ingestion-gateway/templates/deployment.yaml"]
+		for _, want := range []string{
+			`secretName: "backend-jwt-secrets"`,
+			`"-require_auth=true"`,
+			`xmc.google.com/metrics-auth: "true"`,
+			`name: INGESTION_REQUIRE_AUTH`,
+			`value: "/etc/auth-secrets/jwt-secret"`,
+		} {
+			if !strings.Contains(dep, want) {
+				t.Errorf("bridge-built deployment.yaml missing %q:\n%s", want, dep)
+			}
+		}
+		route := rendered["ingestion-gateway/templates/httproute.yaml"]
+		for _, want := range []string{
+			"name: ingestion-gateway-external-service",
+			"name: metrics-ingest-route",
+			`"metrics-ingest.dev.example.com"`,
+			"name: ingestion-gateway-hc-policy",
+			"name: ingestion-gateway-external-lb-network-policy",
+		} {
+			if !strings.Contains(route, want) {
+				t.Errorf("bridge-built httproute.yaml missing %q:\n%s", want, route)
 			}
 		}
 	})

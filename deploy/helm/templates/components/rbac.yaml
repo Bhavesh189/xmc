@@ -57,7 +57,7 @@ rules:
   # trivy:ignore:KSV-0056
   - apiGroups: [""]
     resources: ["services"]
-    resourceNames: ["ingestion-gateway-service"]
+    resourceNames: ["ingestion-gateway-service", "ingestion-gateway-external-service"]
     verbs: ["get", "update", "patch", "delete"]
   - apiGroups: ["apps"]
     resources: ["deployments"]

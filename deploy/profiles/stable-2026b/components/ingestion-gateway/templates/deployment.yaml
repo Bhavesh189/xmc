@@ -57,22 +57,12 @@
 {{- end -}}
 {{- $hpaRaw := $hpaCandidate | default "true" -}}
 {{- $hpaEnabled := or (eq $hpaRaw "true") (eq $hpaRaw "1") -}}
-{{- $requireAuthRaw := "false" -}}
-{{- if and (hasKey $ig "requireAuth") (not (kindIs "invalid" $ig.requireAuth)) (ne ($ig.requireAuth | toString | trim) "") -}}
-  {{- $requireAuthRaw = ($ig.requireAuth | toString | lower | trim) -}}
-{{- else if and (hasKey $params "requireAuth") (not (kindIs "invalid" $params.requireAuth)) (ne ($params.requireAuth | toString | trim) "") -}}
-  {{- $requireAuthRaw = ($params.requireAuth | toString | lower | trim) -}}
-{{- end -}}
-{{- $requireAuth := or (eq $requireAuthRaw "true") (eq $requireAuthRaw "1") -}}
-{{- $secrets := ternary .Values.secrets (dict) (kindIs "map" .Values.secrets) -}}
-{{- $secretsCsi := ternary $secrets.csi (dict) (kindIs "map" $secrets.csi) -}}
+{{- $requireAuth := eq (include "ingestion-gateway.requireAuth" .) "true" -}}
 {{- $csiRaw := "false" -}}
 {{- if and (hasKey $ig "secretsCsiEnabled") (not (kindIs "invalid" $ig.secretsCsiEnabled)) (ne ($ig.secretsCsiEnabled | toString | trim) "") -}}
   {{- $csiRaw = ($ig.secretsCsiEnabled | toString | lower | trim) -}}
 {{- else if and (hasKey $params "secretsCsiEnabled") (not (kindIs "invalid" $params.secretsCsiEnabled)) (ne ($params.secretsCsiEnabled | toString | trim) "") -}}
   {{- $csiRaw = ($params.secretsCsiEnabled | toString | lower | trim) -}}
-{{- else if and (hasKey $secretsCsi "enabled") (not (kindIs "invalid" $secretsCsi.enabled)) (ne ($secretsCsi.enabled | toString | trim) "") -}}
-  {{- $csiRaw = ($secretsCsi.enabled | toString | lower | trim) -}}
 {{- end -}}
 {{- $csiEnabled := or (eq $csiRaw "true") (eq $csiRaw "1") -}}
 {{- $defaultJwtSecretName := ternary "backend-jwt-secrets" "backend-oauth-secrets" $csiEnabled -}}
@@ -114,6 +104,9 @@ spec:
     metadata:
       labels:
         app: ingestion-gateway
+        {{- if $requireAuth }}
+        xmc.google.com/metrics-auth: "true"
+        {{- end }}
     spec:
       serviceAccountName: {{ $saName | quote }}
       {{- $tgp := $ig.terminationGracePeriodSeconds | default $params.terminationGracePeriodSeconds | default .Values.terminationGracePeriodSeconds -}}
@@ -197,6 +190,9 @@ spec:
         - "-min_partitions={{ $ig.minPartitions | default $params.minPartitions | default 128 }}"
         - "-min_replicas={{ $ig.minReplicas | default $params.minReplicas | default 1 }}"
         - "-project_id={{ $ig.projectId | default $params.projectId | default .Values.projectId }}"
+        {{- if $requireAuth }}
+        - "-require_auth=true"
+        {{- end }}
         {{- if or $sasl (hasKey $ig "saslEnabled") (hasKey $params "saslEnabled") }}
         - "-sasl_enabled={{ $saslEnabled }}"
         {{- if $useSasl }}

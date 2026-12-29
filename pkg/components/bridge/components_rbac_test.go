@@ -317,6 +317,10 @@ func workloadRBACCases(kube kubernetes.Interface, dyn dynamic.Interface) []rbacC
 			_, err := kube.CoreV1().ServiceAccounts("xmc").Patch(ctx, "xmc-bridge-sa", types.MergePatchType, []byte(`{}`), metav1.PatchOptions{})
 			return err
 		}, apierrors.IsForbidden},
+		{"GET allowlisted ingestion-gateway-external-service passes RBAC (NotFound)", func(ctx context.Context) error {
+			_, err := kube.CoreV1().Services("xmc").Get(ctx, "ingestion-gateway-external-service", metav1.GetOptions{})
+			return err
+		}, apierrors.IsNotFound},
 		{"GET non-allowlisted grpc-service is Forbidden", func(ctx context.Context) error {
 			_, err := kube.CoreV1().Services("xmc").Get(ctx, "grpc-service", metav1.GetOptions{})
 			return err

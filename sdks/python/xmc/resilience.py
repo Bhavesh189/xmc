@@ -139,6 +139,15 @@ def parse_and_log_terminal_diagnostic(
     exc: Exception | None = None,
 ) -> None:
     """Parses gateway's structured JSON diagnostic body and logs CRITICAL error details."""
+    if status_code in (401, 403):
+        logger.critical(
+            "Authentication error (HTTP %d): %s. Verify XMC_API_KEY is set to a valid token; metrics batch discarded. Diagnostic body: %s",
+            status_code,
+            exc or "Unauthorized",
+            response_body,
+        )
+        return
+
     if _log_failed_records_diagnostic(status_code, response_body):
         return
 
@@ -197,8 +206,9 @@ def classify_outcome(
     Returns:
         Tuple of (classification, status_code, response_body).
     """
-    if result_or_exc == SendResult.INVALID_PAYLOAD:
-        return "terminal", 400, None
+    if result_or_exc in (SendResult.UNAUTHORIZED, SendResult.INVALID_PAYLOAD):
+        code = 401 if result_or_exc == SendResult.UNAUTHORIZED else 400
+        return "terminal", code, None
     if result_or_exc == SendResult.TRANSIENT_FAILURE or not isinstance(result_or_exc, Exception):
         code = 500 if result_or_exc == SendResult.TRANSIENT_FAILURE else None
         return "transient", code, None

@@ -17,34 +17,31 @@ limitations under the License.
 {{- if or .Values.deployWorkload $ig.enabled }}
 {{- $params := .Values.parameters | default dict -}}
 {{- $port := $ig.port | default $params.port | default 8080 -}}
+{{- $managedBy := .Release.Service | default "Helm" | quote -}}
 {{- $ns := ((.Values.namespace | toString | trim) | default (ternary .Release.Namespace "xmc" (and (ne .Release.Namespace "") (ne .Release.Namespace "default")))) | toString }}
-{{- $gateway := ternary .Values.gateway (dict) (kindIs "map" .Values.gateway) -}}
 {{- $gatewayEnabledRaw := "false" -}}
 {{- if and (hasKey $ig "gatewayEnabled") (not (kindIs "invalid" $ig.gatewayEnabled)) (ne ($ig.gatewayEnabled | toString | trim) "") -}}
   {{- $gatewayEnabledRaw = ($ig.gatewayEnabled | toString | lower | trim) -}}
 {{- else if and (hasKey $params "gatewayEnabled") (not (kindIs "invalid" $params.gatewayEnabled)) (ne ($params.gatewayEnabled | toString | trim) "") -}}
   {{- $gatewayEnabledRaw = ($params.gatewayEnabled | toString | lower | trim) -}}
-{{- else if and (hasKey $gateway "enabled") (not (kindIs "invalid" $gateway.enabled)) (ne ($gateway.enabled | toString | trim) "") -}}
-  {{- $gatewayEnabledRaw = ($gateway.enabled | toString | lower | trim) -}}
 {{- end -}}
 {{- $gatewayEnabled := or (eq $gatewayEnabledRaw "true") (eq $gatewayEnabledRaw "1") -}}
-{{- $gatewayName := (($ig.gatewayName | default $params.gatewayName | default $gateway.name | default "xmc-gateway") | toString | trim) | default "xmc-gateway" -}}
-{{- $gatewayHostname := ($ig.gatewayHostname | default $params.gatewayHostname | default $gateway.hostname | default "") | toString | trim -}}
+{{- $gatewayName := (($ig.gatewayName | default $params.gatewayName | default "xmc-gateway") | toString | trim) | default "xmc-gateway" -}}
+{{- $gatewayHostname := ($ig.gatewayHostname | default $params.gatewayHostname | default "") | toString | trim -}}
 {{- if $gatewayEnabled }}
-{{- $requireAuthRaw := "false" -}}
-{{- if and (hasKey $ig "requireAuth") (not (kindIs "invalid" $ig.requireAuth)) (ne ($ig.requireAuth | toString | trim) "") -}}
-  {{- $requireAuthRaw = ($ig.requireAuth | toString | lower | trim) -}}
-{{- else if and (hasKey $params "requireAuth") (not (kindIs "invalid" $params.requireAuth)) (ne ($params.requireAuth | toString | trim) "") -}}
-  {{- $requireAuthRaw = ($params.requireAuth | toString | lower | trim) -}}
-{{- end -}}
-{{- $requireAuth := or (eq $requireAuthRaw "true") (eq $requireAuthRaw "1") -}}
+{{- $requireAuth := eq (include "ingestion-gateway.requireAuth" .) "true" -}}
 {{- if not $requireAuth }}
 {{- fail "ingestion-gateway: gatewayEnabled=true requires requireAuth=true to prevent unauthenticated public metrics ingestion" }}
 {{- end }}
 {{- if eq $gatewayHostname "" }}
 {{- fail "ingestion-gateway: gatewayEnabled=true requires a valid gatewayHostname to prevent exposing the route on all gateway domains" }}
 {{- end }}
-{{- $cidrStr := ($ig.gatewayLbProxyCidrs | default $params.gatewayLbProxyCidrs | default "130.211.0.0/22,35.191.0.0/16") | toString -}}
+{{- $cidrStr := "130.211.0.0/22,35.191.0.0/16" -}}
+{{- if and (hasKey $ig "gatewayLbProxyCidrs") (not (kindIs "invalid" $ig.gatewayLbProxyCidrs)) -}}
+  {{- $cidrStr = ($ig.gatewayLbProxyCidrs | toString) -}}
+{{- else if and (hasKey $params "gatewayLbProxyCidrs") (not (kindIs "invalid" $params.gatewayLbProxyCidrs)) -}}
+  {{- $cidrStr = ($params.gatewayLbProxyCidrs | toString) -}}
+{{- end -}}
 {{- $lbProxyCidrs := list -}}
 {{- range $cidr := splitList "," $cidrStr -}}
   {{- $trimmed := $cidr | trim -}}
@@ -55,6 +52,31 @@ limitations under the License.
 {{- if eq (len $lbProxyCidrs) 0 }}
 {{- fail "ingestion-gateway: gatewayLbProxyCidrs must contain at least one valid CIDR when gatewayEnabled=true" }}
 {{- end }}
+# Dedicated backend Service for the public GKE Gateway route. Selecting
+# xmc.google.com/metrics-auth="true" guarantees pods without requireAuth=true
+# (for example during a rolling update when a JWT Secret is missing) can never
+# serve traffic behind metrics-ingest-route.
+apiVersion: v1
+kind: Service
+metadata:
+  name: ingestion-gateway-external-service
+  namespace: {{ $ns | quote }}
+  annotations:
+    cloud.google.com/neg: '{"ingress": true}'
+  labels:
+    app: ingestion-gateway
+    app.kubernetes.io/name: ingestion-gateway
+    app.kubernetes.io/managed-by: {{ $managedBy }}
+spec:
+  type: ClusterIP
+  selector:
+    app: ingestion-gateway
+    xmc.google.com/metrics-auth: "true"
+  ports:
+    - port: {{ $port }}
+      name: http-port
+      targetPort: http-port
+---
 apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
 metadata:
@@ -72,7 +94,7 @@ spec:
             type: PathPrefix
             value: /api/v1/metrics
       backendRefs:
-        - name: ingestion-gateway-service
+        - name: ingestion-gateway-external-service
           port: {{ $port }}
 ---
 apiVersion: networking.gke.io/v1
@@ -90,7 +112,7 @@ spec:
   targetRef:
     group: ""
     kind: Service
-    name: ingestion-gateway-service
+    name: ingestion-gateway-external-service
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -101,6 +123,7 @@ spec:
   podSelector:
     matchLabels:
       app: ingestion-gateway
+      xmc.google.com/metrics-auth: "true"
   policyTypes:
     - Ingress
   ingress:

@@ -24,17 +24,26 @@ All base blueprint contract fields, `Deployment`, `Service`, `HPA`, `Role`/`Role
 
 | Parameter | Default | Target Resource / Env | Description |
 | :--- | :--- | :--- | :--- |
-| `parameters.requireAuth` | `false` | `INGESTION_REQUIRE_AUTH`, `JWT_SECRET_FILE`, `auth-secrets` volume | Enables CLI-audience JWT verification on `POST /api/v1/metrics` and mounts only the `jwt-secret` key at `/etc/auth-secrets/jwt-secret`. |
-| `parameters.jwtSecretName` | `""` | `auth-secrets` volume `secretName` | Explicit Kubernetes Secret containing `jwt-secret`. When empty, defaults to `backend-jwt-secrets` if `secretsCsiEnabled`/`secrets.csi.enabled` is `true`, otherwise `backend-oauth-secrets`. |
-| `parameters.secretsCsiEnabled` / `secrets.csi.enabled` | `false` | Default JWT secret selection | Selects `backend-jwt-secrets` (projected by the main XMC chart's `SecretProviderClass`) instead of `backend-oauth-secrets` when `jwtSecretName` is empty. |
-| `parameters.gatewayEnabled` | `false` | `templates/httproute.yaml` guard | Renders `HTTPRoute` (`metrics-ingest-route`), `HealthCheckPolicy` (`ingestion-gateway-hc-policy` probing `/readyz`), and additive `NetworkPolicy` (`ingestion-gateway-external-lb-network-policy`). |
+| `parameters.requireAuth` | `false` | `-require_auth=true` arg, `xmc.google.com/metrics-auth: "true"` pod label, `INGESTION_REQUIRE_AUTH`, `JWT_SECRET_FILE`, `auth-secrets` volume | Enables CLI-audience JWT verification on `POST /api/v1/metrics` and mounts only the `jwt-secret` key at `/etc/auth-secrets/jwt-secret`. Passing `-require_auth=true` ensures older pinned images exit instead of silently ignoring auth. |
+| `parameters.jwtSecretName` | `""` | `auth-secrets` volume `secretName` | Explicit Kubernetes Secret containing `jwt-secret`. When empty, defaults to `backend-jwt-secrets` if `parameters.secretsCsiEnabled` is `true`, otherwise `backend-oauth-secrets`. |
+| `parameters.secretsCsiEnabled` | `false` | Default JWT secret selection | Selects `backend-jwt-secrets` (projected by the main XMC chart's `SecretProviderClass`) instead of `backend-oauth-secrets` when `jwtSecretName` is empty. |
+| `parameters.gatewayEnabled` | `false` | `templates/httproute.yaml` guard | Renders dedicated `Service` (`ingestion-gateway-external-service` selecting `xmc.google.com/metrics-auth: "true"`), `HTTPRoute` (`metrics-ingest-route`), `HealthCheckPolicy` (`ingestion-gateway-hc-policy` probing `/readyz`), and additive `NetworkPolicy` (`ingestion-gateway-external-lb-network-policy`). |
 | `parameters.gatewayName` | `"xmc-gateway"` | `HTTPRoute.spec.parentRefs[0].name` | Target GKE `Gateway` name (`sectionName: https`). |
 | `parameters.gatewayHostname` | `""` | `HTTPRoute.spec.hostnames[0]` | Required external hostname (e.g. `metrics-ingest.<env>.<domain>`). Must be non-empty (after trimming) when `gatewayEnabled=true`. |
 | `parameters.gatewayLbProxyCidrs` | `"130.211.0.0/22,35.191.0.0/16"` | `NetworkPolicy.spec.ingress[0].from` | Comma-separated Load Balancer / GFE health-check proxy CIDRs allowed to reach the gateway port. Override for regional or internal Gateway classes using a proxy-only subnet. |
 
-## Fail-Closed Guards
+## Fail-Closed Guards & Operational Caveats
 
 When `gatewayEnabled` is `true` (and workload rendering is active via `deployWorkload: true` or `ingestionGatewayDeployment.enabled: true`), `templates/httproute.yaml` refuses to render (`fail`) unless:
 
-1. `requireAuth` is `true` (preventing unauthenticated internet exposure of `/api/v1/metrics`), and
-2. `gatewayHostname` is non-empty after trimming whitespace (preventing the route from attaching to every hostname on the Gateway).
+1. `requireAuth` is `true` (parsed by the shared `ingestion-gateway.requireAuth` helper in `_helpers.tpl` used by both `deployment.yaml` and `httproute.yaml`),
+2. `gatewayHostname` is non-empty after trimming whitespace, and
+3. `gatewayLbProxyCidrs` contains at least one non-empty CIDR entry.
+
+To prevent unauthenticated pods from ever serving traffic behind `metrics-ingest-route` (for example, when an older image is pinned or the JWT Secret is missing during a rolling update), `deployment.yaml` passes `-require_auth=true` as a container argument and stamps `xmc.google.com/metrics-auth: "true"` on pods only when `requireAuth` is `true`. `metrics-ingest-route` and `ingestion-gateway-hc-policy` target the dedicated `ingestion-gateway-external-service`, which selects `xmc.google.com/metrics-auth: "true"`.
+
+> [!WARNING]
+> **In-cluster worker pods**: `requireAuth: true` enforces Bearer JWT authentication on **all** `POST /api/v1/metrics` requests, including in-cluster workers. XMC does not yet auto-inject `XMC_API_KEY` into worker pods, so in-cluster training jobs without `XMC_API_KEY` will receive `401 Unauthorized` and drop metric batches (jobs continue running, but charts will be missing) until worker token injection is added in a follow-up.
+
+> [!WARNING]
+> **Rollback procedure**: Before rolling back the main XMC chart or switching `xmc-profile` back to `stable-2026a`, set `parameters.gatewayEnabled: "false"` first and wait for `xmc-bridge` to reconcile and delete `metrics-ingest-route`, `ingestion-gateway-hc-policy`, `ingestion-gateway-external-service`, and `ingestion-gateway-external-lb-network-policy`. Rolling back with `gatewayEnabled: true` can leave the external route orphaned if the older `xmc-bridge-role` lacks permission to delete Gateway API objects.

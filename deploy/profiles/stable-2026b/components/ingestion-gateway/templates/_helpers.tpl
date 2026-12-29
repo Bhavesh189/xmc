@@ -36,3 +36,21 @@ Resolve the container image for ingestion-gateway:
   {{- printf "%s:%s" $repo $tag -}}
 {{- end -}}
 {{- end -}}
+
+{{/*
+Single source of truth for whether Bearer JWT authentication is enabled on ingestion-gateway.
+Shared by templates/deployment.yaml and templates/httproute.yaml so the pod auth configuration
+and the fail-closed external route guard can never disagree.
+Accepts boolean true, "true" (case-insensitive, surrounding whitespace ignored), or "1".
+*/}}
+{{- define "ingestion-gateway.requireAuth" -}}
+{{- $ig := .Values.ingestionGatewayDeployment | default dict -}}
+{{- $params := .Values.parameters | default dict -}}
+{{- $raw := "false" -}}
+{{- if and (hasKey $ig "requireAuth") (not (kindIs "invalid" $ig.requireAuth)) (ne ($ig.requireAuth | toString | trim) "") -}}
+  {{- $raw = ($ig.requireAuth | toString | lower | trim) -}}
+{{- else if and (hasKey $params "requireAuth") (not (kindIs "invalid" $params.requireAuth)) (ne ($params.requireAuth | toString | trim) "") -}}
+  {{- $raw = ($params.requireAuth | toString | lower | trim) -}}
+{{- end -}}
+{{- if or (eq $raw "true") (eq $raw "1") -}}true{{- else -}}false{{- end -}}
+{{- end -}}

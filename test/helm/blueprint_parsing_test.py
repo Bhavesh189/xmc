@@ -15,7 +15,11 @@
 """Hermetic unit tests for blueprint module extraction and set_values parsing."""
 
 import importlib.util
+import os
 import re
+import shutil
+import subprocess
+import tempfile
 import unittest
 
 from chart_test_lib import (
@@ -183,6 +187,83 @@ class BlueprintParsingTest(unittest.TestCase):
             template,
             re.compile(r"^  #\s*helm_release_name:", re.MULTILINE),
         )
+
+    def test_xmc_cert_manager_domains_use_hcl_interpolation(self) -> None:
+        """Verifies xmc_cert_manager domains use ${vars.*} inside $(concat(...)), not literal $(vars.*).
+
+        Inside a CTK $(concat([...])) expression, nested "$(vars.environment)" is treated as a
+        plain string literal by gcluster create, breaking TLS certificates on every environment.
+        When gcluster is available, also expands the blueprint for flag off and flag on.
+        """
+        blueprint_path = find_repo_file(BLUEPRINT_PATH)
+        with open(blueprint_path, encoding="utf-8") as handle:
+            blueprint = handle.read()
+
+        cert_block = extract_module_block(blueprint, "xmc_cert_manager")
+        domains_match = re.search(
+            r"^\s+domains:\s*'(\$\(concat\(.*?\)\))'",
+            cert_block,
+            re.MULTILINE | re.DOTALL,
+        )
+        self.assertIsNotNone(domains_match, f"domains concat expression missing in:\n{cert_block}")
+        assert domains_match is not None
+        expr = domains_match.group(1)
+
+        # No nested $(vars.*) inside the outer $(concat(...)) expression.
+        self.assertNotIn("$(vars.", expr[2:])
+        for expected in (
+            '"${vars.environment}.${vars.domain_name}"',
+            '"api.${vars.environment}.${vars.domain_name}"',
+            '"grpc.${vars.environment}.${vars.domain_name}"',
+            'vars.gateway_metrics_ingest_enabled ? ["metrics-ingest.${vars.environment}.${vars.domain_name}"] : []',
+        ):
+            self.assertIn(expected, expr)
+
+        gcluster = shutil.which("gcluster")
+        if gcluster is None:
+            local_bin = os.path.join(
+                os.path.dirname(os.path.dirname(os.path.dirname(blueprint_path))),
+                "cluster-toolkit",
+                "gcluster",
+            )
+            if os.path.isfile(local_bin) and os.access(local_bin, os.X_OK):
+                gcluster = local_bin
+        if gcluster is None:
+            return
+
+        repo_root = os.path.dirname(os.path.dirname(os.path.dirname(blueprint_path)))
+        for flag_val in ("false", "true"):
+            with self.subTest(gateway_metrics_ingest_enabled=flag_val):
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    out_dir = os.path.join(tmpdir, "out")
+                    proc = subprocess.run(
+                        [
+                            gcluster,
+                            "create",
+                            blueprint_path,
+                            "--out",
+                            out_dir,
+                            "--force",
+                            "-w",
+                            f"project_id=test-proj,region=us-central1,zone=us-central1-a,"
+                            f"environment=dev,domain_name=example.com,"
+                            f"gateway_metrics_ingest_enabled={flag_val}",
+                        ],
+                        cwd=repo_root,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(proc.returncode, 0, f"gcluster create failed: {proc.stderr}")
+                    with open(
+                        os.path.join(out_dir, "primary", "main.tf"), encoding="utf-8"
+                    ) as tf_h:
+                        main_tf = tf_h.read()
+                    self.assertNotIn("$(vars.", main_tf)
+                    self.assertIn("${var.environment}.${var.domain_name}", main_tf)
+                    self.assertIn("api.${var.environment}.${var.domain_name}", main_tf)
+                    self.assertIn("grpc.${var.environment}.${var.domain_name}", main_tf)
+                    self.assertIn("metrics-ingest.${var.environment}.${var.domain_name}", main_tf)
 
 
 if __name__ == "__main__":

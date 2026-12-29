@@ -28,6 +28,7 @@ class TestSendResultEnum(unittest.TestCase):
     def test_send_result_enum_members(self) -> None:
         self.assertEqual(SendResult.SUCCESS.value, "SUCCESS")
         self.assertEqual(SendResult.INVALID_PAYLOAD.value, "INVALID_PAYLOAD")
+        self.assertEqual(SendResult.UNAUTHORIZED.value, "UNAUTHORIZED")
         self.assertEqual(SendResult.TRANSIENT_FAILURE.value, "TRANSIENT_FAILURE")
 
 
@@ -138,7 +139,13 @@ class TestHTTPClient(unittest.TestCase):
         mock_response.status = 204
         self.assertEqual(client.send("data"), SendResult.SUCCESS)
 
-        # 4xx -> INVALID_PAYLOAD
+        # 401/403 -> UNAUTHORIZED
+        mock_response.status = 401
+        self.assertEqual(client.send("data"), SendResult.UNAUTHORIZED)
+        mock_response.status = 403
+        self.assertEqual(client.send("data"), SendResult.UNAUTHORIZED)
+
+        # Other 4xx -> INVALID_PAYLOAD
         mock_response.status = 400
         self.assertEqual(client.send("data"), SendResult.INVALID_PAYLOAD)
 

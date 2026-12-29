@@ -123,6 +123,7 @@ Shared by both backends:
 | :--- | :--- | :--- |
 | **`202 Accepted`** | `{"status": "accepted", "count": N}` | Entire batch was successfully decoded, validated, and acknowledged by the message bus. |
 | **`400 Bad Request`** | `{"error": "bad_request", "message": "..."}` | Malformed JSON payload, invalid syntax, empty body, missing required HTTP parameters, or a publish rejected as the caller's fault (see below). |
+| **`401 Unauthorized`** | Text body | Missing, malformed, expired, wrong-audience, or invalid `Authorization: Bearer <token>` header when authentication is enabled. |
 | **`422 Unprocessable Entity`** | `{"error": "unprocessable_entity", "failed_records": [...]}` | Payload is valid JSON, but one or more records failed field-level schema validation (`metric_name` empty, `metric_value` NaN/Inf, or `step < 0`). |
 | **`503 Service Unavailable`** | `{"error": "service_unavailable", "message": "..."}` | Producer uninitialized, or an in-flight async publish hit backpressure or an unreachable bus. |
 | **`500 Internal Server Error`** | `{"error": "internal_server_error", "message": "..."}` | An in-flight async publish failed for a reason that is neither caller error nor congestion (including misconfiguration such as a missing topic or absent IAM permission). |
@@ -169,6 +170,7 @@ The Ingestion Gateway exposes all operational settings via command-line flags an
 | `-tls_key_file` | `string` | `""` | TLS client private key for mTLS. |
 | `-tls_ca_file` | `string` | `""` | CA certificate for server verification. |
 | `-tls_insecure_skip_verify` | `bool` | `false` | Skip TLS certificate verification. Testing only. |
+| `-require_auth` | `bool` | `false` | Require `CLIAudience` Bearer JWT authentication on `POST /api/v1/metrics`. Requires `JWT_SECRET` or `JWT_SECRET_FILE` (min 32 bytes); fails startup if unset. |
 
 ### Environment Variables
 
@@ -179,6 +181,8 @@ The Ingestion Gateway exposes all operational settings via command-line flags an
 | `MESSAGE_BUS` | `-message_bus` | Consulted only when the flag is not passed |
 | `REDPANDA_BROKERS`, `REDPANDA_BROKER` | `-redpanda_brokers` | Consulted whenever the flag holds its default value |
 | `TOPIC_NAME`, `REDPANDA_TOPIC` | `-topic_name` | Consulted whenever the flag holds its default value |
+| `INGESTION_REQUIRE_AUTH` | `-require_auth` | Parsed via `strconv.ParseBool`; enables auth if either flag or env is true |
+| `JWT_SECRET`, `JWT_SECRET_FILE` | *(env/file only)* | Loaded via `pkg/auth/oauth2.LoadJWTSecretFromEnv` (`JWT_SECRET_FILE` takes precedence over `JWT_SECRET`; min 32 bytes; no CLI flag) |
 
 `-message_bus` is the strict case: it has no flag-level default, so passing `-message_bus=redpanda`
 explicitly beats `MESSAGE_BUS=pubsub` rather than being mistaken for an unset flag. The default is
@@ -203,6 +207,7 @@ applied after the environment is consulted.
 | `xmc_ingestion_produce_records_total` | Both |
 | `xmc_ingestion_produce_errors_total` | Both |
 | `xmc_ingestion_produce_record_size_bytes` | Both |
+| `xmc_ingestion_auth_failures_total` | Both — labeled by `reason` (`missing_token`, `invalid_token`) |
 | `franz_go_brokers_connections` | Redpanda only — reads `0` in Pub/Sub mode, which has no broker connection concept |
 
 ---
