@@ -16,11 +16,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import math
 import re
 import subprocess
+import tempfile
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from decimal import Decimal
@@ -440,6 +442,33 @@ def _wait_finalized(
     return poll_until(_probe, f"study {xid} finalization", timeout, 2.0)
 
 
+def submit_study_config(title: str, cfg: Any, build_job: Callable[[Any, Any], Any]) -> int:
+    """Submits a STUDY experiment without side effects outside the cluster and returns its XID.
+
+    Two SDK launch steps are avoided. ``experiment.package()`` re-pushes the public trial image to
+    the caller's GCP project, where KinD nodes cannot pull it, so the executable is built directly.
+    Creating an experiment inside a git checkout force-pushes a source snapshot to ``origin``, so
+    the submission runs from an empty directory.
+    """
+    import xm_cloud
+    from xmanager import xm
+    from xmanager.xm_local import executables
+
+    exe = executables.GoogleContainerRegistryImage(name="busybox", image_path=E2E_IMAGE)
+    ex = xm_cloud.KubernetesJobExecutor(requirements=xm.JobRequirements(cpu=0.1, ram=64 * xm.MiB))
+    settings = xm_cloud.WorkUnitSettings(
+        scheduling_constraints=xm_cloud.SchedulingConstraints(queue_name=DEFAULT_QUEUE_NAME)
+    )
+    study = xm_cloud.study(job=build_job(exe, ex), study_config=cfg, settings=settings)
+    with (
+        tempfile.TemporaryDirectory() as non_repo_dir,
+        contextlib.chdir(non_repo_dir),
+        xm_cloud.create_experiment(experiment_title=title) as experiment,
+    ):
+        experiment.add_and_wait(study)
+        return int(experiment.id)
+
+
 def _submit_study(
     title: str,
     params: Sequence[Any],
@@ -447,8 +476,6 @@ def _submit_study(
     parallel: int,
     build_job: Callable[[Any, Any], Any],
 ) -> int:
-    import xm_cloud
-    from xmanager import xm
     from xmanager_cloud.experiment_state_server.proto import study_pb2
 
     cfg = study_pb2.StudyConfig(
@@ -458,19 +485,7 @@ def _submit_study(
         max_parallel_trials=parallel,
         algorithm="RANDOM_SEARCH",
     )
-    with xm_cloud.create_experiment(experiment_title=title) as experiment:
-        spec = xm_cloud.KubernetesJobExecutor.Spec()
-        [exe] = experiment.package([xm.container(image_path=E2E_IMAGE, executor_spec=spec)])
-        ex = xm_cloud.KubernetesJobExecutor(
-            requirements=xm.JobRequirements(cpu=0.1, ram=64 * xm.MiB)
-        )
-        settings = xm_cloud.WorkUnitSettings(
-            scheduling_constraints=xm_cloud.SchedulingConstraints(queue_name=DEFAULT_QUEUE_NAME)
-        )
-        experiment.add_and_wait(
-            xm_cloud.study(job=build_job(exe, ex), study_config=cfg, settings=settings)
-        )
-        return int(experiment.experiment_id)
+    return submit_study_config(title, cfg, build_job)
 
 
 def verify_s1_3_budget_parallel_and_placeholders(ctx: str, grpc_endpoint: str) -> None:

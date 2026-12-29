@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import types
@@ -415,6 +416,43 @@ class TestHpoS13Orchestration(unittest.TestCase):
             self.assertEqual(
                 s13.list_study_jobsets("kind-xmc-e2e", 42), [{"metadata": {"name": "js-1"}}]
             )
+
+    def test_submit_study_config_uses_public_image_outside_git_checkout(self) -> None:
+        ns = types.SimpleNamespace
+        launch_dirs: list[str] = []
+        # Without a spec entry, reading experiment_id or package raises AttributeError.
+        experiment = MagicMock(spec=["id", "add_and_wait"])
+        experiment.id = 42
+
+        def _create_experiment(experiment_title: str) -> MagicMock:
+            launch_dirs.append(os.getcwd())
+            ctx = MagicMock()
+            ctx.__enter__.return_value = experiment
+            ctx.__exit__.return_value = False
+            return ctx
+
+        xm_cloud = ns(
+            KubernetesJobExecutor=lambda **kw: ns(**kw),
+            WorkUnitSettings=lambda **kw: ns(**kw),
+            SchedulingConstraints=lambda **kw: ns(**kw),
+            study=lambda **kw: ns(**kw),
+            create_experiment=_create_experiment,
+        )
+        executables = ns(GoogleContainerRegistryImage=lambda **kw: ns(**kw))
+        modules = {
+            "xm_cloud": xm_cloud,
+            "xmanager": ns(xm=ns(JobRequirements=lambda **kw: ns(**kw), MiB=1)),
+            "xmanager.xm_local": ns(executables=executables),
+        }
+        cwd = os.getcwd()
+        with patch.dict(sys.modules, modules):
+            xid = s13.submit_study_config("t", "cfg", lambda exe, ex: exe)
+
+        self.assertEqual(xid, 42)
+        study = experiment.add_and_wait.call_args.args[0]
+        self.assertEqual((study.job.image_path, study.study_config), (s13.E2E_IMAGE, "cfg"))
+        self.assertNotEqual(launch_dirs, [cwd])
+        self.assertEqual(os.getcwd(), cwd)
 
     def test_list_all_work_units_paginates_and_wait_finalized_checks_concurrency(self) -> None:
         ns = types.SimpleNamespace
