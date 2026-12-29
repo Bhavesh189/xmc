@@ -108,7 +108,7 @@ func (s *staticStore) ListStaleStudies(_ context.Context, _ time.Time, _ int, _ 
 	return s.xids, "", nil
 }
 
-func pollRedis(t *testing.T, ctx context.Context, desc string, fn func(context.Context) (bool, error)) {
+func pollRedis(ctx context.Context, t *testing.T, desc string, fn func(context.Context) (bool, error)) {
 	t.Helper()
 	waitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
@@ -128,23 +128,23 @@ func pollRedis(t *testing.T, ctx context.Context, desc string, fn func(context.C
 	}
 }
 
-func waitForKeyAbsent(t *testing.T, ctx context.Context, client *redis.Client, key string) {
+func waitForKeyAbsent(ctx context.Context, t *testing.T, client *redis.Client, key string) {
 	t.Helper()
-	pollRedis(t, ctx, "expiry of "+key, func(c context.Context) (bool, error) {
+	pollRedis(ctx, t, "expiry of "+key, func(c context.Context) (bool, error) {
 		n, err := client.Exists(c, key).Result()
 		return n == 0, err
 	})
 }
 
-func waitForStreamLen(t *testing.T, ctx context.Context, client *redis.Client, stream string, want int64) {
+func waitForStreamLen(ctx context.Context, t *testing.T, client *redis.Client, stream string, want int64) {
 	t.Helper()
-	pollRedis(t, ctx, fmt.Sprintf("stream %s len >= %d", stream, want), func(c context.Context) (bool, error) {
+	pollRedis(ctx, t, fmt.Sprintf("stream %s len >= %d", stream, want), func(c context.Context) (bool, error) {
 		got, err := client.XLen(c, stream).Result()
 		return got >= want, err
 	})
 }
 
-func startTestPromoter(t *testing.T, ctx context.Context, client *redis.Client, stream string, waitingTTL time.Duration) {
+func startTestPromoter(ctx context.Context, t *testing.T, client *redis.Client, stream string, waitingTTL time.Duration) {
 	t.Helper()
 	p := redisclient.NewDelayedPromoter(client, stream, redisclient.DelayedPromoterConfig{
 		PollInterval: 20 * time.Millisecond,
@@ -157,7 +157,7 @@ func startTestPromoter(t *testing.T, ctx context.Context, client *redis.Client, 
 	})
 }
 
-func seedPromotedTicks(t *testing.T, ctx context.Context, client *redis.Client, stream string, xids ...int64) *redisclient.DelayedPublisherClient {
+func seedPromotedTicks(ctx context.Context, t *testing.T, client *redis.Client, stream string, xids ...int64) *redisclient.DelayedPublisherClient {
 	t.Helper()
 	pub := redisclient.NewDelayedPublisherWithClient(client, stream)
 	for _, xid := range xids {
@@ -166,7 +166,7 @@ func seedPromotedTicks(t *testing.T, ctx context.Context, client *redis.Client, 
 			t.Fatalf("AddDelayedMessage(%d) = (%v, %v), want (true, nil)", xid, ok, err)
 		}
 	}
-	waitForStreamLen(t, ctx, client, stream, int64(len(xids)))
+	waitForStreamLen(ctx, t, client, stream, int64(len(xids)))
 	return pub
 }
 
@@ -207,7 +207,7 @@ func TestSweeper_RealRedis_LockSkipsAndRecoversAfterExpiry(t *testing.T) {
 	if err := client.PExpire(ctx, lockKey, 150*time.Millisecond).Err(); err != nil {
 		t.Fatalf("PExpire(lock) failed: %v", err)
 	}
-	waitForKeyAbsent(t, ctx, client, lockKey)
+	waitForKeyAbsent(ctx, t, client, lockKey)
 
 	if err := s.sweepOnce(ctx); err != nil {
 		t.Fatalf("sweepOnce(after expiry) failed: %v", err)
@@ -309,8 +309,8 @@ func TestSweeper_RealRedis_BacklogWithThreeConcurrentSweepersDoesNotGrow(t *test
 	stream := constants.RedisStudyReconcileStream
 	xids := []int64{801, 802, 803, 804, 805}
 
-	startTestPromoter(t, ctx, client, stream, 30*time.Second)
-	seedPromotedTicks(t, ctx, client, stream, xids...)
+	startTestPromoter(ctx, t, client, stream, 30*time.Second)
+	seedPromotedTicks(ctx, t, client, stream, xids...)
 
 	sweepers := []*Sweeper{
 		newIntegrationSweeper(t, client, &staticStore{xids: xids}, stream),
@@ -355,8 +355,8 @@ func TestSweeper_RealRedis_WaitingMarkerExpiryAndWorkerCrash(t *testing.T) {
 	t.Run("waiting_marker_expiry_recovers", func(t *testing.T) {
 		client, _ := setupRealRedis(t)
 		ctx, stream, xid := context.Background(), constants.RedisStudyReconcileStream, int64(810)
-		startTestPromoter(t, ctx, client, stream, 250*time.Millisecond)
-		seedPromotedTicks(t, ctx, client, stream, xid)
+		startTestPromoter(ctx, t, client, stream, 250*time.Millisecond)
+		seedPromotedTicks(ctx, t, client, stream, xid)
 
 		s := newIntegrationSweeper(t, client, &staticStore{xids: []int64{xid}}, stream)
 		beforeWaiting := testutil.ToFloat64(studiesTotal.WithLabelValues(outcomeWaiting))
@@ -366,7 +366,7 @@ func TestSweeper_RealRedis_WaitingMarkerExpiryAndWorkerCrash(t *testing.T) {
 		}
 		assertStudyOutcomeDelta(t, outcomeWaiting, beforeWaiting, 1)
 
-		waitForKeyAbsent(t, ctx, client, "delayed:"+stream+":waiting:810")
+		waitForKeyAbsent(ctx, t, client, "delayed:"+stream+":waiting:810")
 		if err := s.sweepOnce(ctx); err != nil {
 			t.Fatalf("sweepOnce(after expiry) failed: %v", err)
 		}
@@ -379,8 +379,8 @@ func TestSweeper_RealRedis_WaitingMarkerExpiryAndWorkerCrash(t *testing.T) {
 		lockKey := constants.StudyReconcileLockKeyPrefix + "820"
 
 		// Long WaitingTTL (10m) proves recovery happens via ClearWaiting + lock expiry.
-		startTestPromoter(t, ctx, client, stream, 10*time.Minute)
-		pub := seedPromotedTicks(t, ctx, client, stream, xid)
+		startTestPromoter(ctx, t, client, stream, 10*time.Minute)
+		pub := seedPromotedTicks(ctx, t, client, stream, xid)
 		if err := client.Set(ctx, lockKey, "crashed-worker", 200*time.Millisecond).Err(); err != nil {
 			t.Fatalf("SET lockKey failed: %v", err)
 		}
@@ -396,7 +396,7 @@ func TestSweeper_RealRedis_WaitingMarkerExpiryAndWorkerCrash(t *testing.T) {
 		}
 		assertStudyOutcomeDelta(t, outcomeLocked, beforeLocked, 1)
 
-		waitForKeyAbsent(t, ctx, client, lockKey)
+		waitForKeyAbsent(ctx, t, client, lockKey)
 		if err := s.sweepOnce(ctx); err != nil {
 			t.Fatalf("sweepOnce(after lock expiry) failed: %v", err)
 		}
