@@ -128,6 +128,7 @@ describe('parallel_coordinates_normalizer', () => {
         { wid: '2', trial_id: '0' },
         { wid: '3', trialId: 'camel-wins', trial_id: 'snake-ignored' },
         { wid: '4', trialId: null, trial_id: 'snake-fallback' },
+        { wid: '5', trialId: '   ' },
       ],
     });
 
@@ -136,6 +137,7 @@ describe('parallel_coordinates_normalizer', () => {
       '0',
       'camel-wins',
       'snake-fallback',
+      '   ',
     ]);
   });
 
@@ -151,10 +153,11 @@ describe('parallel_coordinates_normalizer', () => {
         { wid: '7', trialId: true },
         { wid: '8', trial_id: { id: 'nested' } },
         { wid: '9', trialId: ['trial-1'] },
+        { wid: '10', trialId: '', trial_id: 'shadowed-snake' },
       ],
     });
 
-    expect(normalized?.trajectories).toHaveLength(9);
+    expect(normalized?.trajectories).toHaveLength(10);
     for (const trajectory of normalized?.trajectories ?? []) {
       expect(trajectory.trialId).toBeUndefined();
       expect('trialId' in trajectory).toBe(false);
