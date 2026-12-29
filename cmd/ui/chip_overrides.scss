@@ -18,7 +18,7 @@
 // Canonical Material chip color overrides keyed by quoted semantic class name
 // to prevent Sass from coercing color keywords (e.g., yellow, blue, black) into
 // Color values that serialize to hex codes under compressed CSS builds.
-$chip-color-overrides: (
+$-chip-color-overrides: (
   'green': (
     elevated-container-color: var(--xmc-chip-green-container-color),
     label-text-color: var(--xmc-chip-green-text-color),
@@ -67,11 +67,11 @@ $chip-color-overrides: (
     @if meta.type-of($variant) != 'string' {
       @error 'Chip color variant must be a quoted string (got #{meta.type-of($variant)}: #{$variant}).';
     }
-    @if not map.has-key($chip-color-overrides, $variant) {
-      @error 'Unknown chip color variant "#{$variant}". Expected one of: #{map.keys($chip-color-overrides)}.';
+    @if not map.has-key($-chip-color-overrides, $variant) {
+      @error 'Unknown chip color variant "#{$variant}". Expected one of: #{map.keys($-chip-color-overrides)}.';
     }
     .#{$variant} {
-      @include mat.chips-overrides(map.get($chip-color-overrides, $variant));
+      @include mat.chips-overrides(map.get($-chip-color-overrides, $variant));
     }
   }
 }
