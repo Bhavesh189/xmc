@@ -256,6 +256,7 @@ func TestDefaultProfileCharts_Stable2026bIngestionGatewayRendersWorkload(t *test
 				"enabled":         true,
 				"gatewayEnabled":  true,
 				"requireAuth":     true,
+				"gatewayName":     "   ",
 				"gatewayHostname": " metrics-ingest.prod.example.com ",
 			},
 		})
@@ -266,6 +267,7 @@ func TestDefaultProfileCharts_Stable2026bIngestionGatewayRendersWorkload(t *test
 		for _, want := range []string{
 			"kind: HTTPRoute",
 			"name: metrics-ingest-route",
+			`name: "xmc-gateway"`,
 			`"metrics-ingest.prod.example.com"`,
 			"kind: HealthCheckPolicy",
 			"name: ingestion-gateway-hc-policy",
@@ -283,6 +285,8 @@ func TestDefaultProfileCharts_Stable2026bIngestionGatewayRendersWorkload(t *test
 			`path: jwt-secret`,
 			`name: INGESTION_REQUIRE_AUTH`,
 			`value: "/etc/auth-secrets/jwt-secret"`,
+			`xmc.google.com/metrics-client-namespace: "true"`,
+			`xmc.google.com/metrics-client: "true"`,
 		} {
 			if !strings.Contains(dep, want) {
 				t.Errorf("deployment.yaml missing %q:\n%s", want, dep)

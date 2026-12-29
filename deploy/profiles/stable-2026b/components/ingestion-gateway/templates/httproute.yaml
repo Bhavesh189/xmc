@@ -28,7 +28,7 @@ limitations under the License.
   {{- $gatewayEnabledRaw = ($gateway.enabled | toString | lower | trim) -}}
 {{- end -}}
 {{- $gatewayEnabled := or (eq $gatewayEnabledRaw "true") (eq $gatewayEnabledRaw "1") -}}
-{{- $gatewayName := ($ig.gatewayName | default $params.gatewayName | default $gateway.name | default "xmc-gateway") | toString | trim -}}
+{{- $gatewayName := (($ig.gatewayName | default $params.gatewayName | default $gateway.name | default "xmc-gateway") | toString | trim) | default "xmc-gateway" -}}
 {{- $gatewayHostname := ($ig.gatewayHostname | default $params.gatewayHostname | default $gateway.hostname | default "") | toString | trim -}}
 {{- if $gatewayEnabled }}
 {{- $requireAuthRaw := "false" -}}
@@ -59,10 +59,10 @@ apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
 metadata:
   name: metrics-ingest-route
-  namespace: {{ $ns }}
+  namespace: {{ $ns | quote }}
 spec:
   parentRefs:
-    - name: {{ $gatewayName }}
+    - name: {{ $gatewayName | quote }}
       sectionName: https
   hostnames:
     - {{ $gatewayHostname | quote }}
@@ -79,7 +79,7 @@ apiVersion: networking.gke.io/v1
 kind: HealthCheckPolicy
 metadata:
   name: ingestion-gateway-hc-policy
-  namespace: {{ $ns }}
+  namespace: {{ $ns | quote }}
 spec:
   default:
     config:
@@ -96,7 +96,7 @@ apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   name: ingestion-gateway-external-lb-network-policy
-  namespace: {{ $ns }}
+  namespace: {{ $ns | quote }}
 spec:
   podSelector:
     matchLabels:
