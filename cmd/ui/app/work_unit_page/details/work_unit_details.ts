@@ -47,6 +47,7 @@ export class WorkUnitDetails {
     if (typeof raw !== 'string' || !raw) {
       return null;
     }
-    return new Date(raw).getTime() > 0 ? raw : null;
+    const time = Date.parse(raw);
+    return !Number.isNaN(time) && time > 0 ? raw : null;
   });
 }
