@@ -253,7 +253,7 @@ const parallelSeries = (
   name: string,
   lineStyle: ParallelSeriesOption['lineStyle'],
   data: ParallelDataItem[],
-): ParallelSeriesOption => ({ name, type: 'parallel', z: 2, lineStyle, data });
+): ParallelSeriesOption => ({ id: name, name, type: 'parallel', z: 2, lineStyle, data });
 
 function buildParallelSeries(
   trajectories: readonly RunTrajectory[],
@@ -279,6 +279,7 @@ function buildParallelSeries(
   return [...s, ...buildHighlightSeries(activeByWid, state)];
 }
 const buildDimmedSeries = (data: ParallelDataItem[]): ParallelSeriesOption => ({
+  id: 'Filtered-out trials',
   name: 'Filtered-out trials',
   type: 'parallel',
   silent: true,

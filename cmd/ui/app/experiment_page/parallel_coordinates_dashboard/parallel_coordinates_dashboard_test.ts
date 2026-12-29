@@ -470,6 +470,42 @@ describe('ParallelCoordinatesDashboard', () => {
     expect(await harness.hasRowClass(0, 'trajectory-row-hovered')).toBe(false);
   });
 
+  // Without stable series ids, replaceMerge recreates every series, which redraws all lines and
+  // closes the tooltip on each hover or pin change.
+  it('keeps chart series instances when hover and pin change under an active brush', async () => {
+    bootstrap(ParallelCoordinatesDashboard, { xid: '42' });
+    const harness = await getHarness(ParallelCoordinatesDashboardHarness);
+    const getSeriesModels = () => {
+      const chart = echarts.getInstanceByDom(getEl(CANVAS_SELECTOR) as HTMLElement)!;
+      const model = (
+        chart as unknown as { getModel: () => { getSeries: () => Array<{ name: string }> } }
+      ).getModel();
+      return new Map(model.getSeries().map((s) => [s.name, s]));
+    };
+    const expectKept = (before: Map<string, unknown>, names: string[]) => {
+      const after = getSeriesModels();
+      for (const name of names) {
+        expect(before.get(name), name).toBeDefined();
+        expect(after.get(name) === before.get(name), `${name} was recreated`).toBe(true);
+      }
+    };
+
+    dispatchBrush(0, [[0, 0.5]]);
+    expect((await harness.getRows()).length).toBeGreaterThan(0);
+    const base = ['Measured trials', 'Filtered-out trials'];
+    let before = getSeriesModels();
+    await harness.dispatchRowEvent(0, 'mouseenter');
+    expectKept(before, base);
+
+    before = getSeriesModels();
+    await harness.clickPinButton(0);
+    expectKept(before, [...base, 'Hovered trial']);
+
+    before = getSeriesModels();
+    await harness.dispatchRowEvent(0, 'mouseleave');
+    expectKept(before, [...base, 'Pinned trial']);
+  });
+
   it('enforces pin invariants across row/curve clicks, brush exclusion/clear, refresh, and xid changes', async () => {
     const xid = signal('42');
     const withoutBigWid: ChartData = {

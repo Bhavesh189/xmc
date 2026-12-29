@@ -106,7 +106,7 @@ export function buildHighlightSeries(
     const lineStyle = shadowBlur
       ? { width, opacity, color, shadowBlur, shadowColor: 'rgba(23,78,166,0.45)' }
       : { width, opacity, color };
-    return [{ ...SILENT_OVERLAY, name, z, lineStyle, data: [item] }];
+    return [{ ...SILENT_OVERLAY, id: name, name, z, lineStyle, data: [item] }];
   });
 }
 
