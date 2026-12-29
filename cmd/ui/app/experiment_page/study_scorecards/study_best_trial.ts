@@ -82,8 +82,8 @@ function findBestTrajectory(
   goal: SupportedObjectiveGoal,
 ): { readonly winner: MeasuredTrajectory; readonly tiedCount: number } {
   let winner = measured[0];
-  let tiedCount = 1;
-  for (const candidate of measured.slice(1)) {
+  let tiedCount = 0;
+  for (const candidate of measured) {
     if (isBetterObjective(candidate.objectiveValue, winner.objectiveValue, goal)) {
       winner = candidate;
       tiedCount = 1;
