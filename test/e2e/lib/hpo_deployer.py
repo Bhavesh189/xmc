@@ -17,8 +17,11 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
+import subprocess
 
+from test.e2e.lib import cancellation
 from test.e2e.lib.command import run_cmd
 from test.e2e.lib.config import (
     DEFAULT_STUDY_CONTROLLER_PASSWORD,
@@ -27,15 +30,50 @@ from test.e2e.lib.config import (
     E2EConfig,
 )
 
+logger = logging.getLogger("xmc_e2e_runner")
+
 XMC_NAMESPACE = "xmc"
+XMC_HELM_RELEASE_NAME = "xmc"
 PROFILE_RELEASE_NAME = "xmc-profile"
 CLICKHOUSE_IMAGE = "clickhouse/clickhouse-server:24.3-alpine"
 CLICKHOUSE_SECRET_NAME = "clickhouse-secret"
 CLICKHOUSE_SECRET_PASSWORD_KEY = "clickhouse-password"
 CLICKHOUSE_PASSWORD = "xmc-clickhouse-e2e-pass"
 CLICKHOUSE_SERVICE_HOST = "clickhouse.xmc.svc.cluster.local"
+CLICKHOUSE_SCHEMA_REL = os.path.join("deploy", "clickhouse", "schema.sql")
+CLICKHOUSE_SCHEMA_TIMEOUT_SECONDS = 120.0
 STUDY_CONTROLLER_OIDC_SECRET = "study-controller-oidc"
 VIZIER_MANIFEST_REL = os.path.join("test", "e2e", "testdata", "vizier", "vizier.yaml")
+
+
+def render_clickhouse_secret(
+    password: str = CLICKHOUSE_PASSWORD,
+    namespace: str = XMC_NAMESPACE,
+    helm_release_name: str = XMC_HELM_RELEASE_NAME,
+) -> str:
+    """Renders the ``clickhouse-secret`` YAML with Helm-compatible ownership metadata.
+
+    Matches ``deploy/helm/templates/metrics/clickhouse-secret.yaml`` so applying it
+    before or after ``HelmDeployer`` (with ``dashboard-service`` enabled) is idempotent
+    and avoids Helm release ownership conflicts.
+    """
+    labels = json.dumps({"app": "clickhouse", "app.kubernetes.io/managed-by": "Helm"})
+    annotations = json.dumps(
+        {
+            "meta.helm.sh/release-name": helm_release_name,
+            "meta.helm.sh/release-namespace": namespace,
+        }
+    )
+    return (
+        f"apiVersion: v1\nkind: Secret\n"
+        f"metadata:\n"
+        f"  name: {CLICKHOUSE_SECRET_NAME}\n"
+        f"  namespace: {namespace}\n"
+        f"  labels: {labels}\n"
+        f"  annotations: {annotations}\n"
+        f"type: Opaque\n"
+        f"stringData: {json.dumps({CLICKHOUSE_SECRET_PASSWORD_KEY: password})}\n"
+    )
 
 
 def render_clickhouse_manifest(
@@ -46,10 +84,9 @@ def render_clickhouse_manifest(
     ports = "[{name: http, containerPort: 8123}, {name: tcp, containerPort: 9000}]"
     svc = "[{name: http, port: 8123, targetPort: 8123}, {name: tcp, port: 9000, targetPort: 9000}]"
     probe = "{httpGet: {path: /ping, port: 8123}, initialDelaySeconds: 1, periodSeconds: 2}"
+    secret = render_clickhouse_secret(password=password, namespace=namespace)
     return (
-        f"apiVersion: v1\nkind: Secret\n"
-        f"metadata: {{name: {CLICKHOUSE_SECRET_NAME}, namespace: {namespace}}}\n"
-        f"type: Opaque\nstringData: {json.dumps({CLICKHOUSE_SECRET_PASSWORD_KEY: password})}\n---\n"
+        f"{secret}---\n"
         f"apiVersion: apps/v1\nkind: Deployment\n"
         f"metadata: {{name: clickhouse, namespace: {namespace}, labels: {{app: clickhouse}}}}\n"
         f"spec:\n  replicas: 1\n  selector: {{matchLabels: {{app: clickhouse}}}}\n"
@@ -116,6 +153,57 @@ class HpoDeployer:
         self._kubectl("apply", "-f", path)
         self._kubectl("rollout", "status", "deployment/clickhouse", "--timeout=180s")
 
+    def apply_clickhouse_schema(self, password: str = CLICKHOUSE_PASSWORD) -> None:
+        """Applies ``deploy/clickhouse/schema.sql`` directly into the in-KinD ClickHouse pod.
+
+        Pipes the canonical DDL via ``kubectl exec -i`` into ``clickhouse-client --multiquery``
+        so the ``xmc_metrics`` table exists without deploying Redpanda or ``ingestion-gateway``.
+
+        Args:
+            password: ClickHouse password matching ``clickhouse-secret``.
+
+        Raises:
+            FileNotFoundError: If ``deploy/clickhouse/schema.sql`` does not exist.
+            ValueError: If the schema file is empty or whitespace-only.
+            RuntimeError: If ``kubectl exec`` / ``clickhouse-client`` exits non-zero.
+        """
+        schema_path = os.path.join(self.cfg.workspace_root, CLICKHOUSE_SCHEMA_REL)
+        with open(schema_path, encoding="utf-8") as handle:
+            schema_sql = handle.read()
+        if not schema_sql.strip():
+            raise ValueError(f"ClickHouse schema file is empty: {schema_path}")
+        cancellation.CONTROLLER.raise_if_halted()
+        cmd = [
+            "kubectl",
+            "--context",
+            self.cfg.kube_context,
+            "-n",
+            XMC_NAMESPACE,
+            "exec",
+            "deploy/clickhouse",
+            "-i",
+            "--",
+            "clickhouse-client",
+            "--password",
+            password,
+            "--multiquery",
+        ]
+        logger.info("Applying ClickHouse schema from %s into deploy/clickhouse", schema_path)
+        result = subprocess.run(
+            cmd,
+            input=schema_sql,
+            capture_output=True,
+            text=True,
+            timeout=CLICKHOUSE_SCHEMA_TIMEOUT_SECONDS,
+            check=False,
+        )
+        if result.returncode != 0:
+            details = (result.stderr or result.stdout or "").strip()
+            raise RuntimeError(
+                f"Failed to apply ClickHouse schema from {schema_path} "
+                f"(exit {result.returncode}): {details or 'no output captured'}"
+            )
+
     def deploy_vizier_fixture(self) -> None:
         """Deploys the dev-only Vizier fixture in namespace ``xmc`` and waits for rollout."""
         self._kubectl("apply", "-f", os.path.join(self.cfg.workspace_root, VIZIER_MANIFEST_REL))
@@ -137,8 +225,15 @@ class HpoDeployer:
         run_cmd([*cmd, "--kube-context", self.cfg.kube_context, "-n", XMC_NAMESPACE, "-f", vals])
 
     def deploy(self) -> None:
-        """Provisions ClickHouse, Vizier, the controller OIDC Secret, and ``stable-2026b``."""
+        """Provisions ClickHouse, Vizier, the controller OIDC Secret, and ``stable-2026b``.
+
+        In ``--hpo-chart`` mode (``self.cfg.hpo_chart``), also applies
+        ``deploy/clickhouse/schema.sql`` after ClickHouse is ready so ``xmc_metrics`` exists
+        without deploying Redpanda or ``ingestion-gateway``.
+        """
         self.deploy_clickhouse()
+        if self.cfg.hpo_chart:
+            self.apply_clickhouse_schema()
         self.deploy_vizier_fixture()
         self.create_study_controller_oidc_secret()
         self.install_profile()
