@@ -60,6 +60,7 @@ import { EditExperimentFormData } from 'app/side_panel/contents/edit_experiment_
 import { SidePanelService } from 'app/side_panel/side_panel_service';
 
 import { ParallelCoordinatesDashboard } from './parallel_coordinates_dashboard/parallel_coordinates_dashboard';
+import { StudyAlgorithmScorecard } from './study_scorecards/study_algorithm_scorecard';
 import { StudyBudgetScorecard } from './study_scorecards/study_budget_scorecard';
 import { StudyConfigSummary } from './study_scorecards/study_config_summary';
 import { WorkUnitsTable } from './work_units_table/work_units_table';
@@ -102,6 +103,7 @@ const STUDY_STOP_COPY: StopOperationCopy = {
     MatDividerModule,
     LoadingBar,
     ParallelCoordinatesDashboard,
+    StudyAlgorithmScorecard,
     StudyBudgetScorecard,
     StudyConfigSummary,
     WorkUnitsTable,
