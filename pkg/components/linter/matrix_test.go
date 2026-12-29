@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//revive:disable:file-length-limit -- component linter compatibility matrix tests; to be split by check category
+//revive:disable:file-length-limit -- component linter compatibility matrix tests; TODO: split by check category
 
 package linter_test
 

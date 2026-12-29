@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//revive:disable:file-length-limit -- Component Management Service RPC test suite; to be split by RPC
+//revive:disable:file-length-limit -- Component Management Service RPC test suite; TODO: split by RPC
 
 package cms
 

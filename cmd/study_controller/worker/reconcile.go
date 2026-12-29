@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//revive:disable:file-length-limit -- study worker reconciliation loop; to be split by phase
+//revive:disable:file-length-limit -- study worker reconciliation loop; TODO: split by phase
 
 package worker
 

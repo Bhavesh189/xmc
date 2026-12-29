@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//revive:disable:file-length-limit -- state transition table-driven test matrix; to be split by state machine
+//revive:disable:file-length-limit -- state transition table-driven test matrix; TODO: split by state machine
 
 package state
 

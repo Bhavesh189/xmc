@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//revive:disable:file-length-limit -- Helm chart renderer test matrix; to be split by template scenario
+//revive:disable:file-length-limit -- Helm chart renderer test matrix; TODO: split by template scenario
 
 package linter_test
 

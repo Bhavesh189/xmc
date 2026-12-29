@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//revive:disable:file-length-limit -- base filter AST/SQL visitor implementation; to be split by expression type
+//revive:disable:file-length-limit -- base filter AST/SQL visitor implementation; TODO: split by expression type
 
 package queryfilterbase
 

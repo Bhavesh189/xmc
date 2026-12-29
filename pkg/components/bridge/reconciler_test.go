@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//revive:disable:file-length-limit -- GitOps bridge reconciler test suite; to be split by reconciliation phase
+//revive:disable:file-length-limit -- GitOps bridge reconciler test suite; TODO: split by reconciliation phase
 
 package bridge
 

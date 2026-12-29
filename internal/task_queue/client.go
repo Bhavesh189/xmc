@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//revive:disable:file-length-limit -- Cloud Tasks client and payload builders; to be split by responsibility
+//revive:disable:file-length-limit -- Cloud Tasks client and payload builders; TODO: split by responsibility
 
 // Package client provides a client for enqueuing tasks to Cloud Tasks. These tasks are used to
 // actuate WorkUnits on the Kubernetes Actuator.

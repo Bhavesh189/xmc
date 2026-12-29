@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//revive:disable:file-length-limit -- RPC request validators across resources; to be split by resource
+//revive:disable:file-length-limit -- RPC request validators across resources; TODO: split by resource
 
 // Package validator provides request validation for the XManager Cloud services.
 package validator

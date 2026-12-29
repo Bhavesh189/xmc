@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//revive:disable:file-length-limit -- Postgres experiment repository integration tests; to be split by operation
+//revive:disable:file-length-limit -- Postgres experiment repository integration tests; TODO: split by operation
 
 package experiment
 

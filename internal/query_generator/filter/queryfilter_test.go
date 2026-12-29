@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//revive:disable:file-length-limit -- filter expression test matrix; to be split by operator group
+//revive:disable:file-length-limit -- filter expression test matrix; TODO: split by operator group
 
 package queryfilter
 

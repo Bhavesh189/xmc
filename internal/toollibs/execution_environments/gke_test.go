@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//revive:disable:file-length-limit -- GKE execution environment builder tests; to be split by resource type
+//revive:disable:file-length-limit -- GKE execution environment builder tests; TODO: split by resource type
 
 package executionenvironments
 
