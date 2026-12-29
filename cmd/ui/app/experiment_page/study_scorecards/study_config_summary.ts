@@ -16,7 +16,7 @@ import { ChangeDetectionStrategy, Component, computed, input } from '@angular/co
 
 import { StudyConfig, StudyMetricSpec } from 'app/protos/experiment_state_server';
 
-const NOT_SPECIFIED = 'Not specified';
+export const NOT_SPECIFIED = 'Not specified';
 
 const GOAL_LABELS: Readonly<Record<string, string>> = {
   MAXIMIZE: 'Maximize',
@@ -57,7 +57,7 @@ function formatGoal(metric: StudyMetricSpec | null | undefined): string | null {
   return GOAL_LABELS[trimmed] ?? trimmed;
 }
 
-function formatAlgorithm(raw: unknown): string | null {
+export function formatAlgorithm(raw: unknown): string | null {
   if (typeof raw !== 'string') {
     return null;
   }
@@ -68,7 +68,7 @@ function formatAlgorithm(raw: unknown): string | null {
   return ALGORITHM_LABELS[trimmed] ?? trimmed;
 }
 
-function formatPositiveLimit(raw: unknown): string | null {
+export function formatPositiveLimit(raw: unknown): string | null {
   if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw <= 0) {
     return null;
   }
