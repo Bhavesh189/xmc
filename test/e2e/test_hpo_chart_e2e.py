@@ -20,6 +20,7 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import datetime
+import http.client
 import json
 import logging
 import math
@@ -492,20 +493,20 @@ def paused_study_controller(ctx: str, timeout_seconds: float = 90.0) -> Iterator
     """Scales ``xmc-study-controller`` to 0 for deterministic seeding and restores it on exit."""
     deploy = STUDY_CONTROLLER_DEPLOYMENT
     replicas = deployment_desired_replicas(_kubectl_get_json(ctx, "deployment", deploy), default=1)
-    logger.info("Scaling deployment/%s from %d to 0.", deploy, replicas)
-    _kubectl(ctx, "scale", f"deployment/{deploy}", "--replicas=0")
-    poll_until(
-        lambda: (
-            True
-            if is_deployment_scaled_to_zero(_kubectl_get_json(ctx, "deployment", deploy))
-            else None
-        ),
-        f"deployment/{deploy} scale to 0",
-        timeout_seconds,
-        2.0,
-    )
     body_failed = False
     try:
+        logger.info("Scaling deployment/%s from %d to 0.", deploy, replicas)
+        _kubectl(ctx, "scale", f"deployment/{deploy}", "--replicas=0")
+        poll_until(
+            lambda: (
+                True
+                if is_deployment_scaled_to_zero(_kubectl_get_json(ctx, "deployment", deploy))
+                else None
+            ),
+            f"deployment/{deploy} scale to 0",
+            timeout_seconds,
+            2.0,
+        )
         yield
     except BaseException:
         body_failed = True
@@ -547,7 +548,7 @@ def wait_for_auto_provisioned_chart(
     def _probe() -> bool | None:
         try:
             code, payload = _http_get_json(list_url, bearer_token=admin_token)
-        except urllib.error.URLError as exc:
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError) as exc:
             raise TransientProbeError(f"Connection error polling {list_url}: {exc}") from exc
         if code >= 500:
             raise TransientProbeError(f"HTTP {code} polling {list_url}: {payload!r}")

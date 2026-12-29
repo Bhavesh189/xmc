@@ -18,11 +18,13 @@ from __future__ import annotations
 
 import copy
 import datetime
+import http.client
 import json
 import math
 import subprocess
 import types
 import unittest
+import urllib.error
 from typing import Any
 from unittest.mock import patch
 
@@ -273,7 +275,10 @@ class TestMockedClusterOperations(unittest.TestCase):
             )
 
     def test_wait_for_auto_provisioned_chart_retries_until_present(self) -> None:
-        responses = [
+        responses: list[Any] = [
+            urllib.error.URLError("refused"),
+            http.client.RemoteDisconnected("reset"),
+            TimeoutError("read timed out"),
             (503, "starting"),
             (200, {"charts": []}),
             (200, {"charts": [{"name": "experiments/42/charts/study-42-parallel-coordinates"}]}),
@@ -283,7 +288,7 @@ class TestMockedClusterOperations(unittest.TestCase):
             patch("test.e2e.lib.polling.time.sleep", return_value=None),
         ):
             chart_e2e.wait_for_auto_provisioned_chart("http://localhost:8080", 42, "tok", 10.0)
-        self.assertEqual(mock_get.call_count, 3)
+        self.assertEqual(mock_get.call_count, 6)
 
     def test_assert_study_running(self) -> None:
         def _exp(exp_type: int = 2, launch: int = 1, active: int = 1) -> types.SimpleNamespace:
@@ -333,6 +338,21 @@ class TestMockedClusterOperations(unittest.TestCase):
                 raise RuntimeError("boom")
         self.assertIn("--replicas=2", mock_k2.call_args_list[3].args)
         self.assertFalse(mock_k2.call_args_list[3].kwargs["check"])
+
+        scale_fail_effects = [
+            subprocess.CompletedProcess(["kubectl"], 0, initial, ""),
+            ok,
+            ok,
+        ]
+        with (
+            patch.object(chart_e2e, "_kubectl", side_effect=scale_fail_effects) as mock_k3,
+            patch.object(chart_e2e, "poll_until", side_effect=TimeoutError("scale poll failed")),
+            self.assertRaisesRegex(TimeoutError, "scale poll failed"),
+        ):
+            with chart_e2e.paused_study_controller("kind-xmc-e2e"):
+                raise AssertionError("body should not run")
+        self.assertIn("--replicas=2", mock_k3.call_args_list[2].args)
+        self.assertFalse(mock_k3.call_args_list[2].kwargs["check"])
 
     def test_seed_clickhouse_metrics_pipes_sql_to_clickhouse_pod(self) -> None:
         rows = chart_e2e.build_seeded_metric_rows(42, _WIDS)
