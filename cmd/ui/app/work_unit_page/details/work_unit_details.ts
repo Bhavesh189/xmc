@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 import { CommonModule } from '@angular/common';
-import { ChangeDetectionStrategy, Component, input } from '@angular/core';
+import { ChangeDetectionStrategy, Component, computed, input } from '@angular/core';
 import { MatCardModule } from '@angular/material/card';
 import { MatChipsModule } from '@angular/material/chips';
 import { MatDividerModule } from '@angular/material/divider';
@@ -41,4 +41,12 @@ import { type WorkUnit } from 'app/protos/experiment_state_server';
 })
 export class WorkUnitDetails {
   readonly workUnit = input.required<WorkUnit>();
+
+  protected readonly completeTime = computed<string | null>(() => {
+    const raw = this.workUnit().currentWorkUnitExecution?.completeTime;
+    if (typeof raw !== 'string' || !raw) {
+      return null;
+    }
+    return new Date(raw).getTime() > 0 ? raw : null;
+  });
 }
