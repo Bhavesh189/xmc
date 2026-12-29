@@ -41,7 +41,7 @@ const (
 	DefaultInterval = 15 * time.Second
 	// DefaultStaleThreshold is the minimum age of COALESCE(LastReconcileTime, CreateTime)
 	// strictly exceeded before a study is considered stale.
-	DefaultStaleThreshold = 30 * time.Second
+	DefaultStaleThreshold = 5 * time.Minute
 	// DefaultPageSize is the number of stale study XIDs fetched per storage page.
 	DefaultPageSize = 100
 	// defaultBatchTimeout bounds one storage page fetch and its Redis lock/enqueue operations.

@@ -328,3 +328,145 @@ func TestHandleTask_CancelledInvalidStudyRetriesWithoutLeakingPayload(t *testing
 		}
 	}
 }
+
+func TestHandleTask_ScheduledRetryAcknowledgesInsteadOfRequeuing(t *testing.T) {
+	vizierErr := errors.New("vizier unavailable")
+	releaseErr := errors.New("redis release reset")
+	schedErr := errors.New("redis schedule unavailable")
+
+	tests := []struct {
+		name             string
+		nextTick         time.Duration
+		recErr           error
+		releaseErr       error
+		schedErr         error
+		reconcileTimeout time.Duration
+		blockUntilDone   bool
+		cancelParent     bool
+		wantSuccess      bool
+		wantRetry        bool
+		wantErrs         []error
+		wantDelay        time.Duration
+	}{
+		{
+			name:        "reconcile error with scheduled tick acknowledges and counts retry_error",
+			nextTick:    10 * time.Second,
+			recErr:      vizierErr,
+			wantSuccess: true,
+			wantErrs:    []error{vizierErr},
+			wantDelay:   10 * time.Second,
+		},
+		{
+			name:             "reconcile timeout with live parent ctx acknowledges and counts retry_error",
+			nextTick:         10 * time.Second,
+			reconcileTimeout: 15 * time.Millisecond,
+			blockUntilDone:   true,
+			wantSuccess:      true,
+			wantErrs:         []error{context.DeadlineExceeded},
+			wantDelay:        10 * time.Second,
+		},
+		{
+			name:        "reconcile error with lease release error and postpone acknowledges",
+			nextTick:    10 * time.Second,
+			recErr:      vizierErr,
+			releaseErr:  releaseErr,
+			wantSuccess: true,
+			wantErrs:    []error{vizierErr},
+			wantDelay:   releaseFailureTickDelay,
+		},
+		{
+			name:      "reconcile error with scheduling failure requeues",
+			nextTick:  10 * time.Second,
+			recErr:    vizierErr,
+			schedErr:  schedErr,
+			wantRetry: true,
+			wantErrs:  []error{vizierErr, schedErr},
+		},
+		{
+			name:       "reconcile error with postpone failure requeues",
+			nextTick:   10 * time.Second,
+			recErr:     vizierErr,
+			releaseErr: releaseErr,
+			schedErr:   schedErr,
+			wantRetry:  true,
+			wantErrs:   []error{vizierErr, schedErr},
+		},
+		{
+			name:      "reconcile success with scheduling failure requeues",
+			nextTick:  10 * time.Second,
+			schedErr:  schedErr,
+			wantRetry: true,
+			wantErrs:  []error{schedErr},
+		},
+		{
+			name:           "parent shutdown requeues even when detached scheduling succeeds",
+			nextTick:       10 * time.Second,
+			blockUntilDone: true,
+			cancelParent:   true,
+			wantRetry:      true,
+			wantErrs:       []error{context.Canceled},
+			wantDelay:      10 * time.Second,
+		},
+		{
+			name:      "reconcile error with zero nextTick requeues",
+			nextTick:  0,
+			recErr:    vizierErr,
+			wantRetry: true,
+			wantErrs:  []error{vizierErr},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			parentCtx, cancelParent := context.WithCancel(context.Background())
+			defer cancelParent()
+			started := make(chan struct{})
+			if tc.cancelParent {
+				go func() { <-started; cancelParent() }()
+			}
+			sched := redisclient.NewFakeClient()
+			sched.AddDelayedMessageError = tc.schedErr
+			lease := &fakeLease{releaseFn: func(context.Context) error { return tc.releaseErr }}
+			h, err := NewHandler(HandlerParams{
+				Locker:           &fakeLocker{lease: lease},
+				Scheduler:        sched,
+				ReconcileTimeout: tc.reconcileTimeout,
+				Reconcile: func(ctx context.Context, _ int64) (time.Duration, error) {
+					if tc.blockUntilDone {
+						close(started)
+						<-ctx.Done()
+						return tc.nextTick, ctx.Err()
+					}
+					return tc.nextTick, tc.recErr
+				},
+			})
+			if err != nil {
+				t.Fatalf("NewHandler() error = %v", err)
+			}
+
+			var logs bytes.Buffer
+			before := snapshotOutcomes()
+			got := h.HandleTask(logging.WithLogger(parentCtx, slog.New(slog.NewTextHandler(&logs, nil))), "worker-1", `{"experiment":"experiments/123"}`)
+
+			if got.WasRunSuccessful != tc.wantSuccess || got.ShouldBeRetried != tc.wantRetry {
+				t.Errorf("HandleTask() = %+v, want success=%v retry=%v", got, tc.wantSuccess, tc.wantRetry)
+			}
+			for _, wantErr := range tc.wantErrs {
+				if !errors.Is(got.Error, wantErr) {
+					t.Errorf("HandleTask() error = %v, want errors.Is(%v)", got.Error, wantErr)
+				}
+			}
+			if diff := cmp.Diff(map[string]float64{outcomeRetryError: 1}, diffOutcomes(before)); diff != "" {
+				t.Errorf("metric deltas mismatch (-want +got):\n%s", diff)
+			}
+			if !strings.Contains(logs.String(), "Failed to process study reconcile tick") {
+				t.Errorf("logs = %q, want warning about failed reconcile tick", logs.String())
+			}
+			if tc.wantDelay > 0 {
+				if stored, ok := sched.DelayedMessages["123"]; !ok || stored.Delay != tc.wantDelay {
+					t.Errorf("DelayedMessages[123] = (%+v, ok=%v), want delay %v", stored, ok, tc.wantDelay)
+				}
+			}
+		})
+	}
+}

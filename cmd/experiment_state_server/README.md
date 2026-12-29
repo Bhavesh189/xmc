@@ -12,7 +12,7 @@ The **Experiment State Server (ESS)** is the central control plane service in XM
 - **Hyperparameter Optimization Studies**: Validates and persists `STUDY` experiments with their study definition, and pins the components a study requires (see [STUDY Experiments](#study-experiments)).
 - **Paused Task Resumption (`resumption/`)**: When `XMC_PAUSE_SCHEDULING_ENABLED` is enabled, runs a background consumer on `xmc-scheduling-resume-stream` (`ess-group`) that claims resumption triggers from the Health Service, fences concurrent workers via `PauseSchedulingState.ResumptionWorkerId`, filters obsolete/terminal tasks, and replays buffered `PausedTasks` back to `xmc-tasks-stream` with backlog throttling.
 - **Expired Row Sweeping (`retentionsweep/`)**: Every replica calls `storage.ExpiredRowStore.DeleteExpiredRows` at startup and then every 12 hours to delete expired status messages, status history, processed paused tasks, and CLI login codes. On PostgreSQL an advisory lock lets only one replica sweep at a time; on Cloud Spanner the call is a no-op because `ROW DELETION POLICY` deletes these rows (see [Expired Rows](../../internal/storage/README.md#expired-rows-expiredrowstore)).
-- **Study Liveness Sweeping (`studysweep/`)**: Every replica runs a periodic background sweeper (default every `15s`) that queries `ListStaleStudies` for `STUDY` experiments that are `ACTIVE` or have `study_finalization_pending = true` with `COALESCE(LastReconcileTime, CreateTime) < now - 30s`, skips studies whose `xmc:study-reconcile-lock:{xid}` Redis lease is held, and enqueues a deduplicated `delay == 0` recovery tick onto the Study Controller's delayed reconcile queue (see [Study Liveness Sweeper](#study-liveness-sweeper)).
+- **Study Liveness Sweeping (`studysweep/`)**: Every replica runs a periodic background sweeper (default every `15s`) that queries `ListStaleStudies` for `STUDY` experiments that are `ACTIVE` or have `study_finalization_pending = true` with `COALESCE(LastReconcileTime, CreateTime) < now - 5m`, skips studies whose `xmc:study-reconcile-lock:{xid}` Redis lease is held, and enqueues a deduplicated `delay == 0` recovery tick onto the Study Controller's delayed reconcile queue (see [Study Liveness Sweeper](#study-liveness-sweeper)).
 - **Authentication & Authorization**: Integrates OAuth2/OIDC token verification and Google Cloud IAM validation (`auth_dev.go` / `auth_prod.go`).
 
 ---
@@ -150,7 +150,7 @@ naming it to the `xmc-study-reconcile-stream` Redis stream (on `-redis_addr`), w
 [Study Controller](../../cmd/study_controller) consumes; the tick is delivered at least once. The
 publish is bounded at 2s and survives a client cancelling the RPC. A failed publish does not fail
 the RPC: ESS logs it and increments the `xmc_ess_study_reconcile_enqueue_failures_total` counter,
-and the study stays created until the ESS `studysweep` liveness sweeper (`15s` interval / `30s`
+and the study stays created until the ESS `studysweep` liveness sweeper (`15s` interval / `5m`
 stale threshold) recovers it (see [Study Liveness Sweeper](#study-liveness-sweeper) and
 [Create Experiment](../../docs/flows/experiment_lifecycle.md#1-create-experiment)).
 
@@ -290,12 +290,13 @@ wired in [`server/prod.go`](server/prod.go) reusing `studyReconcilePublisher.Cli
 publisher is `nil`):
 
 - **Stale-study query**: Every `15s`, queries `ExperimentStore.ListStaleStudies` with
-  `cutoff = now - 30s` (strict `<`), matching `STUDY` experiments where
+  `cutoff = now - 5m` (strict `<`), matching `STUDY` experiments where
   `active_state = ACTIVE OR study_finalization_pending = true` and
   `COALESCE(LastReconcileTime, CreateTime) < cutoff` in deterministic keyset-paginated batches.
 - **Lock-aware skip**: Checks `EXISTS xmc:study-reconcile-lock:{xid}` before enqueueing; if held,
-  records `locked` and skips enqueue so `30s–60s` slow reconciles do not trigger noisy `contended`
-  ticks, while pod crashes recover on the first sweep after the `70s` lease expires.
+  records `locked` and skips enqueue so in-flight reconciles do not trigger noisy `contended`
+  ticks, while pod crashes recover on the first sweep after the `70s` lease expires (once past the
+  stale threshold).
 - **Deduplicated delayed enqueue**: Enqueues `StudyReconcilePayload{Experiment: "experiments/{xid}"}`
   via `DelayedPublisherClient.AddDelayedMessage(..., 0, strconv.FormatInt(xid, 10))`. First-wins
   deduplication on `dedup:{xid}` preserves in-flight `75s` `PostponeDelayedMessage` retries and
