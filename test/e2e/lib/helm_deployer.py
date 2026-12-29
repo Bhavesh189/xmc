@@ -32,6 +32,7 @@ from test.e2e.lib.config import (
     E2EConfig,
 )
 from test.e2e.lib.controller_installer import ControllerInstaller
+from test.e2e.lib.hpo_deployer import CLICKHOUSE_SECRET_NAME
 
 logger = logging.getLogger("xmc_e2e_runner")
 
@@ -278,9 +279,16 @@ xidService:
     minReplicas: 1
     maxReplicas: 1"""
 
+    def _metrics_values_block(self) -> str:
+        """Returns the Helm metrics values block when HPO ClickHouse manages clickhouse-secret."""
+        if not self.cfg.hpo_enabled:
+            return ""
+        return f'\nmetrics:\n  clickhouse:\n    existingSecret: "{CLICKHOUSE_SECRET_NAME}"\n'
+
     def _generate_values_file(self) -> None:
         """Generates dynamic Helm values connecting to local Dex and the selected DB backend."""
         database_values = self._database_values_block()
+        metrics_values = self._metrics_values_block()
         values_content = f"""
 projectId: "{self.cfg.project_id}"
 environment: "dev"
@@ -319,7 +327,7 @@ healthServiceDeployment:
 
 dashboardServiceDeployment:
   enabled: true
-
+{metrics_values}
 rodDeployment:
   enabled: true
 
