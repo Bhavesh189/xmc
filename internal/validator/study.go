@@ -38,7 +38,7 @@ const (
 var (
 	// supportedStudyAlgorithms lists the search algorithms that studies may use, named as in the
 	// OSS Vizier StudySpec.
-	supportedStudyAlgorithms = []string{"RANDOM_SEARCH", "QUASI_RANDOM_SEARCH", "GRID_SEARCH"}
+	supportedStudyAlgorithms = []string{"DEFAULT", "RANDOM_SEARCH", "QUASI_RANDOM_SEARCH", "GRID_SEARCH"}
 	// studyParameterIDRegex matches parameter IDs that are safe to pass to trials as command-line
 	// flag names.
 	studyParameterIDRegex = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_.-]*$`)

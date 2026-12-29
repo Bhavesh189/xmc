@@ -21,7 +21,7 @@ import supported_algorithms
 
 class UnsupportedAlgorithmErrorTest(unittest.TestCase):
     def test_accepts_supported_algorithms(self):
-        for algorithm in ("RANDOM_SEARCH", "QUASI_RANDOM_SEARCH", "GRID_SEARCH"):
+        for algorithm in ("DEFAULT", "RANDOM_SEARCH", "QUASI_RANDOM_SEARCH", "GRID_SEARCH"):
             with self.subTest(algorithm=algorithm):
                 self.assertIsNone(supported_algorithms.unsupported_algorithm_error(algorithm))
 
@@ -29,9 +29,9 @@ class UnsupportedAlgorithmErrorTest(unittest.TestCase):
         for algorithm in (
             "",
             "ALGORITHM_UNSPECIFIED",
-            "DEFAULT",
             "GP_UCB_PE",
             "GAUSSIAN_PROCESS_BANDIT",
+            "default",
             "random_search",
             " RANDOM_SEARCH",
         ):
@@ -46,7 +46,7 @@ class UnsupportedAlgorithmErrorTest(unittest.TestCase):
         self.assertEqual(
             error,
             "algorithm 'ALGORITHM_UNSPECIFIED' is not supported by this Vizier fixture; "
-            "use one of RANDOM_SEARCH, QUASI_RANDOM_SEARCH, GRID_SEARCH",
+            "use one of DEFAULT, RANDOM_SEARCH, QUASI_RANDOM_SEARCH, GRID_SEARCH",
         )
 
 

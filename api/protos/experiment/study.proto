@@ -40,8 +40,9 @@ message StudyConfig {
   // stored and a WARNING status message is recorded.
   int32 max_trial_budget = 3 [(google.api.field_behavior) = REQUIRED];
   // The search algorithm, named as in the OSS Vizier StudySpec. Supported
-  // values: "RANDOM_SEARCH", "QUASI_RANDOM_SEARCH" and "GRID_SEARCH". The
-  // DEFAULT algorithm is not supported yet.
+  // values: "DEFAULT" (Bayesian search), "RANDOM_SEARCH",
+  // "QUASI_RANDOM_SEARCH" and "GRID_SEARCH". "GAUSSIAN_PROCESS_BANDIT",
+  // "ALGORITHM_UNSPECIFIED" and empty string are rejected.
   string algorithm = 4 [(google.api.field_behavior) = REQUIRED];
 
   // Field 5 is reserved for a future automated stopping configuration.

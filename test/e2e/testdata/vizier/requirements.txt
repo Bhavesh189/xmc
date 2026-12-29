@@ -11,3 +11,7 @@ jaxlib==0.4.38
 flax==0.10.2
 chex==0.1.88
 equinox==0.11.7
+# Needed by OSS Vizier's DEFAULT (Gaussian-process bandit) designer.
+tensorflow-probability==0.25.0
+jaxopt==0.8.5
+typeguard==2.13.3
