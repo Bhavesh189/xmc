@@ -174,6 +174,9 @@ export class ExperimentPageHarness extends ComponentHarness {
     const tabs = await tabGroup.getTabs();
     return Promise.all(tabs.map((tab) => tab.getLabel()));
   }
+  getSelectedTabLabel = async (): Promise<string> =>
+    (await (await this._tabGroup()).getSelectedTab()).getLabel();
+  selectTab = async (label: string): Promise<void> => (await this._tabGroup()).selectTab({ label });
 
   async hasStatusHistoryTab(): Promise<boolean> {
     const tabGroup = await this._tabGroup();

@@ -12,7 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 import { CommonModule } from '@angular/common';
-import { ChangeDetectionStrategy, Component, DestroyRef, inject, viewChild } from '@angular/core';
+import {
+  ChangeDetectionStrategy,
+  Component,
+  DestroyRef,
+  inject,
+  signal,
+  viewChild,
+} from '@angular/core';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { MatButtonModule } from '@angular/material/button';
 import { MatCardModule } from '@angular/material/card';
@@ -21,7 +28,7 @@ import { MatDividerModule } from '@angular/material/divider';
 import { MatIconModule } from '@angular/material/icon';
 import { MatTabsModule } from '@angular/material/tabs';
 import { MatTooltipModule } from '@angular/material/tooltip';
-import { ActivatedRoute } from '@angular/router';
+import { ActivatedRoute, Router } from '@angular/router';
 import { BehaviorSubject, defer, EMPTY, Observable } from 'rxjs';
 import {
   catchError,
@@ -87,6 +94,8 @@ const STUDY_STOP_COPY: StopOperationCopy = {
   successMessage: 'Stopping current trials.',
 };
 
+const EXPERIMENT_TABS = ['work-units', 'artifacts', 'status-history'] as const;
+
 /**
  * Display details for a single experiment.
  */
@@ -134,7 +143,10 @@ export class ExperimentPage {
   protected isEditing$ = new BehaviorSubject<boolean>(false);
   protected isStopping$ = new BehaviorSubject<boolean>(false);
   protected isRestarting$ = new BehaviorSubject<boolean>(false);
+  protected readonly selectedTabIndex = signal<number>(0);
 
+  private readonly route = inject(ActivatedRoute);
+  private readonly router = inject(Router);
   private readonly experimentService = inject(ExperimentService);
   private readonly workUnitsService = inject(WorkUnitsService);
   private readonly snackbarService = inject(SnackbarService);
@@ -147,14 +159,18 @@ export class ExperimentPage {
   private readonly destroyRef = inject(DestroyRef);
 
   constructor() {
-    const route = inject(ActivatedRoute);
-
-    this.xid$ = route.paramMap.pipe(
+    this.xid$ = this.route.paramMap.pipe(
       map((params) => params.get('xid')!),
       distinctUntilChanged(),
     );
     this.experiment$ = this.initExperimentStream();
     this.urls$ = this.initUrlsStream();
+
+    this.route.queryParamMap?.pipe(takeUntilDestroyed(this.destroyRef)).subscribe((params) => {
+      const tab = params.get('tab');
+      const idx = tab ? EXPERIMENT_TABS.indexOf(tab as (typeof EXPERIMENT_TABS)[number]) : 0;
+      if (idx >= 0) this.selectedTabIndex.set(idx);
+    });
 
     this.reloader.reloader$.pipe(takeUntilDestroyed(this.destroyRef)).subscribe(() => {
       this.refresh();
@@ -162,6 +178,20 @@ export class ExperimentPage {
     this.reloader.start();
     this.destroyRef.onDestroy(() => {
       this.reloader.stop();
+    });
+  }
+
+  protected onTabIndexChange(index: number): void {
+    this.selectedTabIndex.set(index);
+    const tab = EXPERIMENT_TABS[index];
+    if (!tab || !this.route.snapshot || this.route.snapshot.queryParamMap?.get('tab') === tab) {
+      return;
+    }
+    void this.router.navigate([], {
+      relativeTo: this.route,
+      queryParams: { tab },
+      queryParamsHandling: 'merge',
+      replaceUrl: true,
     });
   }
 

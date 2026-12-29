@@ -12,8 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 import { getHarness } from '@angular/cdk/testing/catalyst/async';
+import { TestBed } from '@angular/core/testing';
 import { NoopAnimationsModule } from '@angular/platform-browser/animations';
-import { ActivatedRoute, convertToParamMap, ParamMap, provideRouter } from '@angular/router';
+import {
+  ActivatedRoute,
+  convertToParamMap,
+  ParamMap,
+  provideRouter,
+  Router,
+} from '@angular/router';
 import { BehaviorSubject, NEVER, of, Subject, throwError } from 'rxjs';
 
 import { AutoReloadService } from 'app/common/components/autoreloader/autoreloader_service';
@@ -104,8 +111,13 @@ describe('ExperimentPage Component', () => {
     );
 
     const paramMap = new BehaviorSubject<ParamMap>(convertToParamMap({ xid: '123' }));
+    const queryParamMap = new BehaviorSubject<ParamMap>(convertToParamMap({}));
     const mockActivatedRoute = {
       paramMap: paramMap.asObservable(),
+      queryParamMap: queryParamMap.asObservable(),
+      get snapshot() {
+        return { queryParamMap: queryParamMap.value };
+      },
     };
 
     setupModule({
@@ -141,6 +153,7 @@ describe('ExperimentPage Component', () => {
       sidePanelService,
       mockActivatedRoute,
       paramMap,
+      queryParamMap,
       artifactService,
       dashboardService,
       featureFlagService,
@@ -620,6 +633,23 @@ describe('ExperimentPage Component', () => {
       await getHarness(ExperimentPageHarness);
       expect(state.experimentService.getExperiment).toHaveBeenCalledTimes(3);
       expect(state.experimentService.getExperiment).toHaveBeenLastCalledWith('456');
+    });
+
+    it('syncs tabs bidirectionally with ?tab= query parameter', async () => {
+      bootstrap(ExperimentPage);
+      const navigateSpy = vi.spyOn(TestBed.inject(Router), 'navigate').mockResolvedValue(true);
+      const harness = await getHarness(ExperimentPageHarness);
+
+      state.queryParamMap.next(convertToParamMap({ tab: 'artifacts' }));
+      expect(await harness.getSelectedTabLabel()).toBe('Artifacts');
+      state.queryParamMap.next(convertToParamMap({ tab: 'work-units' }));
+      expect(await harness.getSelectedTabLabel()).toBe('Work Units');
+
+      await harness.selectTab('Artifacts');
+      expect(navigateSpy).toHaveBeenCalledWith(
+        [],
+        expect.objectContaining({ queryParams: { tab: 'artifacts' }, replaceUrl: true }),
+      );
     });
   });
 });

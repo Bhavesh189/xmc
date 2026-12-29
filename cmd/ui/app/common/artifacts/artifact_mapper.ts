@@ -11,10 +11,13 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+import { parseExperimentName } from 'app/common/resource_name_extractor';
 import { Artifact } from 'app/protos/experiment_state_server';
+import { PlotSpec, PlotType } from 'app/service/dashboard_models';
 
 import {
   ArtifactListItem,
+  ChartArtifactPayload,
   ChartTypedArtifact,
   CodeSourceTypedArtifact,
   ManagedXprofTypedArtifact,
@@ -194,4 +197,52 @@ export function groupAndSortArtifacts(
   const sorted = sortArtifactsByPriority(artifacts);
   const artifactsByType = groupArtifactsByType(sorted);
   return buildArtifactListItems(sorted, artifactsByType, phase, groupingThreshold);
+}
+
+export type ChartArtifactStatus = NonNullable<ChartArtifactPayload['status']>;
+const CHART_STATUS_BY_TAG: readonly ChartArtifactStatus[] = [
+  'STATUS_UNSPECIFIED',
+  'PROVISIONING',
+  'SUCCESS',
+  'FAILED',
+];
+const EXPERIMENT_PREFIX_REGEX = /^experiments\/([^/]+)(?:\/|$)/;
+
+/** Normalizes a ChartArtifact status (proto JSON name or enum tag 0..3). */
+export function chartStatusName(status: unknown): ChartArtifactStatus | undefined {
+  if (typeof status === 'number') return CHART_STATUS_BY_TAG[status];
+  return typeof status === 'string' ? (status as ChartArtifactStatus) : undefined;
+}
+
+/** Reports whether a plot spec is a PARALLEL_COORDINATES plot (string or tag 5). */
+export function isParallelCoordinatesPlot(plot: PlotSpec): boolean {
+  return plot.type === PlotType.PARALLEL_COORDINATES || (plot.type as unknown) === 5;
+}
+
+/** Reports whether a ChartArtifact payload declares any PARALLEL_COORDINATES plot. */
+export function hasParallelCoordinatesPlot(payload: ChartArtifactPayload): boolean {
+  return Boolean(payload.chart?.plots?.some(isParallelCoordinatesPlot));
+}
+
+/** Reports whether a ChartTypedArtifact belongs to a study parallel-coordinates chart. */
+export function isStudyParallelCoordinatesArtifact(artifact: ChartTypedArtifact): boolean {
+  return (
+    hasParallelCoordinatesPlot(artifact.payload) ||
+    Boolean(artifact.artifact.tags?.includes('parallel-coordinates')) ||
+    Boolean(artifact.artifact.parent && parseExperimentName(artifact.artifact.parent))
+  );
+}
+
+/** Extracts the parent experiment ID (xid) from a ChartTypedArtifact, or null. */
+export function extractChartExperimentId(artifact: ChartTypedArtifact): string | null {
+  for (const raw of [
+    artifact.artifact.parent,
+    artifact.payload.chart?.name,
+    artifact.artifact.name,
+  ]) {
+    const match = raw?.match(EXPERIMENT_PREFIX_REGEX);
+    if (match) return match[1];
+  }
+  const xid = artifact.payload.chart?.xid;
+  return typeof xid === 'number' && Number.isFinite(xid) && xid > 0 ? String(xid) : null;
 }

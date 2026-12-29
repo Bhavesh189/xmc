@@ -180,4 +180,7 @@ export class ParallelCoordinatesDashboardHarness extends ComponentHarness {
       await this.locatorForAll('[data-testid="trajectory-row"] .work-unit-link')()
     )[rowIndex]?.dispatchEvent('keydown', { key });
   }
+  async clickRefresh(): Promise<void> {
+    await (await this.locatorForOptional('[data-testid="refresh-chart-btn"]')())?.click();
+  }
 }

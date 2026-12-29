@@ -34,11 +34,13 @@ limitations under the License.
     </div>
   } @else if (parallelData(); as data) {
     <div class="study-dashboard-container">
-      <div
-        #chartCanvas
-        class="parallel-chart-canvas"
-        data-testid="parallel-coordinates-canvas"
-      ></div>
+      <div class="parallel-chart-scroll">
+        <div
+          #chartCanvas
+          class="parallel-chart-canvas"
+          data-testid="parallel-coordinates-canvas"
+        ></div>
+      </div>
       @let st = view.view();
       <div class="bar-row">
         <span class="pill" data-testid="trial-count-badge" role="status">
@@ -68,6 +70,17 @@ limitations under the License.
             Clear all filters
           </button>
         }
+        <button
+          type="button"
+          mat-icon-button
+          class="refresh-btn"
+          data-testid="refresh-chart-btn"
+          aria-label="Refresh study trials"
+          [disabled]="isLoading()"
+          (click)="refresh()"
+        >
+          <mat-icon aria-hidden="true">refresh</mat-icon>
+        </button>
       </div>
       <table class="trajectories-table" mat-table [dataSource]="st.page.rows">
         <ng-container matColumnDef="pin">

@@ -84,11 +84,20 @@
 
 .notice-container {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  justify-content: space-between;
+  gap: 12px;
   padding: 16px;
   font-size: 13px;
   color: var(--mat-sys-on-surface-variant, #5f6368);
+
+  .notice-body {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
 
   .notice-icon {
     font-size: 20px;
