@@ -29,11 +29,13 @@ limitations under the License.
       <div class="chip-list" data-testid="search-space-chips">
         @for (param of visibleParameters(); track param.index) {
           <button
+            #tooltip="matTooltip"
             type="button"
             class="param-chip"
             data-testid="search-space-chip"
             [matTooltip]="formatDetails(param)"
             [attr.aria-label]="formatDetails(param)"
+            (click)="tooltip.toggle()"
           >
             <span class="param-name" data-testid="search-space-chip-name">{{ param.name }}</span>
             <span class="param-scale" data-testid="search-space-chip-scale">{{

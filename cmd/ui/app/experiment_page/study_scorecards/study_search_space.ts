@@ -50,10 +50,12 @@ const unknownDomain = (kind: StudyParameterKind): DecodedDomain => ({
   isFixed: false,
 });
 
-function formatValuePreview(items: readonly string[]): string {
-  return items.length <= MAX_PREVIEW_VALUES
-    ? items.join(', ')
-    : `${items.length} values: ${items.slice(0, MAX_PREVIEW_VALUES).join(', ')}, \u2026`;
+function formatValuePreview<T>(values: readonly T[], format: (value: T) => string): string {
+  if (values.length <= MAX_PREVIEW_VALUES) {
+    return values.map(format).join(', ');
+  }
+  const preview = values.slice(0, MAX_PREVIEW_VALUES).map(format).join(', ');
+  return `${values.length} values: ${preview}, \u2026`;
 }
 
 function decodeRange<T extends number | bigint>(
@@ -80,7 +82,7 @@ function decodeList<T>(
   }
   const values = spec['values'];
   if (!values.every(guard)) return unknownDomain(kind);
-  return { kind, domainText: formatValuePreview(values.map(format)), isFixed: values.length === 1 };
+  return { kind, domainText: formatValuePreview(values, format), isFixed: values.length === 1 };
 }
 
 const DOMAIN_DECODERS: ReadonlyArray<
