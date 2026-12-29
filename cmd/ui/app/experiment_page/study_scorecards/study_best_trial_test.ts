@@ -27,16 +27,21 @@ import {
   selectBestObservedTrial,
 } from './study_best_trial';
 
+const numAxis = (parameterId: string, scaleType: ParallelAxis['scaleType'] = 'LINEAR') => ({
+  parameterId,
+  scaleType,
+  doubleRange: { minValue: 0, maxValue: 1 },
+});
+const catAxis = (parameterId: string, categoricalValues: string[]): ParallelAxis => ({
+  parameterId,
+  scaleType: 'SCALE_TYPE_UNSPECIFIED',
+  categoricalValues,
+});
 const DEFAULT_AXES: ParallelAxis[] = [
-  { parameterId: 'lr', scaleType: 'LOG', doubleRange: { minValue: 0.0001, maxValue: 0.1 } },
-  {
-    parameterId: 'optimizer',
-    scaleType: 'SCALE_TYPE_UNSPECIFIED',
-    categoricalValues: ['', 'adam', 'sgd'],
-  },
-  { parameterId: 'dropout', scaleType: 'LINEAR', doubleRange: { minValue: 0, maxValue: 0.5 } },
+  numAxis('lr', 'LOG'),
+  catAxis('optimizer', ['', 'adam', 'sgd']),
+  numAxis('dropout'),
 ];
-
 const traj = (
   wid: string,
   objectiveValue?: number,
@@ -49,14 +54,12 @@ const traj = (
   ...(objectiveValue !== undefined ? { objectiveValue } : {}),
   ...extra,
 });
-
 const makeData = (overrides: Partial<ParallelCoordinatesData> = {}): ParallelCoordinatesData => ({
   axes: DEFAULT_AXES.map((a) => ({ ...a })),
   objective: { metricId: 'val_loss', goal: 'MINIMIZE', minValue: 0, maxValue: 1 },
   trajectories: [],
   ...overrides,
 });
-
 const expectOk = (data: ParallelCoordinatesData): BestObservedTrial => {
   const result = selectBestObservedTrial(data);
   expect(result.status).toBe('ok');
@@ -113,10 +116,7 @@ describe('study_best_trial', () => {
     const sample = [traj('1', 0.5)];
     expect(
       selectBestObservedTrial(makeData({ objective: undefined, trajectories: sample })),
-    ).toEqual({
-      status: 'unsupported-goal',
-      goal: undefined,
-    });
+    ).toEqual({ status: 'unsupported-goal', goal: undefined });
     const badGoals: ObjectiveGoalType[] = [
       'GOAL_TYPE_UNSPECIFIED',
       'TARGET' as unknown as ObjectiveGoalType,
@@ -188,6 +188,7 @@ describe('study_best_trial', () => {
   });
 
   it('preserves genuine 0 and negative objectives while ignoring undefined and non-finite values', () => {
+    const maxObj = { metricId: 'reward', goal: 'MAXIMIZE' as const, minValue: -10, maxValue: 2 };
     const minZero = expectOk(
       makeData({
         trajectories: [
@@ -200,8 +201,6 @@ describe('study_best_trial', () => {
       }),
     );
     expect([minZero.wid, minZero.objectiveValue]).toEqual(['5', 0]);
-
-    const maxObj = { metricId: 'reward', goal: 'MAXIMIZE' as const, minValue: -10, maxValue: 2 };
     const maxZero = expectOk(
       makeData({
         objective: maxObj,
@@ -214,12 +213,10 @@ describe('study_best_trial', () => {
       }),
     );
     expect([maxZero.wid, maxZero.objectiveValue]).toEqual(['3', 0]);
-
     const maxPos = expectOk(
       makeData({ objective: maxObj, trajectories: [traj('1', 0), traj('2', 1.25)] }),
     );
     expect([maxPos.wid, maxPos.objectiveValue]).toEqual(['2', 1.25]);
-
     const minNeg = expectOk(
       makeData({ trajectories: [traj('1', 0), traj('2', -3.5), traj('3', -1.2)] }),
     );
@@ -244,7 +241,6 @@ describe('study_best_trial', () => {
       0.1,
       3,
     ]);
-
     const nonDecimal = expectOk(
       makeData({
         objective: { metricId: 'score', goal: 'MAXIMIZE', minValue: 0, maxValue: 1 },
@@ -252,7 +248,6 @@ describe('study_best_trial', () => {
       }),
     );
     expect([nonDecimal.wid, nonDecimal.tiedCount]).toEqual(['run-a', 2]);
-
     const shared = {
       numericValues: { lr: 0.001, dropout: 0 },
       categoricalValues: { optimizer: '' },
@@ -281,21 +276,16 @@ describe('study_best_trial', () => {
   );
 
   it('orders parameters by data.axes preserving 0 and "" while omitting absent/non-finite/prototype keys', () => {
-    const axes: ParallelAxis[] = [
-      {
-        parameterId: 'optimizer',
-        scaleType: 'SCALE_TYPE_UNSPECIFIED',
-        categoricalValues: ['', 'adam'],
-      },
-      { parameterId: 'absent_num', scaleType: 'LINEAR', doubleRange: { minValue: 0, maxValue: 1 } },
-      { parameterId: 'dropout', scaleType: 'LINEAR', doubleRange: { minValue: 0, maxValue: 1 } },
-      { parameterId: 'absent_cat', scaleType: 'SCALE_TYPE_UNSPECIFIED', categoricalValues: ['a'] },
-      { parameterId: 'nan_num', scaleType: 'LINEAR', doubleRange: { minValue: 0, maxValue: 1 } },
-      { parameterId: 'toString', scaleType: 'LINEAR', doubleRange: { minValue: 0, maxValue: 1 } },
-    ];
     const trial = expectOk(
       makeData({
-        axes,
+        axes: [
+          catAxis('optimizer', ['', 'adam']),
+          numAxis('absent_num'),
+          numAxis('dropout'),
+          catAxis('absent_cat', ['a']),
+          numAxis('nan_num'),
+          numAxis('toString'),
+        ],
         trajectories: [
           traj('7', 0.2, {
             trialId: '',

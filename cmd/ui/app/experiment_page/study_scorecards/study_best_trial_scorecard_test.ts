@@ -79,69 +79,62 @@ describe('StudyBestTrialScorecard', () => {
 
   it('renders best observed trial with lossless wid link, trialId, tie note, and ordered params', async () => {
     bootstrap(TestStudyBestTrialHost);
-    const harness = await getHarness(StudyBestTrialScorecardHarness);
-    expect(await harness.getTitle()).toBe('Best Observed Trial');
-    expect(await harness.getGoal()).toBe('Minimize');
-    expect(await harness.getObjective()).toBe('0');
-    expect(await harness.getMetric()).toBe('val_loss');
-    expect(await harness.getWidText()).toBe('WID 9007199254740992');
-    expect(await harness.getWidHref()).toBe('/experiments/123/workUnits/9007199254740992');
-    expect(await harness.getTrialId()).toBe('Trial trial-7');
-    expect(await harness.getTieNote()).toBe('2 tied (lowest WID)');
-    expect(await harness.getNonCompletedLabel()).toBeNull();
-    expect(await harness.getParameters()).toEqual(['lr0.001', 'optimizer""', 'dropout0']);
+    const h = await getHarness(StudyBestTrialScorecardHarness);
+    expect([
+      await h.getTitle(),
+      await h.getGoal(),
+      await h.getObjective(),
+      await h.getMetric(),
+      await h.getWidText(),
+      await h.getWidHref(),
+      await h.getTrialId(),
+      await h.getTieNote(),
+      await h.getNonCompletedLabel(),
+    ]).toEqual([
+      'Best Observed Trial',
+      'Minimize',
+      '0',
+      'val_loss',
+      'WID 9007199254740992',
+      '/experiments/123/workUnits/9007199254740992',
+      'Trial trial-7',
+      '2 tied (lowest WID)',
+      null,
+    ]);
+    expect(await h.getParameters()).toEqual(['lr0.001', 'optimizer""', 'dropout0']);
   });
 
-  it('flags non-completed winning trials and handles empty, loading, unavailable, and unsupported-goal states', async () => {
+  it('flags non-completed winners and handles empty, loading, unavailable, and unsupported-goal states', async () => {
     const host = bootstrap(TestStudyBestTrialHost);
-    const harness = await getHarness(StudyBestTrialScorecardHarness);
+    const h = await getHarness(StudyBestTrialScorecardHarness);
     const maxObj = { metricId: 'acc', goal: 'MAXIMIZE' as const, minValue: 0, maxValue: 1 };
-
-    host.parallelData.set({
+    const single = (wid: string, state: 'RUNNING' | 'INITIALIZING'): ParallelCoordinatesData => ({
       axes: [],
       objective: maxObj,
       trajectories: [
-        {
-          wid: '5',
-          state: 'RUNNING',
-          objectiveValue: 0.91,
-          numericValues: {},
-          categoricalValues: {},
-        },
+        { wid, state, objectiveValue: 0.91, numericValues: {}, categoricalValues: {} },
       ],
     });
-    expect(await harness.getGoal()).toBe('Maximize');
-    expect(await harness.getNonCompletedLabel()).toBe('Running (non-completed)');
-    expect(await harness.getTrialId()).toBeNull();
-    expect(await harness.getTieNote()).toBeNull();
 
-    host.parallelData.set({
-      axes: [],
-      objective: maxObj,
-      trajectories: [
-        {
-          wid: '6',
-          state: 'INITIALIZING',
-          objectiveValue: 0.95,
-          numericValues: {},
-          categoricalValues: {},
-        },
-      ],
-    });
-    expect(await harness.getNonCompletedLabel()).toBe('INITIALIZING (non-completed)');
+    host.parallelData.set(single('5', 'RUNNING'));
+    expect([
+      await h.getGoal(),
+      await h.getNonCompletedLabel(),
+      await h.getTrialId(),
+      await h.getTieNote(),
+    ]).toEqual(['Maximize', 'Running (non-completed)', null, null]);
+    host.parallelData.set(single('6', 'INITIALIZING'));
+    expect(await h.getNonCompletedLabel()).toBe('INITIALIZING (non-completed)');
 
     host.parallelData.set({ ...SAMPLE_DATA, trajectories: [] });
-    expect(await harness.getEmptyMessage()).toBe('No measured trials yet.');
-
+    expect(await h.getEmptyMessage()).toBe('No measured trials yet.');
     host.parallelData.set({ ...SAMPLE_DATA, objective: undefined });
-    expect(await harness.getEmptyMessage()).toBe('Objective goal is not specified.');
-
+    expect(await h.getEmptyMessage()).toBe('Objective goal is not specified.');
     host.parallelData.set(undefined);
     host.loading.set(true);
-    expect(await harness.getEmptyMessage()).toBe('Loading best observed trial…');
-
+    expect(await h.getEmptyMessage()).toBe('Loading best observed trial…');
     host.loading.set(false);
     host.unavailableReason.set('Performance dashboards are disabled.');
-    expect(await harness.getEmptyMessage()).toBe('Performance dashboards are disabled.');
+    expect(await h.getEmptyMessage()).toBe('Performance dashboards are disabled.');
   });
 });

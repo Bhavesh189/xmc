@@ -334,49 +334,39 @@ test.describe('Study Experiment Details Page - Screenshot Tests', () => {
         },
       },
     });
+    const parallelCoordinatesData = {
+      axes: [
+        { parameterId: 'lr', scaleType: 'LOG', doubleRange: { minValue: 0.0001, maxValue: 0.1 } },
+        {
+          parameterId: 'optimizer',
+          scaleType: 'SCALE_TYPE_UNSPECIFIED',
+          categoricalValues: { values: ['adam', 'sgd'] },
+        },
+      ],
+      objective: { metricId: 'val_loss', goal: 'MINIMIZE', minValue: 0.12, maxValue: 0.45 },
+      trajectories: [
+        {
+          wid: '101',
+          trialId: 'trial-1',
+          state: 'COMPLETED',
+          objectiveValue: 0.12,
+          numericValues: { lr: 0.001 },
+          categoricalValues: { optimizer: 'adam' },
+        },
+        {
+          wid: '102',
+          trialId: 'trial-2',
+          state: 'COMPLETED',
+          objectiveValue: 0.34,
+          numericValues: { lr: 0.01 },
+          categoricalValues: { optimizer: 'sgd' },
+        },
+      ],
+    };
     await mockMethodRoute(page, {
       method: 'GET',
       urlPattern: STUDY_CHART_DATA_REGEX,
-      payload: {
-        plotsData: [
-          {
-            type: 'PARALLEL_COORDINATES',
-            parallelCoordinatesData: {
-              axes: [
-                {
-                  parameterId: 'lr',
-                  scaleType: 'LOG',
-                  doubleRange: { minValue: 0.0001, maxValue: 0.1 },
-                },
-                {
-                  parameterId: 'optimizer',
-                  scaleType: 'SCALE_TYPE_UNSPECIFIED',
-                  categoricalValues: { values: ['adam', 'sgd'] },
-                },
-              ],
-              objective: { metricId: 'val_loss', goal: 'MINIMIZE', minValue: 0.12, maxValue: 0.45 },
-              trajectories: [
-                {
-                  wid: '101',
-                  trialId: 'trial-1',
-                  state: 'COMPLETED',
-                  objectiveValue: 0.12,
-                  numericValues: { lr: 0.001 },
-                  categoricalValues: { optimizer: 'adam' },
-                },
-                {
-                  wid: '102',
-                  trialId: 'trial-2',
-                  state: 'COMPLETED',
-                  objectiveValue: 0.34,
-                  numericValues: { lr: 0.01 },
-                  categoricalValues: { optimizer: 'sgd' },
-                },
-              ],
-            },
-          },
-        ],
-      },
+      payload: { plotsData: [{ type: 'PARALLEL_COORDINATES', parallelCoordinatesData }] },
     });
 
     await page.goto('/experiments/20481024');
@@ -384,8 +374,9 @@ test.describe('Study Experiment Details Page - Screenshot Tests', () => {
     await page.locator(STUDY_TRAJECTORY_ROW_SELECTOR).first().waitFor({ state: 'visible' });
     await setupScreenshotEnvironment(page);
 
-    const expPage = page.locator(EXPERIMENT_PAGE_SELECTOR);
     await expect(page.locator(STUDY_BEST_TRIAL_OBJECTIVE_SELECTOR)).toHaveText('0.12');
-    await expect(expPage).toHaveScreenshot('study-experiment-details-page.png');
+    await expect(page.locator(EXPERIMENT_PAGE_SELECTOR)).toHaveScreenshot(
+      'study-experiment-details-page.png',
+    );
   });
 });
