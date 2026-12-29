@@ -14,7 +14,6 @@
 {{- $queue := (.Values.queues).tpu | default dict }}
 {{- /* `default true` would also replace an explicit false. */}}
 {{- if or (not (hasKey $queue "enabled")) $queue.enabled }}
-{{- $limits := $queue.limits | default dict }}
 {{- $flavors := $queue.flavors | default list }}
 {{- $covered := list }}
 {{- range $flavors }}
@@ -86,23 +85,6 @@ metadata:
   name: "tpu-queue"
   labels:
     xmc.google.com/metrics-client-namespace: "true"
----
-apiVersion: v1
-kind: LimitRange
-metadata:
-  namespace: "tpu-queue"
-  name: "tpu-queue-defaults"
-spec:
-  limits:
-  # Supplies the request XMC's jobs cannot send, and a ceiling nothing could
-  # host. See `queues` in `values.yaml`.
-  - type: Container
-    defaultRequest:
-      cpu: {{ ($limits.defaultRequest).cpu | default "2" | quote }}
-      memory: {{ ($limits.defaultRequest).memory | default "12Gi" | quote }}
-    max:
-      cpu: {{ ($limits.max).cpu | default "384" | quote }}
-      memory: {{ ($limits.max).memory | default "1440Gi" | quote }}
 ---
 apiVersion: kueue.x-k8s.io/v1beta2
 kind: LocalQueue

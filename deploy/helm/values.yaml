@@ -309,7 +309,7 @@ ui:
 #   - GPU flavors mirror `cloud.google.com/gke-accelerator` (e.g. `nvidia-h100-80gb`).
 #   - TPU flavors mirror `cloud.google.com/gke-tpu-accelerator` (e.g. `tpu-v6e-slice`)
 #     and `cloud.google.com/gke-tpu-topology` (e.g. `2x4`).
-# Flavors may also declare `tolerations` (TPU flavors default to tolerating
+# TPU flavors also support `tolerations` (defaulting to
 # `google.com/tpu=present:NoSchedule` when `tolerations` is omitted). Flavors
 # are tried in the order listed, every flavor in a queue must name the same set
 # of resources, and quotas are strings because YAML reads a large bare number as
@@ -373,16 +373,9 @@ queues:
           memory: "100000000Gi"
   # A cluster with no TPU node pools (and no MultiKueue TPU workers) can set
   # `enabled: false` to omit the TPU ResourceFlavor(s), ClusterQueue,
-  # LimitRange, LocalQueue, tpu-queue Namespace, and TPU MultiKueue resources.
+  # LocalQueue, tpu-queue Namespace, and TPU MultiKueue resources.
   tpu:
     enabled: true
-    limits:
-      defaultRequest:
-        cpu: "2"
-        memory: "12Gi"
-      max:
-        cpu: "384"
-        memory: "1440Gi"
     preemption:
       withinClusterQueue: Never
     # Worker clusters to dispatch to through MultiKueue. Empty means the queue

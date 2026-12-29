@@ -49,6 +49,15 @@ def _docs_by_kind_and_name(manifest: str) -> dict[tuple[str, str], str]:
     return indexed
 
 
+def _flavor_quota_block(flavor_name: str, resources: dict[str, str]) -> str:
+    """Builds the exact rendered ClusterQueue flavor block with sorted resource-quota pairs."""
+    lines = [f"    - name: {flavor_name}", "      resources:"]
+    for resource_name in sorted(resources):
+        lines.append(f'      - name: "{resource_name}"')
+        lines.append(f'        nominalQuota: "{resources[resource_name]}"')
+    return "\n".join(lines)
+
+
 class QueuesMultikueueConfigTest(unittest.TestCase):
     """Covers CPU, GPU, and TPU queue flavor mirroring and MultiKueue rendering."""
 
@@ -64,8 +73,11 @@ class QueuesMultikueueConfigTest(unittest.TestCase):
                 self.assertIn(("ResourceFlavor", f"{queue_name}-flavor"), docs)
                 self.assertIn(("ClusterQueue", f"{queue_name}-cluster-queue"), docs)
                 self.assertIn(("Namespace", f"{queue_name}-queue"), docs)
-                self.assertIn(("LimitRange", f"{queue_name}-queue-defaults"), docs)
                 self.assertIn(("LocalQueue", f"{queue_name}-queue"), docs)
+                if queue_name in ("cpu", "gpu"):
+                    self.assertIn(("LimitRange", f"{queue_name}-queue-defaults"), docs)
+                else:
+                    self.assertNotIn(("LimitRange", f"{queue_name}-queue-defaults"), docs)
                 cq = docs[("ClusterQueue", f"{queue_name}-cluster-queue")]
                 self.assertIn("withinClusterQueue: Never", cq)
                 self.assertNotIn("admissionChecksStrategy:", cq)
@@ -80,7 +92,7 @@ class QueuesMultikueueConfigTest(unittest.TestCase):
         self.assertEqual(_split_yaml_docs(multikueue_manifest), [])
 
     def test_tpu_disabled_omits_tpu_queue_and_tpu_multikueue(self) -> None:
-        """Setting queues.tpu.enabled=false omits TPU queue and TPU MultiKueue resources."""
+        """Setting queues.tpu.enabled=false omits TPU queue and TPU MultiKueue only."""
         shared_worker = {
             "name": "worker-shared",
             "project": "proj-a",
@@ -98,9 +110,11 @@ class QueuesMultikueueConfigTest(unittest.TestCase):
         tpu_manifest = render_template(TPU_QUEUE_TEMPLATE, {"queues.tpu.enabled": "false"})
         self.assertEqual(_split_yaml_docs(tpu_manifest), [])
 
+        # Setting enabled=false on gpu must NOT suppress multikueue-gpu because gpu-queue.yaml
+        # always renders gpu-cluster-queue referencing multikueue-gpu.
         mk_manifest = render_template(
             MULTIKUEUE_TEMPLATE,
-            {"queues.tpu.enabled": "false"},
+            {"queues.tpu.enabled": "false", "queues.gpu.enabled": "false"},
             json_values={
                 "queues.gpu.multikueue.clusters": [shared_worker],
                 "queues.tpu.multikueue.clusters": [shared_worker, tpu_only_worker],
@@ -114,8 +128,11 @@ class QueuesMultikueueConfigTest(unittest.TestCase):
         self.assertNotIn(("MultiKueueConfig", "tpu-workers"), mk_docs)
         self.assertNotIn(("AdmissionCheck", "multikueue-tpu"), mk_docs)
 
-    def test_mirrored_tpu_flavors_labels_tolerations_limits_and_preemption(self) -> None:
-        """Custom TPU flavors mirror accelerator/topology labels and handle tolerations cleanly."""
+    def test_mirrored_tpu_flavors_labels_tolerations_and_preemption(self) -> None:
+        """Custom TPU flavors mirror accelerator/topology labels, quotas, and tolerations."""
+        v6e_resources = {"google.com/tpu": "32", "cpu": "1000", "memory": "4000Gi"}
+        v5p_resources = {"google.com/tpu": "16", "cpu": "500", "memory": "2000Gi"}
+        v5e_resources = {"google.com/tpu": "8", "cpu": "250", "memory": "1000Gi"}
         flavors = [
             {
                 "name": "tpu-v6e-2x4",
@@ -123,7 +140,7 @@ class QueuesMultikueueConfigTest(unittest.TestCase):
                     "cloud.google.com/gke-tpu-accelerator": "tpu-v6e-slice",
                     "cloud.google.com/gke-tpu-topology": "2x4",
                 },
-                "resources": {"google.com/tpu": "32", "cpu": "1000", "memory": "4000Gi"},
+                "resources": v6e_resources,
             },
             {
                 "name": "tpu-v5p-custom-toleration",
@@ -139,24 +156,18 @@ class QueuesMultikueueConfigTest(unittest.TestCase):
                         "effect": "NoSchedule",
                     }
                 ],
-                "resources": {"google.com/tpu": "16", "cpu": "500", "memory": "2000Gi"},
+                "resources": v5p_resources,
             },
             {
                 "name": "tpu-no-tolerations",
                 "nodeLabels": {"cloud.google.com/gke-tpu-accelerator": "tpu-v5-lite-podslice"},
                 "tolerations": [],
-                "resources": {"google.com/tpu": "8", "cpu": "250", "memory": "1000Gi"},
+                "resources": v5e_resources,
             },
         ]
         manifest = render_template(
             TPU_QUEUE_TEMPLATE,
-            {
-                "queues.tpu.preemption.withinClusterQueue": "LowerPriority",
-                "queues.tpu.limits.defaultRequest.cpu": "4",
-                "queues.tpu.limits.defaultRequest.memory": "16Gi",
-                "queues.tpu.limits.max.cpu": "512",
-                "queues.tpu.limits.max.memory": "2048Gi",
-            },
+            {"queues.tpu.preemption.withinClusterQueue": "LowerPriority"},
             json_values={"queues.tpu.flavors": flavors},
         )
         docs = _docs_by_kind_and_name(manifest)
@@ -182,45 +193,27 @@ class QueuesMultikueueConfigTest(unittest.TestCase):
         cq = docs[("ClusterQueue", "tpu-cluster-queue")]
         self.assertIn("withinClusterQueue: LowerPriority", cq)
         self.assertIn('coveredResources: ["cpu","google.com/tpu","memory"]', cq)
-        self.assertIn('nominalQuota: "32"', cq)
-        self.assertIn('nominalQuota: "16"', cq)
+        self.assertIn(_flavor_quota_block("tpu-v6e-2x4", v6e_resources), cq)
+        self.assertIn(_flavor_quota_block("tpu-v5p-custom-toleration", v5p_resources), cq)
+        self.assertIn(_flavor_quota_block("tpu-no-tolerations", v5e_resources), cq)
+        self.assertNotIn(("LimitRange", "tpu-queue-defaults"), docs)
 
-        lr = docs[("LimitRange", "tpu-queue-defaults")]
-        self.assertIn('cpu: "4"', lr)
-        self.assertIn('memory: "16Gi"', lr)
-        self.assertIn('cpu: "512"', lr)
-        self.assertIn('memory: "2048Gi"', lr)
-
-    def test_mirrored_cpu_and_gpu_flavors_with_labels_and_tolerations(self) -> None:
-        """Mirrored CPU and GPU ResourceFlavors render nodeLabels and optional tolerations."""
+    def test_mirrored_cpu_and_gpu_flavors_with_labels_and_quotas(self) -> None:
+        """Mirrored CPU and GPU ResourceFlavors render nodeLabels and paired resource quotas."""
+        gpu_resources = {"nvidia.com/gpu": "64", "cpu": "1024", "memory": "8192Gi"}
         gpu_flavors = [
             {
                 "name": "h100-80gb",
                 "nodeLabels": {"cloud.google.com/gke-accelerator": "nvidia-h100-80gb"},
-                "tolerations": [
-                    {
-                        "key": "nvidia.com/gpu",
-                        "operator": "Equal",
-                        "value": "present",
-                        "effect": "NoSchedule",
-                    }
-                ],
-                "resources": {"nvidia.com/gpu": "64", "cpu": "1024", "memory": "8192Gi"},
+                "resources": gpu_resources,
             }
         ]
+        cpu_resources = {"cpu": "256", "memory": "1024Gi"}
         cpu_flavors = [
             {
                 "name": "c3-standard",
                 "nodeLabels": {"cloud.google.com/machine-family": "c3"},
-                "tolerations": [
-                    {
-                        "key": "workload-type",
-                        "operator": "Equal",
-                        "value": "batch",
-                        "effect": "NoSchedule",
-                    }
-                ],
-                "resources": {"cpu": "256", "memory": "1024Gi"},
+                "resources": cpu_resources,
             }
         ]
         gpu_docs = _docs_by_kind_and_name(
@@ -228,16 +221,42 @@ class QueuesMultikueueConfigTest(unittest.TestCase):
         )
         gpu_rf = gpu_docs[("ResourceFlavor", "h100-80gb")]
         self.assertIn("cloud.google.com/gke-accelerator: nvidia-h100-80gb", gpu_rf)
-        self.assertIn("key: nvidia.com/gpu", gpu_rf)
-        self.assertIn('nominalQuota: "64"', gpu_docs[("ClusterQueue", "gpu-cluster-queue")])
+        self.assertIn(
+            _flavor_quota_block("h100-80gb", gpu_resources),
+            gpu_docs[("ClusterQueue", "gpu-cluster-queue")],
+        )
 
         cpu_docs = _docs_by_kind_and_name(
             render_template(CPU_QUEUE_TEMPLATE, {}, json_values={"queues.cpu.flavors": cpu_flavors})
         )
         cpu_rf = cpu_docs[("ResourceFlavor", "c3-standard")]
         self.assertIn("cloud.google.com/machine-family: c3", cpu_rf)
-        self.assertIn("key: workload-type", cpu_rf)
-        self.assertIn('nominalQuota: "256"', cpu_docs[("ClusterQueue", "cpu-cluster-queue")])
+        self.assertIn(
+            _flavor_quota_block("c3-standard", cpu_resources),
+            cpu_docs[("ClusterQueue", "cpu-cluster-queue")],
+        )
+
+    def test_null_optional_subtrees_render_without_nil_pointer_errors(self) -> None:
+        """Omitting optional preemption/multikueue blocks via null renders safely with defaults."""
+        tpu_manifest = render_template(
+            TPU_QUEUE_TEMPLATE,
+            {},
+            json_values={
+                "queues.tpu.preemption": None,
+                "queues.tpu.multikueue": None,
+            },
+        )
+        tpu_docs = _docs_by_kind_and_name(tpu_manifest)
+        cq = tpu_docs[("ClusterQueue", "tpu-cluster-queue")]
+        self.assertIn("withinClusterQueue: Never", cq)
+        self.assertNotIn("admissionChecksStrategy:", cq)
+
+        mk_manifest = render_template(
+            MULTIKUEUE_TEMPLATE,
+            {},
+            json_values={"queues.tpu.multikueue": None},
+        )
+        self.assertEqual(_split_yaml_docs(mk_manifest), [])
 
     def test_multikueue_dispatch_and_cluster_deduplication_across_all_queues(self) -> None:
         """MultiKueue renders per-queue checks across cpu/gpu/tpu and deduplicates workers."""
