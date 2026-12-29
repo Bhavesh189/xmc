@@ -26,7 +26,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY server_env.py supported_algorithms.py vizier_server.py ./
+COPY server_env.py suggest_cache.py supported_algorithms.py vizier_server.py ./
 
 RUN groupadd --system --gid 10001 vizier \
     && useradd --system --uid 10001 --gid vizier --no-create-home vizier \
