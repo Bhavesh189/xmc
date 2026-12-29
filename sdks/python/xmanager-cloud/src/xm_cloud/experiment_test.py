@@ -36,7 +36,7 @@ from typing import Any
 from unittest import mock
 
 from google.longrunning import operations_pb2
-from google.protobuf import timestamp_pb2
+from google.protobuf import struct_pb2, timestamp_pb2
 from xmanager import xm
 from xmanager.xm import id_predictor as xm_id_predictor
 from xmanager.xm_local import executables
@@ -204,6 +204,9 @@ class PublicExportsAndShimTest(_IsolatedEnvTestCase):
 
     def test_reexports_all_public_symbols_on_xm_cloud_and_compat_shim(self) -> None:
         self.assertIs(xm_cloud.Study, _study.Study)
+        self.assertIs(xm_cloud.StudyResult, experiment.StudyResult)
+        self.assertIs(xm_cloud.StudyResultStatus, experiment.StudyResultStatus)
+        self.assertIs(xm_cloud.BestTrial, experiment.BestTrial)
         self.assertIs(xm_cloud.param, _study.param)
         self.assertIs(xm_cloud.study, _study.study)
         self.assertIs(xm_cloud.StructuredMessage, structured_message_pb2.StructuredMessage)
@@ -2011,6 +2014,367 @@ class PaginationStubAndTopLevelApisTest(_IsolatedEnvTestCase):
         self.assertEqual(result, ["d1"])
         mock_list.assert_called_once_with(filter_query='title="foo"')
         stub.create_experiment.assert_not_called()
+
+
+def _study_experiment_proto(
+    *,
+    active_state: status_pb2.ExperimentStatus.ActiveState = (status_pb2.ExperimentStatus.INACTIVE),
+    launch_state: status_pb2.ExperimentStatus.LaunchState = (status_pb2.ExperimentStatus.COMPLETED),
+    study_finalization_pending: bool = False,
+    study_result: study_pb2.StudyResult | None = None,
+    parameters: list[study_pb2.ParameterSpec] | None = None,
+) -> experiment_pb2.Experiment:
+    """Builds a STUDY Experiment proto for study_result tests."""
+    kwargs: dict[str, Any] = {
+        "name": _EXPERIMENT_NAME,
+        "experiment_type": experiment_pb2.Experiment.STUDY,
+        "status": status_pb2.ExperimentStatus(
+            active_state=active_state,
+            launch_state=launch_state,
+            study_finalization_pending=study_finalization_pending,
+        ),
+    }
+    if parameters is not None:
+        kwargs["study_config"] = study_pb2.StudyConfig(parameters=parameters)
+    if study_result is not None:
+        kwargs["study_result"] = study_result
+    return experiment_pb2.Experiment(**kwargs)
+
+
+class StudyResultTest(_IsolatedEnvTestCase):
+    """Unit tests for XManagerCloudExperiment.study_result."""
+
+    def test_non_study_experiment_returns_none_without_fetching_work_unit(self) -> None:
+        for exp_type in (
+            experiment_pb2.Experiment.STANDARD,
+            experiment_pb2.Experiment.EXPERIMENT_TYPE_UNSPECIFIED,
+        ):
+            with self.subTest(experiment_type=exp_type):
+                stub = _create_stub()
+                stub.get_experiment.return_value = experiment_pb2.Experiment(
+                    name=_EXPERIMENT_NAME,
+                    experiment_type=exp_type,
+                    status=status_pb2.ExperimentStatus(
+                        active_state=status_pb2.ExperimentStatus.INACTIVE,
+                        launch_state=status_pb2.ExperimentStatus.COMPLETED,
+                    ),
+                )
+                exp = _create_experiment(stub)
+
+                self.assertIsNone(exp.study_result)
+                stub.get_experiment.assert_called_once_with(
+                    experiment_state_service_pb2.GetExperimentRequest(name=_EXPERIMENT_NAME),
+                    timeout=experiment._DEFAULT_RPC_TIMEOUT_SECONDS,
+                )
+                stub.get_work_unit.assert_not_called()
+
+    def test_pending_states_return_pending_without_fetching_work_unit(self) -> None:
+        cases = (
+            (
+                "active_launching",
+                status_pb2.ExperimentStatus.ACTIVE,
+                status_pb2.ExperimentStatus.LAUNCHING,
+                False,
+            ),
+            (
+                "active_completed_pending_finalization",
+                status_pb2.ExperimentStatus.ACTIVE,
+                status_pb2.ExperimentStatus.COMPLETED,
+                True,
+            ),
+            (
+                "inactive_finalization_pending",
+                status_pb2.ExperimentStatus.INACTIVE,
+                status_pb2.ExperimentStatus.COMPLETED,
+                True,
+            ),
+            (
+                "inactive_launching",
+                status_pb2.ExperimentStatus.INACTIVE,
+                status_pb2.ExperimentStatus.LAUNCHING,
+                False,
+            ),
+        )
+        for label, active_state, launch_state, pending in cases:
+            with self.subTest(case=label):
+                stub = _create_stub()
+                stub.get_experiment.return_value = _study_experiment_proto(
+                    active_state=active_state,
+                    launch_state=launch_state,
+                    study_finalization_pending=pending,
+                )
+                exp = _create_experiment(stub)
+
+                result = exp.study_result
+                self.assertEqual(
+                    result,
+                    experiment.StudyResult(status=experiment.StudyResultStatus.PENDING),
+                )
+                assert result is not None
+                self.assertIsNone(result.best_trial)
+                stub.get_work_unit.assert_not_called()
+
+    def test_no_eligible_trial_returns_outcome_without_fetching_work_unit(self) -> None:
+        stub = _create_stub()
+        stub.get_experiment.return_value = _study_experiment_proto(
+            study_result=study_pb2.StudyResult(
+                outcome=study_pb2.StudyResult.NO_ELIGIBLE_TRIAL,
+            ),
+        )
+        exp = _create_experiment(stub)
+
+        result = exp.study_result
+        self.assertEqual(
+            result,
+            experiment.StudyResult(status=experiment.StudyResultStatus.NO_ELIGIBLE_TRIAL),
+        )
+        assert result is not None
+        self.assertIsNone(result.best_trial)
+        stub.get_work_unit.assert_not_called()
+
+    def test_not_recorded_states_return_not_recorded_without_fetching_work_unit(self) -> None:
+        cases = (
+            (
+                "finalized_without_study_result",
+                status_pb2.ExperimentStatus.COMPLETED,
+                None,
+            ),
+            (
+                "failed_study",
+                status_pb2.ExperimentStatus.FAILED,
+                None,
+            ),
+            (
+                "unspecified_outcome",
+                status_pb2.ExperimentStatus.COMPLETED,
+                study_pb2.StudyResult(outcome=study_pb2.StudyResult.OUTCOME_UNSPECIFIED),
+            ),
+        )
+        for label, launch_state, proto_result in cases:
+            with self.subTest(case=label):
+                stub = _create_stub()
+                stub.get_experiment.return_value = _study_experiment_proto(
+                    launch_state=launch_state,
+                    study_result=proto_result,
+                )
+                exp = _create_experiment(stub)
+
+                result = exp.study_result
+                self.assertEqual(
+                    result,
+                    experiment.StudyResult(status=experiment.StudyResultStatus.NOT_RECORDED),
+                )
+                assert result is not None
+                self.assertIsNone(result.best_trial)
+                stub.get_work_unit.assert_not_called()
+
+    def test_best_trial_found_fetches_work_unit_and_restores_parameter_types(self) -> None:
+        stub = _create_stub()
+        specs = [
+            study_pb2.ParameterSpec(
+                parameter_id="epochs",
+                integer_value_spec=study_pb2.IntegerValueSpec(min_value=1, max_value=100),
+            ),
+            study_pb2.ParameterSpec(
+                parameter_id="warmup",
+                integer_value_spec=study_pb2.IntegerValueSpec(min_value=0, max_value=10),
+            ),
+            study_pb2.ParameterSpec(
+                parameter_id="batch_size",
+                discrete_value_spec=study_pb2.DiscreteValueSpec(values=[16.0, 32.0, 64.0]),
+            ),
+            study_pb2.ParameterSpec(
+                parameter_id="alpha",
+                discrete_value_spec=study_pb2.DiscreteValueSpec(values=[0.5, 1.0, 2.0]),
+            ),
+            study_pb2.ParameterSpec(
+                parameter_id="lr",
+                double_value_spec=study_pb2.DoubleValueSpec(min_value=1e-4, max_value=1.0),
+            ),
+            study_pb2.ParameterSpec(
+                parameter_id="weight_scale",
+                double_value_spec=study_pb2.DoubleValueSpec(min_value=0.0, max_value=2.0),
+            ),
+            study_pb2.ParameterSpec(
+                parameter_id="dropout",
+                double_value_spec=study_pb2.DoubleValueSpec(min_value=0.0, max_value=0.5),
+            ),
+            study_pb2.ParameterSpec(
+                parameter_id="optimizer",
+                categorical_value_spec=study_pb2.CategoricalValueSpec(values=["adam", "sgd"]),
+            ),
+        ]
+        stub.get_experiment.return_value = _study_experiment_proto(
+            parameters=specs,
+            study_result=study_pb2.StudyResult(
+                outcome=study_pb2.StudyResult.BEST_TRIAL_FOUND,
+                best_trial=study_pb2.StudyResult.BestTrial(
+                    work_unit="experiments/123/workUnits/7",
+                    trial_id="trial-7",
+                    objective_value=0.94,
+                    step=20,
+                ),
+            ),
+        )
+        wu_params = struct_pb2.Struct()
+        wu_params.update(
+            {
+                "epochs": 16,
+                "warmup": 0,
+                "batch_size": 32,
+                "alpha": 1.0,
+                "lr": 0.001,
+                "weight_scale": 1.0,
+                "dropout": 0.0,
+                "optimizer": "adam",
+            }
+        )
+        stub.get_work_unit.return_value = work_unit_pb2.WorkUnit(
+            name="experiments/123/workUnits/7",
+            trial_id="trial-7",
+            parameters=wu_params,
+        )
+        exp = _create_experiment(stub)
+
+        result = exp.study_result
+        self.assertIsNotNone(result)
+        assert result is not None
+        self.assertEqual(result.status, experiment.StudyResultStatus.BEST_TRIAL_FOUND)
+        best = result.best_trial
+        self.assertIsNotNone(best)
+        assert best is not None
+        self.assertEqual(best.work_unit_id, 7)
+        self.assertEqual(best.trial_id, "trial-7")
+        self.assertIs(type(best.trial_id), str)
+        self.assertEqual(best.objective_value, 0.94)
+        self.assertEqual(best.step, 20)
+
+        expected_typed: list[tuple[str, Any, type[Any]]] = [
+            ("epochs", 16, int),
+            ("warmup", 0, int),
+            ("batch_size", 32, int),
+            ("alpha", 1.0, float),
+            ("lr", 0.001, float),
+            ("weight_scale", 1.0, float),
+            ("dropout", 0.0, float),
+            ("optimizer", "adam", str),
+        ]
+        for key, expected_val, expected_type in expected_typed:
+            with self.subTest(param=key):
+                self.assertEqual(best.parameters[key], expected_val)
+                self.assertIs(type(best.parameters[key]), expected_type)
+
+        with self.assertRaises(TypeError):
+            best.parameters["epochs"] = 99  # type: ignore[index]
+
+        stub.get_work_unit.assert_called_once_with(
+            experiment_state_service_pb2.GetWorkUnitRequest(name="experiments/123/workUnits/7"),
+            timeout=experiment._DEFAULT_RPC_TIMEOUT_SECONDS,
+        )
+
+    def test_best_trial_preserves_zero_objective_value_and_step_zero(self) -> None:
+        stub = _create_stub()
+        stub.get_experiment.return_value = _study_experiment_proto(
+            study_result=study_pb2.StudyResult(
+                outcome=study_pb2.StudyResult.BEST_TRIAL_FOUND,
+                best_trial=study_pb2.StudyResult.BestTrial(
+                    work_unit="experiments/123/workUnits/1",
+                    trial_id="1",
+                    objective_value=0.0,
+                    step=0,
+                ),
+            ),
+        )
+        stub.get_work_unit.return_value = work_unit_pb2.WorkUnit(
+            name="experiments/123/workUnits/1",
+            trial_id="1",
+        )
+        exp = _create_experiment(stub)
+
+        result = exp.study_result
+        self.assertIsNotNone(result)
+        assert result is not None
+        self.assertEqual(result.status, experiment.StudyResultStatus.BEST_TRIAL_FOUND)
+        best = result.best_trial
+        self.assertIsNotNone(best)
+        assert best is not None
+        self.assertEqual(best.objective_value, 0.0)
+        self.assertIs(type(best.objective_value), float)
+        self.assertEqual(best.step, 0)
+        self.assertIs(type(best.step), int)
+        self.assertEqual(best.parameters, {})
+
+    def test_study_result_rereads_experiment_from_ess_on_every_access(self) -> None:
+        stub = _create_stub()
+        stub.get_experiment.side_effect = [
+            _study_experiment_proto(
+                active_state=status_pb2.ExperimentStatus.ACTIVE,
+                launch_state=status_pb2.ExperimentStatus.LAUNCHING,
+            ),
+            _study_experiment_proto(
+                study_result=study_pb2.StudyResult(
+                    outcome=study_pb2.StudyResult.NO_ELIGIBLE_TRIAL,
+                ),
+            ),
+        ]
+        exp = _create_experiment(stub)
+
+        first = exp.study_result
+        second = exp.study_result
+
+        self.assertEqual(
+            first,
+            experiment.StudyResult(status=experiment.StudyResultStatus.PENDING),
+        )
+        self.assertEqual(
+            second,
+            experiment.StudyResult(status=experiment.StudyResultStatus.NO_ELIGIBLE_TRIAL),
+        )
+        self.assertEqual(stub.get_experiment.call_count, 2)
+        self.assertEqual(exp.status.active_state, status_pb2.ExperimentStatus.INACTIVE)
+
+    def test_malformed_study_result_raises_value_error(self) -> None:
+        cases = (
+            (
+                "missing_best_trial",
+                study_pb2.StudyResult(outcome=study_pb2.StudyResult.BEST_TRIAL_FOUND),
+                "missing best_trial",
+            ),
+            (
+                "invalid_work_unit_name",
+                study_pb2.StudyResult(
+                    outcome=study_pb2.StudyResult.BEST_TRIAL_FOUND,
+                    best_trial=study_pb2.StudyResult.BestTrial(work_unit="bad/name"),
+                ),
+                "Invalid best_trial.work_unit",
+            ),
+            (
+                "cross_experiment_work_unit",
+                study_pb2.StudyResult(
+                    outcome=study_pb2.StudyResult.BEST_TRIAL_FOUND,
+                    best_trial=study_pb2.StudyResult.BestTrial(
+                        work_unit="experiments/999/workUnits/1"
+                    ),
+                ),
+                "does not belong to experiments/123",
+            ),
+            (
+                "unsupported_outcome",
+                study_pb2.StudyResult(outcome=99),
+                "Unsupported StudyResult outcome",
+            ),
+        )
+        for label, proto_result, pattern in cases:
+            with self.subTest(case=label):
+                stub = _create_stub()
+                stub.get_experiment.return_value = _study_experiment_proto(
+                    study_result=proto_result,
+                )
+                exp = _create_experiment(stub)
+
+                with self.assertRaisesRegex(ValueError, pattern):
+                    _ = exp.study_result
+                stub.get_work_unit.assert_not_called()
 
 
 if __name__ == "__main__":
