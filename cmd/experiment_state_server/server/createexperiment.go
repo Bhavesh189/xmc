@@ -101,9 +101,17 @@ func (h *ExperimentHandler) CreateExperiment(ctx context.Context, req *msgpb.Cre
 	logging.Info(ctx, "Assembling experiment object")
 	newExp := assembleNewExperiment(name, creator, exp)
 
+	// 4.1. For a STUDY with a Dashboard Service configured, allocate the child XID for its
+	// parallel-coordinates chart artifact before the storage transaction so the chart and
+	// artifact commit atomically with the experiment.
+	createOpts, err := h.provisionStudyChartArtifactXID(ctx, creator, xid, newExp)
+	if err != nil {
+		return nil, err
+	}
+
 	// 5. Persist the experiment to the storage layer.
 	logging.Info(ctx, "Persisting experiment", "experiment_name", newExp.Name)
-	retExp, err := experiment.CreateExperiment(ctx, h.storage, newExp)
+	retExp, err := experiment.CreateExperiment(ctx, h.storage, newExp, createOpts...)
 	if err != nil {
 		logging.Error(ctx, "Failed to save experiment", "experiment_name", newExp.GetName(), "error", err)
 		return nil, componentRequirementError(fmt.Sprintf("failed to save experiment %s", newExp.GetName()), err)
@@ -114,9 +122,6 @@ func (h *ExperimentHandler) CreateExperiment(ctx context.Context, req *msgpb.Cre
 
 	// 5.2. Enqueue the initial reconcile tick of a STUDY for the Study Controller.
 	h.enqueueStudyReconcile(ctx, retExp)
-
-	// 5.3. Provision the chart of a STUDY in the background.
-	h.studyCharts.start(ctx, creator, retExp)
 
 	// 6. Return the successful response.
 	logging.Info(ctx, "Successfully created experiment", "experiment_name", retExp.GetName())

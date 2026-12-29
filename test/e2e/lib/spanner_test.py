@@ -22,7 +22,14 @@ from unittest.mock import MagicMock, call, patch
 from test.e2e.lib.cancellation import HarnessStoppedError
 from test.e2e.lib.command import TEARDOWN_TIMEOUT_SECONDS
 from test.e2e.lib.config import E2EConfig
-from test.e2e.lib.spanner import SpannerManager
+from test.e2e.lib.spanner import (
+    SpannerManager,
+    _hold_lock_within,
+    apply_database_migration,
+    drop_databases,
+    get_migration_version,
+    list_databases,
+)
 
 
 def _stderr_text(error: subprocess.TimeoutExpired) -> str:
@@ -84,6 +91,7 @@ class TestSpannerManager(unittest.TestCase):
             ],
             capture_output=True,
             check=True,
+            log_cmd=True,
         )
 
         # Should delete only the stale DB
@@ -594,6 +602,35 @@ class TestSpannerManager(unittest.TestCase):
 
         self.assertEqual(mock_run.call_count, 1)
         mock_sleep.assert_not_called()
+
+    @patch("test.e2e.lib.spanner.run_cmd")
+    def test_shared_migration_and_drop_helpers(self, mock_run):
+        mock_run.return_value = subprocess.CompletedProcess(
+            args=[], returncode=0, stdout="projects/p/instances/i/databases/db1\n"
+        )
+        self.assertEqual(list_databases("p", "i", log_cmd=False), ["db1"])
+        self.assertFalse(mock_run.call_args.kwargs["log_cmd"])
+
+        mock_run.return_value = subprocess.CompletedProcess(
+            args=[], returncode=0, stdout="Version: 7\nDirty: true\n"
+        )
+        self.assertEqual(
+            get_migration_version("p", "i", "db1", "ess", "/ws", mig_binary="/bin/mig"),
+            (7, True),
+        )
+        apply_database_migration("p", "i", "db1", "ess", "/ws", mig_binary="/bin/mig")
+        self.assertIn("-command=up", mock_run.call_args.args[0])
+
+        drop_databases("p", "i", ["db1"], check=True, timeout=None, stoppable=True)
+        self.assertTrue(mock_run.call_args.kwargs["check"])
+        drop_databases("p", "i", [])
+
+        lock = MagicMock()
+        for non_positive in (0.0, -1.0):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                with _hold_lock_within(lock, non_positive, ["migrations"]):
+                    pass
+        lock.acquire.assert_not_called()
 
 
 if __name__ == "__main__":

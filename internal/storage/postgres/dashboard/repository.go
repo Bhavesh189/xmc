@@ -44,7 +44,8 @@ const (
 )
 
 var (
-	_ storage.DashboardStore = (*Repository)(nil)
+	_ storage.DashboardStore    = (*Repository)(nil)
+	_ storage.ChartTxRepository = (*TxRepository)(nil)
 
 	// insertDashboardSQL is a strict insert: a duplicate DashboardId fails with a unique violation,
 	// which TranslateError maps to ErrAlreadyExists, instead of overwriting the existing dashboard.
@@ -79,6 +80,11 @@ type Repository struct {
 	chartsQueryGen     querytools.QueryGenerator
 }
 
+// TxRepository manages transactional persistence for chart entities in PostgreSQL.
+type TxRepository struct {
+	tx pgdb.DBTX
+}
+
 // NewRepository creates a new PostgreSQL Dashboard repository instance bound to pool.
 func NewRepository(pool *pgxpool.Pool) *Repository {
 	dashGen, err := querytools.NewQueryGenerator(dashboardschema.DashboardTables, nil, nil, nil, querytools.DeduplicateSelects(true))
@@ -90,6 +96,20 @@ func NewRepository(pool *pgxpool.Pool) *Repository {
 		logging.Error(context.Background(), "Failed to initialize chart QueryGenerator", "error", err)
 	}
 	return &Repository{pool: pool, db: pgdb.FromPool(pool), dashboardsQueryGen: dashGen, chartsQueryGen: chartGen}
+}
+
+// WithTx returns a wrapper bound to the read-write transaction tx.
+func (r *Repository) WithTx(tx pgdb.DBTX) *TxRepository {
+	return &TxRepository{tx: tx}
+}
+
+// InsertChart inserts a new chart and its plot specifications within the bound read-write
+// transaction. A duplicate chart ID returns grpcerr.ErrAlreadyExists without overwriting.
+func (r *TxRepository) InsertChart(ctx context.Context, chart *dpb.Chart) error {
+	if r == nil || r.tx == nil {
+		return pgdb.WrapStatusError("postgres database handle must not be nil", grpcerr.ErrFailedPrecondition, nil)
+	}
+	return insertChartInTx(ctx, r.tx, chart, time.Now().UTC().Truncate(time.Microsecond))
 }
 
 // CreateDashboard creates a new dashboard and its associated charts in a single transaction. It
@@ -324,7 +344,7 @@ func applyDashboardUpdate(ctx context.Context, tx pgx.Tx, merged *dpb.Dashboard,
 	return insertChildRowsInTx(ctx, tx, insertDashboardChartSQL, dashboardEntityName, chartRows)
 }
 
-func insertChartInTx(ctx context.Context, tx pgx.Tx, chart *dpb.Chart, now time.Time) error {
+func insertChartInTx(ctx context.Context, tx pgdb.DBTX, chart *dpb.Chart, now time.Time) error {
 	row, plotRows, err := postgresdata.ChartProtoToRow(chart, now)
 	if err != nil {
 		return err
@@ -363,7 +383,7 @@ func applyChartUpdate(ctx context.Context, tx pgx.Tx, merged *dpb.Chart, now tim
 	return insertChildRowsInTx(ctx, tx, insertChartPlotSQL, chartEntityName, plotRows)
 }
 
-func insertChildRowsInTx[Row interface{ GetInsertArgs() pgx.StrictNamedArgs }](ctx context.Context, tx pgx.Tx, sql safesql.TrustedSQLString, entity string, rows []Row) error {
+func insertChildRowsInTx[Row interface{ GetInsertArgs() pgx.StrictNamedArgs }](ctx context.Context, tx pgdb.DBTX, sql safesql.TrustedSQLString, entity string, rows []Row) error {
 	for _, r := range rows {
 		if _, err := tx.Exec(ctx, sql.String(), r.GetInsertArgs()); err != nil {
 			return pgdb.TranslateError(err, entity)

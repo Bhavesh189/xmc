@@ -299,6 +299,7 @@ py_library(
     imports = ["../.."],
     deps = [
         ":config_lib",
+        "//test/e2e/lib:orchestration_lib",
         "//tools/common:tool_utils",
     ],
 )
@@ -310,6 +311,7 @@ py_test(
     deps = [
         ":config_lib",
         ":spanner_manager_lib",
+        "//test/e2e/lib:orchestration_lib",
         "//tools/common:tool_utils",
     ],
 )
@@ -329,6 +331,7 @@ py_test(
     imports = ["../.."],
     deps = [
         ":config_lib",
+        "//tools/common:tool_utils",
     ],
 )
 

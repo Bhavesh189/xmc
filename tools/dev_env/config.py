@@ -22,7 +22,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from tools.common.tool_utils import parse_yaml_vars, reject_retired_component_config
+from tools.common.tool_utils import (
+    clean_str,
+    kube_context_for_cluster,
+    parse_optional_bool,
+    parse_yaml_vars,
+    reject_retired_component_config,
+    resolve_bool_option,
+    resolve_str_option,
+)
 
 _LOGGER = logging.getLogger("xmc.dev_env.config")
 
@@ -104,65 +112,15 @@ class LocalDevConfig:
             )
             self.gcp_service_account = f"{sa}@{self.project_id}.iam.gserviceaccount.com"
 
-
-_TRUTHY_STRINGS = frozenset({"true", "1", "yes", "y", "t", "on"})
-_FALSY_STRINGS = frozenset({"false", "0", "no", "n", "f", "off"})
-
-
-def _parse_bool(val: Any) -> bool | None:
-    """Parses a boolean value; returns True/False if recognized, else None."""
-    if isinstance(val, bool):
-        return val
-    if isinstance(val, (int, float)):
-        return bool(val)
-    if isinstance(val, str):
-        s = val.strip().lower()
-        if s in _TRUTHY_STRINGS:
-            return True
-        if s in _FALSY_STRINGS:
-            return False
-    return None
+    @property
+    def kube_context(self) -> str:
+        """Returns the kubectl context name for this KinD cluster."""
+        return kube_context_for_cluster(self.cluster_name)
 
 
 def _is_bool_flag(val: Any) -> bool:
     """Checks whether a value represents a boolean flag (truthy or falsy)."""
-    return _parse_bool(val) is not None
-
-
-def _resolve_bool_flag(
-    cli_val: Any,
-    env_val: Any,
-    yaml_val: Any,
-    default: bool = False,
-) -> bool:
-    """Resolves a boolean flag applying precedence: CLI > Env > YAML > Default."""
-    for val in (cli_val, env_val, yaml_val):
-        parsed = _parse_bool(val)
-        if parsed is not None:
-            return parsed
-    return default
-
-
-def _clean_str(val: Any) -> str | None:
-    """Returns stripped string if val is non-empty, else None."""
-    if val is None:
-        return None
-    s = str(val).strip()
-    return s or None
-
-
-def _resolve_str_flag(
-    cli_val: Any,
-    env_val: Any,
-    yaml_val: Any,
-    default: str = "",
-) -> str:
-    """Resolves a string flag applying precedence: CLI > Env > YAML > Default."""
-    for val in (cli_val, env_val, yaml_val):
-        cleaned = _clean_str(val)
-        if cleaned is not None:
-            return cleaned
-    return default
+    return parse_optional_bool(val) is not None
 
 
 def _resolve_field(
@@ -184,7 +142,7 @@ def _resolve_field(
                 break
     else:
         yaml_val = yaml_vars.get(yaml_key)
-    return _resolve_str_flag(cli_val, env_val, yaml_val, default=default)
+    return resolve_str_option(cli_val, env_val, yaml_val, default=default)
 
 
 def resolve_config_path(
@@ -211,7 +169,7 @@ def resolve_config_path(
     """
     root = repo_root or _REPO_ROOT
     if explicit_path is not None:
-        clean_path = _clean_str(explicit_path)
+        clean_path = clean_str(explicit_path)
         if clean_path:
             p = Path(clean_path)
             if not p.is_absolute() and (root / p).is_file():
@@ -243,7 +201,7 @@ def _resolve_enabled_services(
     )
     reject_retired_component_config(raw_comp, yaml_vars)
 
-    rod_enabled = _resolve_bool_flag(
+    rod_enabled = resolve_bool_option(
         getattr(args, "rod_deployment_enabled", None) if args else None,
         os.environ.get("ROD_DEPLOYMENT_ENABLED"),
         yaml_vars.get("rod_deployment_enabled"),
@@ -252,7 +210,7 @@ def _resolve_enabled_services(
     if rod_enabled and "rod_data_provider" not in services:
         services.append("rod_data_provider")
 
-    enable_health = _resolve_bool_flag(
+    enable_health = resolve_bool_option(
         getattr(args, "enable_health_service", None) if args else None,
         os.environ.get("ENABLE_HEALTH_SERVICE"),
         yaml_vars.get(
@@ -264,7 +222,7 @@ def _resolve_enabled_services(
     if enable_health and "health_service" not in services:
         services.append("health_service")
 
-    enable_dashboard = _resolve_bool_flag(
+    enable_dashboard = resolve_bool_option(
         getattr(args, "enable_dashboard_service", None) if args else None,
         os.environ.get("ENABLE_DASHBOARD_SERVICE"),
         yaml_vars.get(
@@ -307,14 +265,14 @@ def load_config(
     if resolved_path:
         yaml_vars = parse_yaml_vars(resolved_path)
 
-    project_id = _resolve_str_flag(
+    project_id = resolve_str_option(
         getattr(args, "project_id", None) if args else None,
         os.environ.get("PROJECT_ID") or os.environ.get("GCP_PROJECT_ID"),
         yaml_vars.get("project_id"),
         default="",
     )
 
-    environment = _resolve_str_flag(
+    environment = resolve_str_option(
         getattr(args, "environment", None) if args else None,
         os.environ.get("XMANAGER_ENV") or os.environ.get("ENVIRONMENT"),
         yaml_vars.get("environment"),
@@ -337,21 +295,21 @@ def load_config(
         args, yaml_vars, "cluster_name", "CLUSTER_NAME", "cluster_name", default=""
     )
 
-    auto_migrate = _resolve_bool_flag(
+    auto_migrate = resolve_bool_option(
         getattr(args, "auto_migrate", None) if args else None,
         os.environ.get("AUTO_MIGRATE"),
         yaml_vars.get("auto_migrate"),
         default=True,
     )
 
-    enable_managed_mldiagnostics = _resolve_bool_flag(
+    enable_managed_mldiagnostics = resolve_bool_option(
         None,
         os.environ.get(ENABLE_MANAGED_MLDIAGNOSTICS_ENV),
         yaml_vars.get("enable_managed_mldiagnostics"),
         default=False,
     )
 
-    managed_xprof_gcs_bucket = _resolve_str_flag(
+    managed_xprof_gcs_bucket = resolve_str_option(
         None,
         os.environ.get(MANAGED_XPROF_GCS_BUCKET_ENV),
         yaml_vars.get("managed_xprof_gcs_bucket"),
@@ -365,13 +323,13 @@ def load_config(
     remote_yaml = yaml_vars.get("remote_k8s_context")
 
     is_bool = _is_bool_flag(remote_raw)
-    remote_k8s_context = _resolve_str_flag(
+    remote_k8s_context = resolve_str_option(
         None if is_bool else remote_raw,
         None if _is_bool_flag(remote_env) else remote_env,
         None if _is_bool_flag(remote_yaml) else remote_yaml,
         default="",
     )
-    enable_remote_k8s = _resolve_bool_flag(
+    enable_remote_k8s = resolve_bool_option(
         remote_raw if is_bool else (True if remote_k8s_context else None),
         os.environ.get("REMOTE_K8S"),
         yaml_vars.get("remote_k8s"),

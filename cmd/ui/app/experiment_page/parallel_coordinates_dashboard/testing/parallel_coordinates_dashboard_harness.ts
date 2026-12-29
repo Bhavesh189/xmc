@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import { ComponentHarness } from '@angular/cdk/testing';
+import { ComponentHarness, TestElement } from '@angular/cdk/testing';
 import { MatSelectHarness } from '@angular/material/select/testing';
 import { MatRowHarness, MatTableHarness } from '@angular/material/table/testing';
 
@@ -145,5 +145,39 @@ export class ParallelCoordinatesDashboardHarness extends ComponentHarness {
   async isPageNavDisabled(testId: string): Promise<boolean> {
     const btn = await this.locatorForOptional(`[data-testid="${testId}"]`)();
     return btn ? btn.getProperty<boolean>('disabled') : false;
+  }
+
+  private async getRowEl(rowIndex: number): Promise<TestElement | null> {
+    const rows = await this.getRows();
+    return rows[rowIndex] ? rows[rowIndex].host() : null;
+  }
+  async dispatchRowEvent(
+    rowIndex: number,
+    event: string,
+    data?: Record<string, string>,
+  ): Promise<void> {
+    await (await this.getRowEl(rowIndex))?.dispatchEvent(event, data);
+  }
+  async clickRow(rowIndex: number): Promise<void> {
+    await (await this.getRowEl(rowIndex))?.click();
+  }
+  async getRowAttr(rowIndex: number, attr: string): Promise<string | null> {
+    return (await this.getRowEl(rowIndex))?.getAttribute(attr) ?? null;
+  }
+  async hasRowClass(rowIndex: number, className: string): Promise<boolean> {
+    return (await (await this.getRowEl(rowIndex))?.hasClass(className)) ?? false;
+  }
+  async clickPinButton(rowIndex: number): Promise<void> {
+    await (await this.locatorForAll('[data-testid="pin-row-btn"]')())[rowIndex]?.click();
+  }
+  async clickWidLink(rowIndex: number): Promise<void> {
+    await (
+      await this.locatorForAll('[data-testid="trajectory-row"] .work-unit-link')()
+    )[rowIndex]?.click();
+  }
+  async pressWidLinkKey(rowIndex: number, key: string): Promise<void> {
+    await (
+      await this.locatorForAll('[data-testid="trajectory-row"] .work-unit-link')()
+    )[rowIndex]?.dispatchEvent('keydown', { key });
   }
 }

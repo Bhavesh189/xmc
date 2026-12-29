@@ -77,6 +77,8 @@ Inside `RunInTransaction` (and `RunInSerializableTransaction`), the callback rec
 type Transaction struct {
     WorkUnits      WorkUnitTxRepository
     Experiments    ExperimentTxRepository
+    Artifacts      ArtifactTxRepository
+    Charts         ChartTxRepository
     XIDs           XidTxRepository
     Operations     OperationTxRepository
     StatusMessages StatusMessageTxRepository

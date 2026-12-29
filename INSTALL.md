@@ -445,14 +445,60 @@ For direct control over your infrastructure:
    - Cloud Storage FUSE CSI driver add-on enabled on the GKE cluster (required for GCS volumes).
    - Database backend: Cloud Spanner database instance (default) or a network-reachable Strictly-BYO PostgreSQL 16+ server with pre-created `ess` and `xid` databases (see [Strictly-BYO PostgreSQL Setup & Operations (GKE)](#strictly-byo-postgresql-setup--operations-gke)).
    - Memorystore Redis cache (or enable the in-cluster Redis fallback via `redis.inCluster.enabled: true` with a strong `redisPassword` for VPC-isolated clusters).
-2. **Deploy Helm Release**: Point your local kubeconfig context to the cluster and deploy the application chart:
+   - Google Service Accounts (GSAs) for XMC workloads: a primary workload GSA, a Health Service GSA, and a Log Monitor GSA. When using Cloud Spanner, grant `roles/spanner.databaseUser` to the workload GSA and Health Service GSA on both the `ess` and `xid` databases, and to the Log Monitor GSA on the `ess` database.
+2. **Bind Workload Identity**: Ensure the Google Service Accounts provisioned in Step 1 exist (and hold `roles/spanner.databaseUser` on the required Cloud Spanner databases when using Spanner), then grant `roles/iam.workloadIdentityUser` for every Kubernetes ServiceAccount annotated by `deploy/helm`:
+
+   | Kubernetes ServiceAccount (`${NAMESPACE}/<ksa>`) | Helm Value | Target Google Service Account | Notes |
+   | :--- | :--- | :--- | :--- |
+   | `experiment-server`, `actuator-service-account`, `reconciler-service-account`, `rod-data-provider-service-account`, `xid-service`, `xmc-bridge-sa` | `gcpServiceAccount` | Workload GSA | Enabled by default. Omitting `rod-data-provider-service-account` causes Cloud Spanner `403 PermissionDenied` errors on ROD. |
+   | `dashboard-service-account` | `dashboardService.gcpServiceAccount` | Workload GSA | Optional (`dashboardServiceDeployment.enabled: true`). Defaults to `""` with no fallback to `gcpServiceAccount`, so set `dashboardService.gcpServiceAccount` explicitly to the workload GSA when enabling the dashboard. |
+   | `health-service-account` | `healthService.gcpServiceAccount` | Health Service GSA | Enabled by default (`healthServiceDeployment.enabled: true`). Needs `roles/spanner.databaseUser` on `ess` and `xid` when using Spanner. |
+   | `log-monitor-service-account` | `logMonitor.gcpServiceAccount` | Log Monitor GSA | Enabled by default (`logMonitorDeployment.enabled: true`). Needs `roles/spanner.databaseUser` on `ess` when using Spanner. |
+   | `xmc-study-controller` | `parameters.studyControllerServiceAccount` (`xmc-profile`) | Study Controller GSA | Only required when enabling the optional `hpo` component in `stable-2026b`. |
+
+   Bind every service account enabled by default before installing the chart:
+
+   ```bash
+   PROJECT_ID="YOUR_PROJECT_ID"
+   NAMESPACE="xmc"
+   WORKLOAD_GSA_EMAIL="xmc-wl-sa@${PROJECT_ID}.iam.gserviceaccount.com"
+   HEALTH_GSA_EMAIL="xmc-hs-sa@${PROJECT_ID}.iam.gserviceaccount.com"
+   LOG_MONITOR_GSA_EMAIL="xmc-lm-sa@${PROJECT_ID}.iam.gserviceaccount.com"
+
+   # Workload GSA (also include dashboard-service-account when dashboardServiceDeployment.enabled=true)
+   for ksa in \
+     experiment-server \
+     actuator-service-account \
+     reconciler-service-account \
+     rod-data-provider-service-account \
+     xid-service \
+     xmc-bridge-sa; do
+     gcloud iam service-accounts add-iam-policy-binding "${WORKLOAD_GSA_EMAIL}" \
+       --project="${PROJECT_ID}" \
+       --role="roles/iam.workloadIdentityUser" \
+       --member="serviceAccount:${PROJECT_ID}.svc.id.goog[${NAMESPACE}/${ksa}]"
+   done
+
+   # Health Service GSA (enabled by default)
+   gcloud iam service-accounts add-iam-policy-binding "${HEALTH_GSA_EMAIL}" \
+     --project="${PROJECT_ID}" \
+     --role="roles/iam.workloadIdentityUser" \
+     --member="serviceAccount:${PROJECT_ID}.svc.id.goog[${NAMESPACE}/health-service-account]"
+
+   # Log Monitor GSA (enabled by default)
+   gcloud iam service-accounts add-iam-policy-binding "${LOG_MONITOR_GSA_EMAIL}" \
+     --project="${PROJECT_ID}" \
+     --role="roles/iam.workloadIdentityUser" \
+     --member="serviceAccount:${PROJECT_ID}.svc.id.goog[${NAMESPACE}/log-monitor-service-account]"
+   ```
+3. **Deploy Helm Release**: Point your local kubeconfig context to the cluster and deploy the application chart:
    ```bash
    helm upgrade --install xmc ./deploy/helm -n xmc --create-namespace -f my-values.yaml
    ```
    *(For PostgreSQL deployments with `database.postgres.runMigrations: true`, add `--wait --wait-for-jobs --timeout 10m` so Helm blocks until the `postgres-migrations-r<revision>` Job completes.)*
    *For details on configuring values, refer to [deploy/helm/values.yaml](deploy/helm/values.yaml).*
    `xmc-bridge` is a mandatory controller in `1.0.0+`: set `xmc_bridge_custom_image` (and `ingestion_gateway_custom_image`, which `xmc-bridge` uses as the default Ingestion Gateway image) like the other `*_custom_image` values. When `xmc_bridge_custom_image` is empty the chart derives `us-docker.pkg.dev/<projectId>/xmc/xmc-bridge-<environment>:<imageTag>`, which only matches the push commands above if `<LOCATION>` is `us` and `imageTag` equals `BUILD_TAG`.
-3. **Install Optional Catalog Components (`stable-2026a` Profile)**: Every optional catalog component (`redpanda`, `clickhouse`, `ingestion-gateway`) is **disabled by default**. Create a `profile-values.yaml` that enables the ones you need (see the example in Approach 2, step 3), then install the [`stable-2026a` catalog profile](deploy/profiles/stable-2026a/README.md):
+4. **Install Optional Catalog Components (`stable-2026a` Profile)**: Every optional catalog component (`redpanda`, `clickhouse`, `ingestion-gateway`) is **disabled by default**. Create a `profile-values.yaml` that enables the ones you need (see the example in Approach 2, step 3), then install the [`stable-2026a` catalog profile](deploy/profiles/stable-2026a/README.md):
    ```bash
    helm upgrade --install --reset-then-reuse-values xmc-profile ./deploy/profiles/stable-2026a -n xmc -f profile-values.yaml
    ```

@@ -20,6 +20,7 @@ import argparse
 import io
 import json
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -81,6 +82,14 @@ class AssumptionViolationTest(unittest.TestCase):
                     self.assertIsNone(reason)
                 else:
                     self.assertIn(expected, reason or "")
+
+    def test_hostile_text_is_scanned_in_bounded_time(self) -> None:
+        size = 65_536  # GitHub's limit for a PR description.
+        for text in ("`" * size + "a", "` " * (size // 2), "``a`" * (size // 4)):
+            with self.subTest(text[:8]):
+                start = time.monotonic()
+                cli.assumption_violation(text)
+                self.assertLess(time.monotonic() - start, 5.0)
 
 
 class CheckBodyTest(unittest.TestCase):
@@ -186,6 +195,10 @@ class CheckBodyTest(unittest.TestCase):
         text = _body() + "\n- trailer bullet after TAG\n# Title\n- after h1"
         self.assertEqual(_violations(text), [])
 
+    def test_closing_hashes_and_spaces_are_not_part_of_the_title(self) -> None:
+        text = _body().replace("## Summary\n", "## Summary ## \t\n")
+        self.assertEqual(_violations(text), [])
+
     def test_level_three_heading_stays_in_section(self) -> None:
         text = _body(f"### Details\n{_VALID_ASSUMPTION}\n- bad")
         self.assertEqual([v["text"] for v in _violations(text)], ["bad"])
@@ -244,7 +257,9 @@ class CliTest(unittest.TestCase):
 
     def _run(self, *argv: str, stdin: str = "") -> tuple[int, dict]:
         code, out, err = self._run_raw(*argv, stdin=stdin)
-        return code, json.loads(out or err)
+        used, unused = (err, out) if code else (out, err)
+        self.assertEqual(unused, "")
+        return code, json.loads(used)
 
     def test_body_file_success(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -301,6 +316,39 @@ class CliTest(unittest.TestCase):
             cli.check_pr_body(argparse.Namespace(body_file="/nonexistent/pr_body.md"))
         self.assertIn("Cannot read PR body file", ctx.exception.message)
         self.assertIn("--body-file", ctx.exception.instruction)
+
+    def test_oversized_input_is_a_handled_error(self) -> None:
+        largest = "é" * cli.MAX_BODY_CHARS
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "pr_body.md"
+            for body_file in (str(path), "-"):
+                for text, too_large in ((largest, False), (largest + "x", True)):
+                    path.write_text(text, encoding="utf-8")
+                    with (
+                        self.subTest(body_file=body_file, too_large=too_large),
+                        mock.patch("sys.stdin", io.StringIO(text)),
+                    ):
+                        if too_large:
+                            with self.assertRaisesRegex(HandledError, "exceeds"):
+                                cli.read_body(body_file)
+                        else:
+                            self.assertEqual(len(cli.read_body(body_file)), len(text))
+
+    def test_undecodable_or_invalid_inputs_are_handled_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "pr_body.md"
+            path.write_bytes(b"\xff\xfe")
+            for body_file in (str(path), "nul\0byte.md"):
+                with self.subTest(body_file), self.assertRaisesRegex(HandledError, "Cannot read"):
+                    cli.read_body(body_file)
+        undecodable = io.TextIOWrapper(io.BytesIO(b"\xff"), encoding="utf-8")
+        for stdin, reason in ((undecodable, "Cannot read"), (None, "stdin is closed")):
+            with (
+                self.subTest(reason),
+                mock.patch("sys.stdin", stdin),
+                self.assertRaisesRegex(HandledError, reason),
+            ):
+                cli.read_body("-")
 
 
 if __name__ == "__main__":
