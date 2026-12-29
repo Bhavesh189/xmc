@@ -8,6 +8,10 @@
 - <!-- Bulleted highlight of structural code adjustments -->
 - <!-- Targeted package, binary, or deployment modifications -->
 
+## Screenshots
+<!-- Required when production UI files (cmd/ui/app, styles.scss, index.html) change; CI checks this. Otherwise delete this section. -->
+<!-- Show each affected page. Mocked data is fine if you say so. If nothing visible changes, write: None — <reason> -->
+
 ## Assumptions
 <!-- List each assumption as: `<assumption> — <why it was assumed> — <impact if wrong>` -->
 <!-- Replace the bullet below with `None — requirements were fully specified.` when no assumptions were made. -->

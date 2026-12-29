@@ -222,8 +222,18 @@ def check_body(text: str) -> dict[str, Any]:
     }
 
 
-def _read_body(body_file: str) -> str:
-    """Reads the PR body from a file path, or stdin when body_file is '-'."""
+def read_body(body_file: str) -> str:
+    """Reads the PR body from a file path, or stdin when body_file is '-'.
+
+    Args:
+        body_file: Path of a UTF-8 markdown file, or '-'.
+
+    Returns:
+        PR body text.
+
+    Raises:
+        HandledError: If the file cannot be read.
+    """
     if body_file == "-":
         return sys.stdin.read()
     try:
@@ -245,7 +255,7 @@ def check_pr_body(args: argparse.Namespace) -> dict[str, Any]:
     Returns:
         Result of check_body.
     """
-    return check_body(_read_body(args.body_file))
+    return check_body(read_body(args.body_file))
 
 
 def build_parser() -> argparse.ArgumentParser:
