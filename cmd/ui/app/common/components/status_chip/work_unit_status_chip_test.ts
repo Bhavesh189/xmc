@@ -183,21 +183,21 @@ describe('work_unit_status_chip', () => {
     }
   });
 
-  it('renders mapped STOPPED, PARTIALLY_FAILED, RESTARTING, COMPLETED, FAILED, and UNKNOWN states in StatusChip', async () => {
-    const cases: ReadonlyArray<{
-      readonly state: string;
-      readonly expectedText: string;
-      readonly expectedClass: string;
-    }> = [
-      { state: 'STOPPED', expectedText: 'Stopped', expectedClass: 'black' },
-      { state: 'PARTIALLY_FAILED', expectedText: 'Failed', expectedClass: 'red' },
-      { state: 'RESTARTING', expectedText: 'Restarting', expectedClass: 'yellow' },
-      { state: 'COMPLETED', expectedText: 'Completed', expectedClass: 'green' },
-      { state: 'FAILED', expectedText: 'Failed', expectedClass: 'red' },
-      { state: 'UNRECOGNIZED', expectedText: 'Unknown', expectedClass: 'yellow' },
-    ];
+  const RENDERING_CASES: ReadonlyArray<{
+    readonly state: string;
+    readonly expectedText: string;
+    readonly expectedClass: string;
+  }> = [
+    { state: 'STOPPED', expectedText: 'Stopped', expectedClass: 'black' },
+    { state: 'PARTIALLY_FAILED', expectedText: 'Failed', expectedClass: 'red' },
+    { state: 'RESTARTING', expectedText: 'Restarting', expectedClass: 'yellow' },
+    { state: 'COMPLETED', expectedText: 'Completed', expectedClass: 'green' },
+    { state: 'FAILED', expectedText: 'Failed', expectedClass: 'red' },
+    { state: 'UNRECOGNIZED', expectedText: 'Unknown', expectedClass: 'yellow' },
+  ];
 
-    for (const tc of cases) {
+  for (const tc of RENDERING_CASES) {
+    it(`renders mapped ${tc.state} state in StatusChip`, async () => {
       bootstrap(StatusChip, { status: mapWorkUnitStateToStatusOption(tc.state) });
       const chipHarness = await getHarness(MatChipHarness);
       const text = await chipHarness.getText();
@@ -206,6 +206,6 @@ describe('work_unit_status_chip', () => {
       expect(text).toBe(tc.expectedText);
       expect(text.toLowerCase()).not.toContain('early stopped');
       expect(await host.hasClass(tc.expectedClass)).toBe(true);
-    }
-  });
+    });
+  }
 });
