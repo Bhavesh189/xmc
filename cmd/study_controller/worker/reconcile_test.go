@@ -79,27 +79,28 @@ func (s *recordingScheduler) CancelDelayedMessage(ctx context.Context, dedupKey 
 }
 
 type fakeExperimentReader struct {
-	exp                *spb.Experiment
-	err                error
-	gotName            string
-	workUnits          []*spb.WorkUnit
-	listErr            error
-	listCalls          int
-	listFn             func(context.Context, string) ([]*spb.WorkUnit, error)
-	batchReqs          []*spb.BatchCreateWorkUnitsRequest
-	batchErr           error
-	batchFn            func(context.Context, *spb.BatchCreateWorkUnitsRequest) (*spb.BatchCreateWorkUnitsResponse, error)
-	updateLaunchCalls  []spb.ExperimentStatus_LaunchState
-	updateLaunchResp   *spb.Experiment
-	updateLaunchErr    error
-	updateLaunchFn     func(context.Context, string, spb.ExperimentStatus_LaunchState) (*spb.Experiment, error)
-	completeFinalCalls []string
-	completeFinalResp  *spb.Experiment
-	completeFinalErr   error
-	completeFinalFn    func(context.Context, string) (*spb.Experiment, error)
-	heartbeatCalls     []string
-	heartbeatErr       error
-	heartbeatFn        func(context.Context, string) error
+	exp                  *spb.Experiment
+	err                  error
+	gotName              string
+	workUnits            []*spb.WorkUnit
+	listErr              error
+	listCalls            int
+	listFn               func(context.Context, string) ([]*spb.WorkUnit, error)
+	batchReqs            []*spb.BatchCreateWorkUnitsRequest
+	batchErr             error
+	batchFn              func(context.Context, *spb.BatchCreateWorkUnitsRequest) (*spb.BatchCreateWorkUnitsResponse, error)
+	updateLaunchCalls    []spb.ExperimentStatus_LaunchState
+	updateLaunchResp     *spb.Experiment
+	updateLaunchErr      error
+	updateLaunchFn       func(context.Context, string, spb.ExperimentStatus_LaunchState) (*spb.Experiment, error)
+	completeFinalCalls   []string
+	completeFinalResults []*spb.StudyResult
+	completeFinalResp    *spb.Experiment
+	completeFinalErr     error
+	completeFinalFn      func(context.Context, string, *spb.StudyResult) (*spb.Experiment, error)
+	heartbeatCalls       []string
+	heartbeatErr         error
+	heartbeatFn          func(context.Context, string) error
 }
 
 func (f *fakeExperimentReader) GetExperiment(_ context.Context, name string) (*spb.Experiment, error) {
@@ -154,10 +155,11 @@ func (f *fakeExperimentReader) UpdateExperimentLaunchState(ctx context.Context, 
 	}, nil
 }
 
-func (f *fakeExperimentReader) CompleteStudyFinalization(ctx context.Context, name string) (*spb.Experiment, error) {
+func (f *fakeExperimentReader) CompleteStudyFinalization(ctx context.Context, name string, result *spb.StudyResult) (*spb.Experiment, error) {
 	f.completeFinalCalls = append(f.completeFinalCalls, name)
+	f.completeFinalResults = append(f.completeFinalResults, result)
 	if f.completeFinalFn != nil {
-		return f.completeFinalFn(ctx, name)
+		return f.completeFinalFn(ctx, name, result)
 	}
 	if f.completeFinalErr != nil {
 		return nil, f.completeFinalErr
@@ -185,22 +187,23 @@ func (f *fakeExperimentReader) RecordStudyReconcileHeartbeat(ctx context.Context
 }
 
 type fakeStudyEngine struct {
-	calls             int
-	xid               int64
-	cfg               *spb.StudyConfig
-	err               error
-	onCreate          func()
-	suggestCalls      []suggestCall
-	suggestions       []study.TrialSuggestion
-	suggestErr        error
-	suggestFn         func(context.Context, string, int32, string) ([]study.TrialSuggestion, error)
-	listTerminalCalls []string
-	terminalTrialIDs  map[string]bool
-	listTerminalErr   error
-	completeCalls     []study.CompleteTrialParams
-	completeErr       error
-	completeFn        func(context.Context, study.CompleteTrialParams) error
-	rpcOrder          []string
+	calls               int
+	xid                 int64
+	cfg                 *spb.StudyConfig
+	err                 error
+	onCreate            func()
+	suggestCalls        []suggestCall
+	suggestions         []study.TrialSuggestion
+	suggestErr          error
+	suggestFn           func(context.Context, string, int32, string) ([]study.TrialSuggestion, error)
+	listTerminalCalls   []string
+	terminalTrialIDs    map[string]bool
+	terminalTrialStates map[string]study.TrialState
+	listTerminalErr     error
+	completeCalls       []study.CompleteTrialParams
+	completeErr         error
+	completeFn          func(context.Context, study.CompleteTrialParams) error
+	rpcOrder            []string
 }
 
 type suggestCall struct {
@@ -234,17 +237,22 @@ func (f *fakeStudyEngine) SuggestTrials(ctx context.Context, studyName string, c
 	return f.suggestions, nil
 }
 
-func (f *fakeStudyEngine) ListTerminalTrialIDs(_ context.Context, studyName string) (map[string]bool, error) {
+func (f *fakeStudyEngine) ListTerminalTrialStates(_ context.Context, studyName string) (map[string]study.TrialState, error) {
 	f.rpcOrder = append(f.rpcOrder, "list")
 	f.listTerminalCalls = append(f.listTerminalCalls, studyName)
 	if f.listTerminalErr != nil {
 		return nil, f.listTerminalErr
 	}
-	if f.terminalTrialIDs == nil {
+	if f.terminalTrialIDs == nil && f.terminalTrialStates == nil {
 		return nil, nil
 	}
-	cloned := make(map[string]bool, len(f.terminalTrialIDs))
+	cloned := make(map[string]study.TrialState, len(f.terminalTrialIDs)+len(f.terminalTrialStates))
 	for k, v := range f.terminalTrialIDs {
+		if v {
+			cloned[k] = study.TrialStateSucceeded
+		}
+	}
+	for k, v := range f.terminalTrialStates {
 		cloned[k] = v
 	}
 	return cloned, nil
@@ -1380,7 +1388,7 @@ func TestESSReconciler_LastTrialDelivery(t *testing.T) {
 			exp:       studyExperiment(spb.ExperimentStatus_INACTIVE, spb.ExperimentStatus_COMPLETED, true, cfg),
 			workUnits: []*spb.WorkUnit{makeTrialWU("1", spb.WorkUnitStatus_COMPLETED), makeTrialWU("2", spb.WorkUnitStatus_FAILED)},
 		}
-		reader.completeFinalFn = func(context.Context, string) (*spb.Experiment, error) {
+		reader.completeFinalFn = func(context.Context, string, *spb.StudyResult) (*spb.Experiment, error) {
 			reader.exp = studyExperiment(spb.ExperimentStatus_INACTIVE, spb.ExperimentStatus_COMPLETED, false, cfg)
 			return reader.exp, nil
 		}
@@ -2091,4 +2099,121 @@ func TestHandleTask_AlwaysFailingStudyBoundsWaitingTicks(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestFinalizeStudyResult(t *testing.T) {
+	baseTime := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	settledAt := baseTime.Add(-time.Minute)
+	wu := func(wid int64, trialID string, st spb.WorkUnitStatus_WorkUnitState) *spb.WorkUnit {
+		return &spb.WorkUnit{
+			Name:    fmt.Sprintf("experiments/42/workUnits/%d", wid),
+			TrialId: trialID,
+			CurrentWorkUnitExecution: &spb.WorkUnitExecution{
+				Status:       &spb.WorkUnitStatus{State: st, StateUpdateTime: timestamppb.New(settledAt)},
+				CompleteTime: timestamppb.New(settledAt),
+			},
+		}
+	}
+	cfgForGoal := func(goal spb.MetricSpec_GoalType) *spb.StudyConfig {
+		return &spb.StudyConfig{Metrics: []*spb.MetricSpec{{MetricId: "obj", Goal: goal}}}
+	}
+
+	tests := []struct {
+		name           string
+		goal           spb.MetricSpec_GoalType
+		workUnits      []*spb.WorkUnit
+		terminalStates map[string]study.TrialState
+		values         []metricsquery.WorkUnitMetricValue
+		want           *spb.StudyResult
+	}{
+		{
+			name:           "maximize picks highest objective",
+			goal:           spb.MetricSpec_MAXIMIZE,
+			workUnits:      []*spb.WorkUnit{wu(1, "t1", spb.WorkUnitStatus_COMPLETED), wu(2, "t2", spb.WorkUnitStatus_COMPLETED)},
+			terminalStates: map[string]study.TrialState{"t1": study.TrialStateSucceeded, "t2": study.TrialStateSucceeded},
+			values:         []metricsquery.WorkUnitMetricValue{{WorkUnitID: 1, Value: 0.4, Step: 2}, {WorkUnitID: 2, Value: 0.9, Step: 5}},
+			want:           &spb.StudyResult{Outcome: spb.StudyResult_BEST_TRIAL_FOUND, BestTrial: &spb.StudyResult_BestTrial{WorkUnit: "experiments/42/workUnits/2", TrialId: "t2", ObjectiveValue: 0.9, Step: 5}},
+		},
+		{
+			name:           "minimize picks lowest including real zero",
+			goal:           spb.MetricSpec_MINIMIZE,
+			workUnits:      []*spb.WorkUnit{wu(1, "t1", spb.WorkUnitStatus_COMPLETED), wu(2, "t2", spb.WorkUnitStatus_COMPLETED)},
+			terminalStates: map[string]study.TrialState{"t1": study.TrialStateSucceeded, "t2": study.TrialStateSucceeded},
+			values:         []metricsquery.WorkUnitMetricValue{{WorkUnitID: 1, Value: 0.25, Step: 1}, {WorkUnitID: 2, Value: 0.0, Step: 3}},
+			want:           &spb.StudyResult{Outcome: spb.StudyResult_BEST_TRIAL_FOUND, BestTrial: &spb.StudyResult_BestTrial{WorkUnit: "experiments/42/workUnits/2", TrialId: "t2", ObjectiveValue: 0.0, Step: 3}},
+		},
+		{
+			name:           "tie breaks to lowest work unit ID regardless of list order",
+			goal:           spb.MetricSpec_MAXIMIZE,
+			workUnits:      []*spb.WorkUnit{wu(5, "t5", spb.WorkUnitStatus_COMPLETED), wu(2, "t2", spb.WorkUnitStatus_COMPLETED)},
+			terminalStates: map[string]study.TrialState{"t5": study.TrialStateSucceeded, "t2": study.TrialStateSucceeded},
+			values:         []metricsquery.WorkUnitMetricValue{{WorkUnitID: 5, Value: 0.8, Step: 9}, {WorkUnitID: 2, Value: 0.8, Step: 4}},
+			want:           &spb.StudyResult{Outcome: spb.StudyResult_BEST_TRIAL_FOUND, BestTrial: &spb.StudyResult_BestTrial{WorkUnit: "experiments/42/workUnits/2", TrialId: "t2", ObjectiveValue: 0.8, Step: 4}},
+		},
+		{
+			name:           "infeasible trial with late ClickHouse data and missing-metric trial cannot win",
+			goal:           spb.MetricSpec_MAXIMIZE,
+			workUnits:      []*spb.WorkUnit{wu(1, "t-infeas", spb.WorkUnitStatus_COMPLETED), wu(2, "t-nometer", spb.WorkUnitStatus_COMPLETED), wu(3, "t-ok", spb.WorkUnitStatus_COMPLETED)},
+			terminalStates: map[string]study.TrialState{"t-infeas": study.TrialStateInfeasible, "t-nometer": study.TrialStateSucceeded, "t-ok": study.TrialStateSucceeded},
+			values:         []metricsquery.WorkUnitMetricValue{{WorkUnitID: 1, Value: 99.0, Step: 1}, {WorkUnitID: 3, Value: 0.5, Step: 2}},
+			want:           &spb.StudyResult{Outcome: spb.StudyResult_BEST_TRIAL_FOUND, BestTrial: &spb.StudyResult_BestTrial{WorkUnit: "experiments/42/workUnits/3", TrialId: "t-ok", ObjectiveValue: 0.5, Step: 2}},
+		},
+		{
+			name:           "no eligible trial when all infeasible or unmeasured",
+			goal:           spb.MetricSpec_MAXIMIZE,
+			workUnits:      []*spb.WorkUnit{wu(1, "t-fail", spb.WorkUnitStatus_FAILED), wu(2, "t-infeas", spb.WorkUnitStatus_COMPLETED), wu(3, "t-synth", spb.WorkUnitStatus_COMPLETED)},
+			terminalStates: map[string]study.TrialState{"t-fail": study.TrialStateInfeasible, "t-infeas": study.TrialStateInfeasible, "t-synth": study.TrialStateSucceeded},
+			values:         []metricsquery.WorkUnitMetricValue{{WorkUnitID: 2, Value: 10.0, Step: 1}},
+			want:           &spb.StudyResult{Outcome: spb.StudyResult_NO_ELIGIBLE_TRIAL},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			sched := redisclient.NewFakeClient()
+			reader := &fakeExperimentReader{
+				exp:       studyExperiment(spb.ExperimentStatus_INACTIVE, spb.ExperimentStatus_COMPLETED, true, cfgForGoal(tc.goal)),
+				workUnits: tc.workUnits,
+			}
+			engine := &fakeStudyEngine{terminalTrialStates: tc.terminalStates}
+			metrics := &fakeObjectiveMetricsReader{values: tc.values}
+			reconcile, _ := NewESSReconciler(reader, engine, sched, metrics, WithClock(func() time.Time { return baseTime }))
+
+			delay, err := reconcile(context.Background(), 42)
+			if err != nil || delay != 0 {
+				t.Fatalf("reconcile() = (%v, %v), want (0, nil)", delay, err)
+			}
+			if len(reader.completeFinalResults) != 1 {
+				t.Fatalf("completeFinalResults = %v, want 1 call", reader.completeFinalResults)
+			}
+			if diff := cmp.Diff(tc.want, reader.completeFinalResults[0], protocmp.Transform()); diff != "" {
+				t.Errorf("StudyResult mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+
+	t.Run("ClickHouse outage during finalize leaves pending true and retries", func(t *testing.T) {
+		sched := redisclient.NewFakeClient()
+		reader := &fakeExperimentReader{
+			exp:       studyExperiment(spb.ExperimentStatus_INACTIVE, spb.ExperimentStatus_COMPLETED, true, cfgForGoal(spb.MetricSpec_MAXIMIZE)),
+			workUnits: []*spb.WorkUnit{wu(1, "t1", spb.WorkUnitStatus_COMPLETED)},
+		}
+		engine := &fakeStudyEngine{terminalTrialStates: map[string]study.TrialState{"t1": study.TrialStateSucceeded}}
+		metrics := &fakeObjectiveMetricsReader{err: errors.New("clickhouse unavailable")}
+		reconcile, _ := NewESSReconciler(reader, engine, sched, metrics, WithClock(func() time.Time { return baseTime }))
+
+		delay, err := reconcile(context.Background(), 42)
+		if err != nil || delay != defaultReconcileTickDelay || len(reader.completeFinalCalls) != 0 {
+			t.Fatalf("outage tick: delay=%v err=%v finalCalls=%v, want retry without finalizing", delay, err, reader.completeFinalCalls)
+		}
+		metrics.err, metrics.values = nil, []metricsquery.WorkUnitMetricValue{{WorkUnitID: 1, Value: 0.75, Step: 6}}
+		delay, err = reconcile(context.Background(), 42)
+		if err != nil || delay != 0 || len(reader.completeFinalResults) != 1 {
+			t.Fatalf("recovery tick: delay=%v err=%v results=%v", delay, err, reader.completeFinalResults)
+		}
+		want := &spb.StudyResult{Outcome: spb.StudyResult_BEST_TRIAL_FOUND, BestTrial: &spb.StudyResult_BestTrial{WorkUnit: "experiments/42/workUnits/1", TrialId: "t1", ObjectiveValue: 0.75, Step: 6}}
+		if diff := cmp.Diff(want, reader.completeFinalResults[0], protocmp.Transform()); diff != "" {
+			t.Errorf("recovery StudyResult mismatch (-want +got):\n%s", diff)
+		}
+	})
 }

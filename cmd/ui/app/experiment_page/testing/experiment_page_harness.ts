@@ -19,6 +19,7 @@ import { LoadingBarHarness } from 'app/common/components/loading_bar/testing/loa
 import { ParallelCoordinatesDashboardHarness } from 'app/experiment_page/parallel_coordinates_dashboard/testing/parallel_coordinates_dashboard_harness';
 import { WorkUnitsTableHarness } from 'app/experiment_page/work_units_table/testing/work_units_table_harness';
 
+import { StudyAlgorithmScorecardHarness } from '../study_scorecards/testing/study_algorithm_scorecard_harness';
 import { StudyBudgetScorecardHarness } from '../study_scorecards/testing/study_budget_scorecard_harness';
 import { StudyConfigSummaryHarness } from '../study_scorecards/testing/study_config_summary_harness';
 
@@ -50,6 +51,9 @@ export class ExperimentPageHarness extends ComponentHarness {
   );
   private readonly _tabGroup = this.locatorFor(MatTabGroupHarness);
   private readonly _studyBudgetScorecard = this.locatorForOptional(StudyBudgetScorecardHarness);
+  private readonly _studyAlgorithmScorecard = this.locatorForOptional(
+    StudyAlgorithmScorecardHarness,
+  );
   private readonly _parallelDashboard = this.locatorForOptional(
     ParallelCoordinatesDashboardHarness,
   );
@@ -185,6 +189,18 @@ export class ExperimentPageHarness extends ComponentHarness {
     const card = await this._studyBudgetScorecard();
     if (!card) {
       throw new Error('StudyBudgetScorecard not found.');
+    }
+    return card;
+  }
+
+  async hasStudyAlgorithmScorecard(): Promise<boolean> {
+    return !!(await this._studyAlgorithmScorecard());
+  }
+
+  async getStudyAlgorithmScorecard(): Promise<StudyAlgorithmScorecardHarness> {
+    const card = await this._studyAlgorithmScorecard();
+    if (!card) {
+      throw new Error('StudyAlgorithmScorecard not found.');
     }
     return card;
   }

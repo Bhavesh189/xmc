@@ -397,6 +397,8 @@ func TestValidateUpdateExperimentRequest(t *testing.T) {
 		{name: "immutable_experiment_type", req: withMaskPaths("title", "experiment_type"), wantErr: grpcerr.ErrInvalidArgument},
 		{name: "immutable_study_config", req: withMaskPaths("study_config"), wantErr: grpcerr.ErrInvalidArgument},
 		{name: "immutable_study_config_subfield", req: withMaskPaths("study_config.max_trial_budget"), wantErr: grpcerr.ErrInvalidArgument},
+		{name: "output_only_study_result", req: withMaskPaths("study_result"), wantErr: grpcerr.ErrInvalidArgument},
+		{name: "output_only_study_result_subfield", req: withMaskPaths("study_result.best_trial"), wantErr: grpcerr.ErrInvalidArgument},
 		{name: "path_sharing_an_immutable_prefix", req: withMaskPaths("study_configs"), wantErr: nil},
 	}
 

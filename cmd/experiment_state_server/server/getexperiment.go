@@ -138,6 +138,7 @@ func (h *ExperimentHandler) finalizeGetExperiment(ctx context.Context, xid int64
 	if err := h.driftEvaluator.Evaluate(ctx, xid, exp.GetStatus()); err != nil {
 		logging.Warn(ctx, "Failed to evaluate experiment drift", "xid", xid, "error", err)
 	}
-	logging.Info(ctx, "Fetched experiment", "experiment", exp)
+	logging.Info(ctx, "Fetched experiment", "name", exp.GetName())
+	logging.Debug(ctx, "Fetched experiment response", "name", exp.GetName(), "experiment", exp)
 	return exp
 }

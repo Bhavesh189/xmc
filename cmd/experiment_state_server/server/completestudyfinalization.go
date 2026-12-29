@@ -53,7 +53,7 @@ func (h *ExperimentHandler) CompleteStudyFinalization(ctx context.Context, req *
 		return nil, mapCompleteStudyFinalizationAuthError(err)
 	}
 
-	exp, err := experiment.CompleteStudyFinalization(ctx, h.storage, xid)
+	exp, err := experiment.CompleteStudyFinalization(ctx, h.storage, xid, req.GetStudyResult())
 	if err != nil {
 		return nil, mapCompleteStudyFinalizationError(ctx, name, err)
 	}
@@ -82,6 +82,10 @@ func mapCompleteStudyFinalizationError(ctx context.Context, name string, err err
 	if errors.Is(err, experiment.ErrCompleteFinalizationPrecondition) {
 		logging.Warn(ctx, "CompleteStudyFinalization precondition failed", "error", err)
 		return fmt.Errorf("cannot complete study finalization for %s: %w", name, err)
+	}
+	if errors.Is(err, experiment.ErrCompleteFinalizationInvalidResult) {
+		logging.Warn(ctx, "CompleteStudyFinalization study_result validation failed", "error", err)
+		return fmt.Errorf("CompleteStudyFinalization validation failed for %s: %w", name, err)
 	}
 	logging.Error(ctx, "Failed to complete study finalization in storage", "error", err)
 	return fmt.Errorf("failed to complete study finalization for %s in storage: %w (%v)", name, grpcerr.ErrInternal, err)

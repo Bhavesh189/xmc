@@ -40,16 +40,24 @@ func (h *WorkUnitHandler) ListWorkUnits(ctx context.Context, req *apipb.ListWork
 	ctx = logging.InjectOperation(ctx, "")
 	logging.Info(ctx, "Fetch work units", "request", req)
 	resp, err := h.listWorkUnitsWithStaleness(ctx, req, 0*time.Second, true)
-	logging.Info(ctx, "Fetched work units", "response", resp)
-	return resp, err
+	if err != nil {
+		return nil, err
+	}
+	logging.Info(ctx, "Fetched work units", "parent", req.GetParent(), "count", len(resp.GetWorkUnits()), "has_next_page_token", resp.GetNextPageToken() != "")
+	logging.Debug(ctx, "Fetched work units response", "parent", req.GetParent(), "response", resp)
+	return resp, nil
 }
 
 func (h *WorkUnitHandler) SearchWorkUnits(ctx context.Context, req *apipb.ListWorkUnitsRequest) (*apipb.ListWorkUnitsResponse, error) {
 	ctx = logging.InjectOperation(ctx, "")
 	logging.Info(ctx, "Search work units", "request", req)
 	resp, err := h.listWorkUnitsWithStaleness(ctx, req, workUnitSearchStaleness, false)
-	logging.Info(ctx, "Searched work units", "response", resp)
-	return resp, err
+	if err != nil {
+		return nil, err
+	}
+	logging.Info(ctx, "Searched work units", "parent", req.GetParent(), "count", len(resp.GetWorkUnits()), "has_next_page_token", resp.GetNextPageToken() != "")
+	logging.Debug(ctx, "Searched work units response", "parent", req.GetParent(), "response", resp)
+	return resp, nil
 }
 
 func (h *WorkUnitHandler) listWorkUnitsWithStaleness(ctx context.Context, req *apipb.ListWorkUnitsRequest, staleness time.Duration, allowStudyController bool) (*apipb.ListWorkUnitsResponse, error) {

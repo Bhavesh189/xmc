@@ -194,16 +194,16 @@ func decodeSuggestOperation(op *longrunningpb.Operation) ([]study.TrialSuggestio
 	return ToTrialSuggestions(resp.GetTrials())
 }
 
-// ListTerminalTrialIDs lists all trials for studyName via VizierService.ListTrials and returns the
-// set of trial IDs already in a terminal state (SUCCEEDED or INFEASIBLE).
-func (e *Engine) ListTerminalTrialIDs(ctx context.Context, studyName string) (map[string]bool, error) {
+// ListTerminalTrialStates lists all trials for studyName via VizierService.ListTrials and returns
+// the terminal state (SUCCEEDED or INFEASIBLE) of each terminal trial.
+func (e *Engine) ListTerminalTrialStates(ctx context.Context, studyName string) (map[string]study.TrialState, error) {
 	if e == nil || e.client == nil {
 		return nil, errors.New("vizier engine is not initialized")
 	}
 	if studyName == "" {
 		return nil, errors.New("vizier study name must not be empty")
 	}
-	terminal := make(map[string]bool)
+	terminal := make(map[string]study.TrialState)
 	seenTokens := make(map[string]struct{})
 	var pageToken string
 	for {
@@ -227,13 +227,19 @@ func (e *Engine) ListTerminalTrialIDs(ctx context.Context, studyName string) (ma
 	}
 }
 
-func recordTerminalTrials(dst map[string]bool, trials []*vizierpb.Trial) {
+func recordTerminalTrials(dst map[string]study.TrialState, trials []*vizierpb.Trial) {
 	for _, t := range trials {
-		if !isTerminalTrialState(t.GetState()) {
+		var st study.TrialState
+		switch t.GetState() {
+		case vizierpb.Trial_SUCCEEDED:
+			st = study.TrialStateSucceeded
+		case vizierpb.Trial_INFEASIBLE:
+			st = study.TrialStateInfeasible
+		default:
 			continue
 		}
 		if id, ok := parseTrialID(t); ok {
-			dst[id] = true
+			dst[id] = st
 		}
 	}
 }

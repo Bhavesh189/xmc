@@ -143,6 +143,7 @@ describe('ExperimentPage Component', () => {
       paramMap,
       artifactService,
       dashboardService,
+      featureFlagService,
     };
   }, beforeEach);
 
@@ -228,22 +229,31 @@ describe('ExperimentPage Component', () => {
   });
 
   describe('Study scorecards and refresh recovery', () => {
-    it('does not render StudyBudgetScorecard for STANDARD experiments', async () => {
+    it('does not render study scorecards for STANDARD experiments', async () => {
       state.experimentService.getExperiment.mockReturnValue(
-        of({ ...MOCK_EXPERIMENT, experimentType: 'STANDARD' }),
+        of({
+          ...MOCK_EXPERIMENT,
+          experimentType: 'STANDARD',
+          studyConfig: { algorithm: 'RANDOM_SEARCH', maxParallelTrials: 4 },
+        }),
       );
       bootstrap(ExperimentPage);
       const harness = await getHarness(ExperimentPageHarness);
 
       expect(await harness.hasStudyBudgetScorecard()).toBe(false);
+      expect(await harness.hasStudyAlgorithmScorecard()).toBe(false);
     });
 
-    it('renders StudyBudgetScorecard for STUDY experiments', async () => {
+    it('renders StudyBudgetScorecard and StudyAlgorithmScorecard for STUDY experiments', async () => {
       state.experimentService.getExperiment.mockReturnValue(
         of({
           ...MOCK_EXPERIMENT,
           experimentType: 'STUDY',
-          studyConfig: { maxTrialBudget: 10 },
+          studyConfig: {
+            maxTrialBudget: 10,
+            algorithm: 'QUASI_RANDOM_SEARCH',
+            maxParallelTrials: 4,
+          },
           status: {
             activeState: 'ACTIVE',
             launchState: 'LAUNCHING',
@@ -258,6 +268,60 @@ describe('ExperimentPage Component', () => {
       const scorecard = await harness.getStudyBudgetScorecard();
       expect(await scorecard.getBudgetValue()).toBe('4 / 10');
       expect(await scorecard.getLifecycleLabel()).toBe('Launching');
+
+      expect(await harness.hasStudyAlgorithmScorecard()).toBe(true);
+      const algorithmCard = await harness.getStudyAlgorithmScorecard();
+      expect(await algorithmCard.getAlgorithm()).toBe('Quasi-Random Search');
+      expect(await algorithmCard.getParallelTrialsValue()).toBe('4');
+    });
+
+    it('renders StudyAlgorithmScorecard when performance dashboards are disabled', async () => {
+      state.featureFlagService.isPerformanceDashboardEnabled = false;
+      state.experimentService.getExperiment.mockReturnValue(
+        of({
+          ...MOCK_EXPERIMENT,
+          experimentType: 'STUDY',
+          studyConfig: {
+            maxTrialBudget: 20,
+            algorithm: 'GRID_SEARCH',
+            maxParallelTrials: 2,
+          },
+        }),
+      );
+      bootstrap(ExperimentPage);
+      const harness = await getHarness(ExperimentPageHarness);
+
+      expect(await harness.hasStudyBudgetScorecard()).toBe(true);
+      expect(await harness.hasStudyAlgorithmScorecard()).toBe(true);
+      const algorithmCard = await harness.getStudyAlgorithmScorecard();
+      expect(await algorithmCard.getAlgorithm()).toBe('Grid Search');
+      expect(await algorithmCard.getParallelTrialsValue()).toBe('2');
+      expect(state.dashboardService.getChartData).not.toHaveBeenCalled();
+    });
+
+    it('updates StudyAlgorithmScorecard after a refresh', async () => {
+      const initialStudy: Experiment = {
+        ...MOCK_EXPERIMENT,
+        experimentType: 'STUDY',
+        studyConfig: { algorithm: 'RANDOM_SEARCH', maxParallelTrials: 2 },
+      };
+      const refreshedStudy: Experiment = {
+        ...initialStudy,
+        studyConfig: { algorithm: 'GRID_SEARCH', maxParallelTrials: 8 },
+      };
+      state.experimentService.getExperiment
+        .mockReturnValueOnce(of(initialStudy))
+        .mockReturnValueOnce(of(refreshedStudy));
+
+      const comp = bootstrap(ExperimentPage);
+      const harness = await getHarness(ExperimentPageHarness);
+      const algorithmCard = await harness.getStudyAlgorithmScorecard();
+      expect(await algorithmCard.getAlgorithm()).toBe('Random Search');
+      expect(await algorithmCard.getParallelTrialsValue()).toBe('2');
+
+      comp.refresh();
+      expect(await algorithmCard.getAlgorithm()).toBe('Grid Search');
+      expect(await algorithmCard.getParallelTrialsValue()).toBe('8');
     });
 
     it('recovers on subsequent refresh after a failed getExperiment refresh', async () => {

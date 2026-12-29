@@ -98,4 +98,9 @@ message Experiment {
     // unset otherwise. Cannot be changed after creation.
     StudyConfig study_config = 15 [(google.api.field_behavior) = IMMUTABLE];
   }
+  // The final outcome of a STUDY experiment, written once when study
+  // finalization completes. Unset while active or finalization is pending, on
+  // FAILED studies, on non-STUDY experiments, and on studies finalized before
+  // this field existed.
+  StudyResult study_result = 16 [(google.api.field_behavior) = OUTPUT_ONLY];
 }
