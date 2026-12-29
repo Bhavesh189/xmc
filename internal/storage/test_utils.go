@@ -262,6 +262,11 @@ type MockStorage struct {
 	RecordStudyReconcileHeartbeatErr   error
 	RecordStudyReconcileHeartbeatCalls int
 	StudyLastReconcileTimes            map[int64]time.Time
+	ListStaleStudiesResp               []int64
+	ListStaleStudiesNextToken          string
+	ListStaleStudiesErr                error
+	ListStaleStudiesCalls              int
+	ListStaleStudiesFunc               func(ctx context.Context, cutoff time.Time, pageSize int, pageToken string) ([]int64, string, error)
 	UpdateWorkUnitErr                  error
 	UpdateWorkUnitRespOriginal         *essmsgpb.WorkUnit
 	UpdateWorkUnitRespReturned         *essmsgpb.WorkUnit
@@ -746,6 +751,18 @@ func (s *MockStorage) RecordStudyReconcileHeartbeat(_ context.Context, xid int64
 		s.StudyLastReconcileTimes[xid] = ts
 	}
 	return nil
+}
+
+// ListStaleStudies mocks listing stale study XIDs.
+func (s *MockStorage) ListStaleStudies(ctx context.Context, cutoff time.Time, pageSize int, pageToken string) ([]int64, string, error) {
+	s.ListStaleStudiesCalls++
+	if s.ListStaleStudiesFunc != nil {
+		return s.ListStaleStudiesFunc(ctx, cutoff, pageSize, pageToken)
+	}
+	if s.ListStaleStudiesErr != nil {
+		return nil, "", s.ListStaleStudiesErr
+	}
+	return s.ListStaleStudiesResp, s.ListStaleStudiesNextToken, nil
 }
 
 // UpdateWorkUnit mocks updating a work unit.

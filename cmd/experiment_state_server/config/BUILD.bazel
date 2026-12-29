@@ -20,4 +20,7 @@ go_test(
     name = "config_test",
     srcs = ["config_test.go"],
     embed = [":config"],
+    deps = [
+        "//internal/auth",
+    ],
 )

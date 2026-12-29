@@ -27,8 +27,6 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/wait"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/testing/protocmp"
 	spb "xmanager_cloud/api/protos/experiment"
 	"xmanager_cloud/internal/experiment/experimenttest"
@@ -168,8 +166,8 @@ func TestOSSVizier0124Integration(t *testing.T) {
 			t.Fatalf("initial ListTerminalTrialIDs() = (%v, %v), want empty map", initialTerminal, err)
 		}
 
-		// 1. Feasible completion with synthetic M1 zero FinalMeasurement.
-		feasibleParams := study.CompleteTrialParams{StudyName: studyName, TrialID: t0, MetricID: "accuracy"}
+		// 1. Feasible completion with measured FinalMeasurement.
+		feasibleParams := study.CompleteTrialParams{StudyName: studyName, TrialID: t0, MetricID: "accuracy", Value: 0.87, Step: 10}
 		if err := engine.CompleteTrial(ctx, feasibleParams); err != nil {
 			t.Fatalf("CompleteTrial(feasible %s) error = %v", t0, err)
 		}
@@ -178,8 +176,8 @@ func TestOSSVizier0124Integration(t *testing.T) {
 			t.Fatalf("GetTrial(%s) error = %v", t0, err)
 		}
 		wantMeasurement := &vizierpb.Measurement{
-			StepCount: 1,
-			Metrics:   []*vizierpb.Measurement_Metric{{MetricId: "accuracy", Value: 0.0}},
+			StepCount: 10,
+			Metrics:   []*vizierpb.Measurement_Metric{{MetricId: "accuracy", Value: 0.87}},
 		}
 		if gotT0.GetState() != vizierpb.Trial_SUCCEEDED {
 			t.Fatalf("trial %s state = %s, want SUCCEEDED", t0, gotT0.GetState())
@@ -207,15 +205,18 @@ func TestOSSVizier0124Integration(t *testing.T) {
 			t.Fatalf("ListTerminalTrialIDs() mismatch (-want +got):\n%s", diff)
 		}
 
-		// 4. Duplicate CompleteTrial triggers real server FAILED_PRECONDITION and succeeds idempotently via GetTrial.
-		_, rawDupErr := engine.client.CompleteTrial(ctx, &vizierpb.CompleteTrialRequest{
-			Name: studyName + "/trials/" + t1, TrialInfeasible: true, InfeasibleReason: "work unit failed",
-		})
-		if status.Code(rawDupErr) != codes.FailedPrecondition {
-			t.Fatalf("raw duplicate CompleteTrial() code = %s (%v), want FailedPrecondition", status.Code(rawDupErr), rawDupErr)
-		}
-		if err := engine.CompleteTrial(ctx, feasibleParams); err != nil {
+		// 4. Duplicate CompleteTrial checks GetTrial before calling CompleteTrial, so OSS Vizier does not overwrite stored values.
+		replayParams := feasibleParams
+		replayParams.Value = 0.12
+		if err := engine.CompleteTrial(ctx, replayParams); err != nil {
 			t.Fatalf("idempotent duplicate CompleteTrial(feasible %s) error = %v", t0, err)
+		}
+		gotT0After, err := engine.client.GetTrial(ctx, &vizierpb.GetTrialRequest{Name: studyName + "/trials/" + t0})
+		if err != nil {
+			t.Fatalf("GetTrial(%s after replay) error = %v", t0, err)
+		}
+		if diff := cmp.Diff(wantMeasurement, gotT0After.GetFinalMeasurement(), protocmp.Transform()); diff != "" {
+			t.Fatalf("trial %s FinalMeasurement overwritten on replay (-want +got):\n%s", t0, diff)
 		}
 		if err := engine.CompleteTrial(ctx, infeasibleParams); err != nil {
 			t.Fatalf("idempotent duplicate CompleteTrial(infeasible %s) error = %v", t1, err)
@@ -225,8 +226,8 @@ func TestOSSVizier0124Integration(t *testing.T) {
 		if _, err := engine.client.CompleteTrial(ctx, &vizierpb.CompleteTrialRequest{Name: studyName + "/trials/" + t2}); err == nil {
 			t.Fatalf("raw CompleteTrial(%s without FinalMeasurement) = nil, want server rejection", t2)
 		}
-		if err := engine.CompleteTrial(ctx, study.CompleteTrialParams{StudyName: studyName, TrialID: t2, MetricID: "accuracy"}); err != nil {
-			t.Fatalf("CompleteTrial(%s with synthetic measurement) error = %v", t2, err)
+		if err := engine.CompleteTrial(ctx, study.CompleteTrialParams{StudyName: studyName, TrialID: t2, MetricID: "accuracy", Value: 0.0, Step: 1}); err != nil {
+			t.Fatalf("CompleteTrial(%s with zero measurement) error = %v", t2, err)
 		}
 	})
 

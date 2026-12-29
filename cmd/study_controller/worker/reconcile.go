@@ -22,6 +22,8 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promauto"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protojson"
@@ -32,6 +34,7 @@ import (
 	"xmanager_cloud/internal/logging"
 	"xmanager_cloud/internal/storage/state"
 	"xmanager_cloud/internal/validator"
+	"xmanager_cloud/pkg/metricsquery"
 	"xmanager_cloud/pkg/study"
 )
 
@@ -41,7 +44,15 @@ const (
 	scheduleTimeout            = 2 * time.Second
 	heartbeatTimeout           = 5 * time.Second
 	maxBatchCreateWorkUnits    = 500
+	objectiveSettleWindow      = 15 * time.Second
+	objectiveMissingDeadline   = 5 * time.Minute
+	infeasibleReasonNoMetric   = "objective metric not reported"
 )
+
+var objectiveQueryErrorsTotal = promauto.NewCounter(prometheus.CounterOpts{
+	Name: "xmc_study_controller_objective_query_errors_total",
+	Help: "Total number of ClickHouse trial objective metric query failures in the Study Controller.",
+})
 
 // ExperimentReader fetches experiments, lists or creates work units, and updates study lifecycle
 // state in the Experiment State Server.
@@ -61,10 +72,29 @@ type StudyReconcileScheduler interface {
 	CancelDelayedMessage(ctx context.Context, dedupKey string) (cancelled bool, err error)
 }
 
+// ObjectiveMetricsReader reads each work unit's latest finite objective metric for a study.
+type ObjectiveMetricsReader interface {
+	QueryLatestByWorkUnit(ctx context.Context, xid int64, metricName string) ([]metricsquery.WorkUnitMetricValue, error)
+}
+
+// ReconcilerOption configures optional study reconciler dependencies.
+type ReconcilerOption func(*studyReconciler)
+
+// WithClock overrides the clock used for objective settle windows and missing-metric deadlines.
+func WithClock(now func() time.Time) ReconcilerOption {
+	return func(r *studyReconciler) {
+		if now != nil {
+			r.now = now
+		}
+	}
+}
+
 type studyReconciler struct {
 	reader    ExperimentReader
 	engine    study.StudyEngine
 	scheduler StudyReconcileScheduler
+	metrics   ObjectiveMetricsReader
+	now       func() time.Time
 }
 
 // NewESSReconciler returns a ReconcileFunc that re-reads each ticked experiment from ESS using
@@ -72,7 +102,7 @@ type studyReconciler struct {
 // state, schedules the next periodic reconcile tick, registers studies in engine, reports newly
 // terminal trial work units, dispatches suggested trials up to effective budget, closes launching
 // on budget or search-space exhaustion, and durably finalizes inactive studies.
-func NewESSReconciler(reader ExperimentReader, engine study.StudyEngine, scheduler StudyReconcileScheduler) (ReconcileFunc, error) {
+func NewESSReconciler(reader ExperimentReader, engine study.StudyEngine, scheduler StudyReconcileScheduler, metrics ObjectiveMetricsReader, opts ...ReconcilerOption) (ReconcileFunc, error) {
 	if reader == nil {
 		return nil, errors.New("experiment reader must not be nil")
 	}
@@ -82,7 +112,15 @@ func NewESSReconciler(reader ExperimentReader, engine study.StudyEngine, schedul
 	if scheduler == nil {
 		return nil, errors.New("study reconcile scheduler must not be nil")
 	}
-	r := &studyReconciler{reader: reader, engine: engine, scheduler: scheduler}
+	if metrics == nil {
+		return nil, errors.New("objective metrics reader must not be nil")
+	}
+	r := &studyReconciler{reader: reader, engine: engine, scheduler: scheduler, metrics: metrics, now: time.Now}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(r)
+		}
+	}
 	return r.reconcile, nil
 }
 
@@ -159,13 +197,14 @@ func (r *studyReconciler) reconcileActive(
 	if err != nil {
 		return defaultReconcileTickDelay, err
 	}
-	if err := reportTerminalTrials(ctx, r.engine, studyName, cfg, workUnits); err != nil {
+	awaiting, skipDispatch, err := r.reportTerminalTrials(ctx, xid, studyName, cfg, workUnits)
+	if err != nil {
 		return defaultReconcileTickDelay, err
 	}
-	if launchState != spb.ExperimentStatus_LAUNCHING {
+	if skipDispatch || launchState != spb.ExperimentStatus_LAUNCHING {
 		return defaultReconcileTickDelay, nil
 	}
-	return r.dispatchTrials(ctx, name, studyName, xid, cfg, workUnits)
+	return r.dispatchTrials(ctx, name, studyName, xid, cfg, workUnits, awaiting)
 }
 
 func (r *studyReconciler) dispatchTrials(
@@ -174,11 +213,13 @@ func (r *studyReconciler) dispatchTrials(
 	xid int64,
 	cfg *spb.StudyConfig,
 	workUnits []*spb.WorkUnit,
+	awaitingTrials int,
 ) (time.Duration, error) {
 	totalTrials, activeTrials, existingTrialIDs := summarizeWorkUnits(workUnits)
+	activeTrials += awaitingTrials
 	effectiveBudget := effectiveTrialBudget(cfg)
 	if totalTrials >= effectiveBudget {
-		return r.closeLaunch(ctx, name, studyName, xid, cfg)
+		return r.closeLaunch(ctx, name, studyName, xid, cfg, awaitingTrials)
 	}
 	count := min(int(cfg.GetMaxParallelTrials())-activeTrials, effectiveBudget-totalTrials, maxBatchCreateWorkUnits)
 	if count <= 0 {
@@ -190,7 +231,7 @@ func (r *studyReconciler) dispatchTrials(
 		return defaultReconcileTickDelay, err
 	}
 	if len(suggestions) == 0 {
-		return r.closeLaunch(ctx, name, studyName, xid, cfg)
+		return r.closeLaunch(ctx, name, studyName, xid, cfg, awaitingTrials)
 	}
 	reqs := buildBatchWorkUnitRequests(name, cfg.GetTrialTemplate(), suggestions, existingTrialIDs)
 	if len(reqs) == 0 {
@@ -203,7 +244,7 @@ func (r *studyReconciler) dispatchTrials(
 		return defaultReconcileTickDelay, err
 	}
 	if totalTrials+len(reqs) >= effectiveBudget {
-		return r.closeLaunch(ctx, name, studyName, xid, cfg)
+		return r.closeLaunch(ctx, name, studyName, xid, cfg, awaitingTrials)
 	}
 	return defaultReconcileTickDelay, nil
 }
@@ -213,6 +254,7 @@ func (r *studyReconciler) closeLaunch(
 	name, studyName string,
 	xid int64,
 	cfg *spb.StudyConfig,
+	awaitingTrials int,
 ) (time.Duration, error) {
 	updatedExp, err := r.reader.UpdateExperimentLaunchState(ctx, name, spb.ExperimentStatus_COMPLETED)
 	if err != nil {
@@ -221,7 +263,7 @@ func (r *studyReconciler) closeLaunch(
 	if updatedExp == nil {
 		return defaultReconcileTickDelay, fmt.Errorf("update experiment launch state %s: received nil experiment", name)
 	}
-	if updatedExp.GetStatus().GetActiveState() != spb.ExperimentStatus_ACTIVE {
+	if updatedExp.GetStatus().GetActiveState() != spb.ExperimentStatus_ACTIVE && awaitingTrials == 0 {
 		return r.finalize(ctx, name, studyName, xid, cfg)
 	}
 	return defaultReconcileTickDelay, nil
@@ -237,8 +279,12 @@ func (r *studyReconciler) finalize(
 	if err != nil {
 		return defaultReconcileTickDelay, err
 	}
-	if err := reportTerminalTrials(ctx, r.engine, studyName, cfg, workUnits); err != nil {
+	awaiting, skipDispatch, err := r.reportTerminalTrials(ctx, xid, studyName, cfg, workUnits)
+	if err != nil {
 		return defaultReconcileTickDelay, err
+	}
+	if awaiting > 0 || skipDispatch {
+		return defaultReconcileTickDelay, nil
 	}
 	if _, err := r.reader.CompleteStudyFinalization(ctx, name); err != nil {
 		return defaultReconcileTickDelay, fmt.Errorf("complete study finalization %s: %w", name, err)
@@ -297,23 +343,54 @@ func finiteParamCardinality(p *spb.ParameterSpec, limit uint64) (uint64, bool) {
 	}
 }
 
-func reportTerminalTrials(ctx context.Context, engine study.StudyEngine, studyName string, cfg *spb.StudyConfig, workUnits []*spb.WorkUnit) error {
-	terminalInVizier, err := engine.ListTerminalTrialIDs(ctx, studyName)
+type trialReportAction uint8
+
+const (
+	trialActionSkip trialReportAction = iota
+	trialActionAwaiting
+	trialActionReport
+)
+
+func (r *studyReconciler) reportTerminalTrials(ctx context.Context, xid int64, studyName string, cfg *spb.StudyConfig, workUnits []*spb.WorkUnit) (awaiting int, skipDispatch bool, err error) {
+	terminalInVizier, err := r.engine.ListTerminalTrialIDs(ctx, studyName)
 	if err != nil {
-		return err
+		return 0, false, err
 	}
 	if terminalInVizier == nil {
 		terminalInVizier = make(map[string]bool)
 	}
-	metricID := primaryMetricID(cfg)
+	now, metricID := r.now(), primaryMetricID(cfg)
+	var objectives map[int64]metricsquery.WorkUnitMetricValue
+	if hasSettledCompletedTrial(workUnits, terminalInVizier, now) {
+		objectives, skipDispatch = r.queryTrialObjectives(ctx, xid, metricID)
+	}
+	seenTrials := make(map[string]bool, len(workUnits))
 	var errs []error
 	for _, wu := range workUnits {
-		params, ok := terminalTrialCompletion(studyName, metricID, wu, terminalInVizier)
-		if !ok {
+		if wu == nil {
 			continue
 		}
-		if err := engine.CompleteTrial(ctx, params); err != nil {
+		trialID := wu.GetTrialId()
+		if trialID == "" || terminalInVizier[trialID] || seenTrials[trialID] {
+			continue
+		}
+		seenTrials[trialID] = true
+		params, action, resErr := resolveTrialCompletion(studyName, metricID, wu, now, objectives, skipDispatch)
+		if resErr != nil {
+			errs = append(errs, resErr)
+		}
+		if action == trialActionAwaiting {
+			awaiting++
+			continue
+		}
+		if action != trialActionReport {
+			continue
+		}
+		if err := r.engine.CompleteTrial(ctx, params); err != nil {
 			errs = append(errs, fmt.Errorf("complete trial %s: %w", params.TrialID, err))
+			if wu.GetCurrentWorkUnitExecution().GetStatus().GetState() == spb.WorkUnitStatus_COMPLETED {
+				awaiting++
+			}
 			if ctx.Err() != nil {
 				break
 			}
@@ -321,45 +398,72 @@ func reportTerminalTrials(ctx context.Context, engine study.StudyEngine, studyNa
 		}
 		terminalInVizier[params.TrialID] = true
 	}
-	return errors.Join(errs...)
+	return awaiting, skipDispatch, errors.Join(errs...)
 }
 
-func terminalTrialCompletion(
-	studyName, metricID string,
-	wu *spb.WorkUnit,
-	terminalInVizier map[string]bool,
-) (study.CompleteTrialParams, bool) {
-	if wu == nil {
-		return study.CompleteTrialParams{}, false
+func (r *studyReconciler) queryTrialObjectives(ctx context.Context, xid int64, metricID string) (map[int64]metricsquery.WorkUnitMetricValue, bool) {
+	values, err := r.metrics.QueryLatestByWorkUnit(ctx, xid, metricID)
+	if err != nil {
+		objectiveQueryErrorsTotal.Inc()
+		logging.Warn(ctx, "Failed to query trial objective metrics; skipping dispatch for this tick", "metric_id", metricID, "error", err)
+		return nil, true
 	}
+	byWID := make(map[int64]metricsquery.WorkUnitMetricValue, len(values))
+	for _, v := range values {
+		byWID[v.WorkUnitID] = v
+	}
+	return byWID, false
+}
+
+func hasSettledCompletedTrial(workUnits []*spb.WorkUnit, terminalInVizier map[string]bool, now time.Time) bool {
+	for _, wu := range workUnits {
+		if wu == nil || wu.GetTrialId() == "" || terminalInVizier[wu.GetTrialId()] || wu.GetCurrentWorkUnitExecution().GetStatus().GetState() != spb.WorkUnitStatus_COMPLETED {
+			continue
+		}
+		if completedAt, ok := workUnitCompletedAt(wu); !ok || now.Sub(completedAt) >= objectiveSettleWindow {
+			return true
+		}
+	}
+	return false
+}
+
+func resolveTrialCompletion(studyName, metricID string, wu *spb.WorkUnit, now time.Time, objectives map[int64]metricsquery.WorkUnitMetricValue, metricsFailed bool) (study.CompleteTrialParams, trialReportAction, error) {
 	trialID := wu.GetTrialId()
-	if trialID == "" || terminalInVizier[trialID] {
-		return study.CompleteTrialParams{}, false
-	}
 	switch wu.GetCurrentWorkUnitExecution().GetStatus().GetState() {
 	case spb.WorkUnitStatus_COMPLETED:
-		return study.CompleteTrialParams{
-			StudyName: studyName,
-			TrialID:   trialID,
-			MetricID:  metricID,
-		}, true
+		completedAt, ok := workUnitCompletedAt(wu)
+		if (ok && now.Sub(completedAt) < objectiveSettleWindow) || metricsFailed {
+			return study.CompleteTrialParams{}, trialActionAwaiting, nil
+		}
+		_, wid, err := validator.ValidateWorkUnitName(wu.GetName())
+		if err != nil {
+			return study.CompleteTrialParams{}, trialActionAwaiting, fmt.Errorf("parse work unit name for trial %s: %w", trialID, err)
+		}
+		if val, found := objectives[wid]; found {
+			return study.CompleteTrialParams{StudyName: studyName, TrialID: trialID, MetricID: metricID, Value: val.Value, Step: val.Step}, trialActionReport, nil
+		}
+		if !ok || now.Sub(completedAt) >= objectiveMissingDeadline {
+			return study.CompleteTrialParams{StudyName: studyName, TrialID: trialID, Infeasible: true, InfeasibleReason: infeasibleReasonNoMetric}, trialActionReport, nil
+		}
+		return study.CompleteTrialParams{}, trialActionAwaiting, nil
 	case spb.WorkUnitStatus_FAILED:
-		return study.CompleteTrialParams{
-			StudyName:        studyName,
-			TrialID:          trialID,
-			Infeasible:       true,
-			InfeasibleReason: "work unit failed",
-		}, true
+		return study.CompleteTrialParams{StudyName: studyName, TrialID: trialID, Infeasible: true, InfeasibleReason: "work unit failed"}, trialActionReport, nil
 	case spb.WorkUnitStatus_STOPPED:
-		return study.CompleteTrialParams{
-			StudyName:        studyName,
-			TrialID:          trialID,
-			Infeasible:       true,
-			InfeasibleReason: "work unit stopped",
-		}, true
+		return study.CompleteTrialParams{StudyName: studyName, TrialID: trialID, Infeasible: true, InfeasibleReason: "work unit stopped"}, trialActionReport, nil
 	default:
-		return study.CompleteTrialParams{}, false
+		return study.CompleteTrialParams{}, trialActionSkip, nil
 	}
+}
+
+func workUnitCompletedAt(wu *spb.WorkUnit) (time.Time, bool) {
+	exec := wu.GetCurrentWorkUnitExecution()
+	if ts := exec.GetCompleteTime(); ts != nil && ts.IsValid() {
+		return ts.AsTime(), true
+	}
+	if ts := exec.GetStatus().GetStateUpdateTime(); ts != nil && ts.IsValid() {
+		return ts.AsTime(), true
+	}
+	return time.Time{}, false
 }
 
 func primaryMetricID(cfg *spb.StudyConfig) string {

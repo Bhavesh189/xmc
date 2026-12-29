@@ -157,6 +157,11 @@ type ExperimentStore interface {
 	// experiment without modifying UpdateTime or Status. It returns NotFound if the experiment
 	// does not exist.
 	RecordStudyReconcileHeartbeat(ctx context.Context, xid int64, reconcileTime time.Time) error
+
+	// ListStaleStudies returns up to pageSize XIDs of STUDY experiments that are ACTIVE or have
+	// study_finalization_pending = true and whose COALESCE(LastReconcileTime, CreateTime) is
+	// strictly before cutoff, along with an opaque nextPageToken for deterministic pagination.
+	ListStaleStudies(ctx context.Context, cutoff time.Time, pageSize int, pageToken string) ([]int64, string, error)
 }
 
 // UpdatedExperiments contains the original and updated experiment protos.

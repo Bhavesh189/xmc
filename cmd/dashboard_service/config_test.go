@@ -54,8 +54,8 @@ func TestLoadConfig(t *testing.T) {
 
 	t.Run("loads IAPIssuer and JWKSURL", func(t *testing.T) {
 		t.Cleanup(loadEnvConfig)
-		t.Setenv("IAP_EXPECTED_ISSUER", "")
-		t.Setenv("OIDC_ISSUER_URL", "")
+		t.Setenv(auth.EnvIAPExpectedIssuer, "")
+		t.Setenv(auth.EnvOIDCIssuerURL, "")
 		t.Setenv("dashboard_jwks_url", "https://dex.example.com/dex/keys")
 		loadEnvConfig()
 
@@ -67,12 +67,12 @@ func TestLoadConfig(t *testing.T) {
 			t.Errorf("LoadConfig().JWKSURL = %q, want %q", got.JWKSURL, "https://dex.example.com/dex/keys")
 		}
 
-		t.Setenv("OIDC_ISSUER_URL", "https://oidc.example.com/dex")
+		t.Setenv(auth.EnvOIDCIssuerURL, "https://oidc.example.com/dex")
 		if gotOIDC := LoadConfig().IAPIssuer; gotOIDC != "https://oidc.example.com/dex" {
 			t.Errorf("LoadConfig().IAPIssuer = %q, want %q", gotOIDC, "https://oidc.example.com/dex")
 		}
 
-		t.Setenv("IAP_EXPECTED_ISSUER", "https://dex.example.com/dex")
+		t.Setenv(auth.EnvIAPExpectedIssuer, "https://dex.example.com/dex")
 		if gotCustom := LoadConfig().IAPIssuer; gotCustom != "https://dex.example.com/dex" {
 			t.Errorf("LoadConfig().IAPIssuer = %q, want %q", gotCustom, "https://dex.example.com/dex")
 		}
