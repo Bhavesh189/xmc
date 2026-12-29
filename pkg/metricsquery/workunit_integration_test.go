@@ -32,7 +32,7 @@ type metricInsertRow struct {
 	xid, workUnitID, executionID, step int64
 	jobName, replicaID, metricName     string
 	value                              float64
-	timestamp                          time.Time
+	timestamp, createdAt               time.Time
 }
 
 func locateClickHouseSchema(t *testing.T) string {
@@ -56,12 +56,16 @@ func locateClickHouseSchema(t *testing.T) string {
 func insertMetricRows(ctx context.Context, t *testing.T, conn driver.Conn, rows []metricInsertRow) {
 	t.Helper()
 	batch, err := conn.PrepareBatch(ctx,
-		"INSERT INTO xmc_metrics (xid, work_unit_id, execution_id, job_name, replica_id, metric_name, metric_value, step, timestamp)")
+		"INSERT INTO xmc_metrics (xid, work_unit_id, execution_id, job_name, replica_id, metric_name, metric_value, step, timestamp, created_at)")
 	if err != nil {
 		t.Fatalf("PrepareBatch() error = %v", err)
 	}
 	for _, r := range rows {
-		if err := batch.Append(r.xid, r.workUnitID, r.executionID, r.jobName, r.replicaID, r.metricName, r.value, r.step, r.timestamp); err != nil {
+		createdAt := r.createdAt
+		if createdAt.IsZero() {
+			createdAt = r.timestamp
+		}
+		if err := batch.Append(r.xid, r.workUnitID, r.executionID, r.jobName, r.replicaID, r.metricName, r.value, r.step, r.timestamp, createdAt); err != nil {
 			t.Fatalf("batch.Append() error = %v", err)
 		}
 	}
@@ -95,6 +99,9 @@ func TestQueryBestByWorkUnitClickHouseIntegration(t *testing.T) {
 	ts := func(sec int) time.Time { return baseTS.Add(time.Duration(sec) * time.Second) }
 	row := func(xid, wid, exec int64, job, rep, metric string, val float64, step int64, sec int) metricInsertRow {
 		return metricInsertRow{xid: xid, workUnitID: wid, executionID: exec, jobName: job, replicaID: rep, metricName: metric, value: val, step: step, timestamp: ts(sec)}
+	}
+	rowFull := func(xid, wid, exec int64, job, rep, metric string, val float64, step int64, sec, createdSec int) metricInsertRow {
+		return metricInsertRow{xid, wid, exec, step, job, rep, metric, val, ts(sec), ts(createdSec)}
 	}
 
 	insertMetricRows(ctx, t, chNode.Conn, []metricInsertRow{
@@ -136,6 +143,14 @@ func TestQueryBestByWorkUnitClickHouseIntegration(t *testing.T) {
 		row(3, 4, 1, "worker", "0", "acc", 0.65, 4, 120),
 		row(3, 4, 1, "worker", "0", "acc", 0.99, 8, 121),
 		row(3, 4, 2, "worker", "0", "acc", math.NaN(), 8, 122),
+		// xid=4: explicit 10-column schema (incl. distinct created_at) and different replica_ids at identical highest timestamp.
+		rowFull(4, 1, 1, "worker", "0", "acc", 0.95, 5, 125, 126),
+		rowFull(4, 1, 1, "worker", "0", "acc", 0.10, 10, 130, 131),
+		rowFull(4, 1, 1, "worker", "1", "acc", 0.40, 10, 130, 132),
+		rowFull(4, 1, 1, "eval", "2", "acc", 0.70, 10, 130, 133),
+		rowFull(4, 2, 1, "worker", "0", "acc", 0.20, 10, 140, 141),
+		rowFull(4, 2, 1, "worker", "1", "acc", 0.50, 10, 145, 146),
+		rowFull(4, 2, 1, "worker", "2", "acc", 0.80, 10, 145, 147),
 	})
 
 	q, err := NewClickHouse(chNode.Conn)
@@ -186,27 +201,16 @@ func TestQueryBestByWorkUnitClickHouseIntegration(t *testing.T) {
 		})
 	}
 
-	latestTests := []struct {
+	for _, tt := range []struct {
 		name, metric string
 		xid          int64
 		want         []WorkUnitMetricValue
 	}{
-		{"latest xid 1 dedup avg zero and NaN masking", "acc", 1, []WorkUnitMetricValue{
-			{WorkUnitID: 1, Value: 0.40, Step: 10, Timestamp: ts(10)},
-			{WorkUnitID: 2, Value: 0.80, Step: 10, Timestamp: ts(30)},
-			{WorkUnitID: 3, Value: 0.0, Step: 1, Timestamp: ts(40)},
-			{WorkUnitID: 4, Value: 0.50, Step: 20, Timestamp: ts(50)},
-			{WorkUnitID: 5, Value: 0.60, Step: 3, Timestamp: ts(64)},
-		}},
-		{"latest xid 3 highest step differs from best", "acc", 3, []WorkUnitMetricValue{
-			{WorkUnitID: 1, Value: 0.35, Step: 10, Timestamp: ts(106)},
-			{WorkUnitID: 2, Value: 0.25, Step: 20, Timestamp: ts(111)},
-			{WorkUnitID: 3, Value: 0.0, Step: 7, Timestamp: ts(115)},
-			{WorkUnitID: 4, Value: 0.65, Step: 4, Timestamp: ts(120)},
-		}},
-		{"latest xid 2 isolated", "acc", 2, []WorkUnitMetricValue{{WorkUnitID: 1, Value: 0.99, Step: 1, Timestamp: ts(90)}}},
-	}
-	for _, tt := range latestTests {
+		{"latest xid 1 dedup avg zero and NaN masking", "acc", 1, []WorkUnitMetricValue{{1, 0.40, 10, ts(10)}, {2, 0.80, 10, ts(30)}, {3, 0.0, 1, ts(40)}, {4, 0.50, 20, ts(50)}, {5, 0.60, 3, ts(64)}}},
+		{"latest xid 3 highest step differs from best", "acc", 3, []WorkUnitMetricValue{{1, 0.35, 10, ts(106)}, {2, 0.25, 20, ts(111)}, {3, 0.0, 7, ts(115)}, {4, 0.65, 4, ts(120)}}},
+		{"latest xid 4 full 10-col schema and different replica_ids at highest timestamp", "acc", 4, []WorkUnitMetricValue{{1, 0.40, 10, ts(130)}, {2, 0.50, 10, ts(145)}}},
+		{"latest xid 2 isolated", "acc", 2, []WorkUnitMetricValue{{1, 0.99, 1, ts(90)}}},
+	} {
 		t.Run(tt.name, func(t *testing.T) {
 			got, err := q.QueryLatestByWorkUnit(ctx, tt.xid, tt.metric)
 			if err != nil {

@@ -145,28 +145,16 @@ func TestQueryBestByWorkUnitScanError(t *testing.T) {
 }
 
 func TestQueryLatestByWorkUnit(t *testing.T) {
-	const wantSQL = "WITH latest_exec AS ( " +
-		"SELECT work_unit_id, metric_name, step, execution_id, metric_value, timestamp, " +
-		"max(execution_id) OVER (PARTITION BY work_unit_id, metric_name, step) AS max_execution_id " +
-		"FROM tbl WHERE xid = ? AND metric_name = ? ), " +
-		"step_metrics AS ( " +
-		"SELECT work_unit_id, metric_name, step, avg(metric_value) AS step_value, max(timestamp) AS step_timestamp " +
-		"FROM latest_exec WHERE execution_id = max_execution_id AND isFinite(metric_value) " +
-		"GROUP BY work_unit_id, metric_name, step HAVING isFinite(step_value) ) " +
-		"SELECT work_unit_id, step_value, step, step_timestamp " +
-		"FROM step_metrics ORDER BY work_unit_id ASC, step DESC, step_timestamp DESC LIMIT 1 BY work_unit_id;"
-
+	const wantSQL = "WITH latest_exec AS ( SELECT work_unit_id, metric_name, step, execution_id, metric_value, timestamp, max(execution_id) OVER (PARTITION BY work_unit_id, metric_name, step) AS max_execution_id FROM tbl WHERE xid = ? AND metric_name = ? ), step_metrics AS ( SELECT work_unit_id, metric_name, step, avg(metric_value) AS step_value, max(timestamp) AS step_timestamp FROM latest_exec WHERE execution_id = max_execution_id AND isFinite(metric_value) GROUP BY work_unit_id, metric_name, step HAVING isFinite(step_value) ) SELECT work_unit_id, step_value, step, step_timestamp FROM step_metrics ORDER BY work_unit_id ASC, step DESC, step_timestamp DESC LIMIT 1 BY work_unit_id;"
 	ts := time.Date(2026, 8, 11, 10, 0, 0, 0, time.UTC)
 	queryErr, iterErr := errors.New("connection refused"), errors.New("stream reset")
-
 	rows := &metricsquerytest.Rows{Data: [][]any{{int64(1), 0.0, int64(10), ts}, {int64(3), 0.42, int64(50), ts.Add(time.Minute)}}}
 	q, rec := newRecordingQuerier(t, dialectClickHouse, "tbl", queryRecorder{rows: rows})
 	got, err := q.QueryLatestByWorkUnit(context.Background(), 1001, "loss")
 	if err != nil || normalizeSQL(rec.query) != wantSQL || cmp.Diff([]any{int64(1001), "loss"}, rec.args) != "" || !rows.Closed() {
 		t.Fatalf("QueryLatestByWorkUnit() err=%v sql=%s args=%v closed=%v", err, normalizeSQL(rec.query), rec.args, rows.Closed())
 	}
-	want := []WorkUnitMetricValue{{WorkUnitID: 1, Value: 0.0, Step: 10, Timestamp: ts}, {WorkUnitID: 3, Value: 0.42, Step: 50, Timestamp: ts.Add(time.Minute)}}
-	if diff := cmp.Diff(want, got); diff != "" {
+	if diff := cmp.Diff([]WorkUnitMetricValue{{1, 0.0, 10, ts}, {3, 0.42, 50, ts.Add(time.Minute)}}, got); diff != "" {
 		t.Errorf("QueryLatestByWorkUnit() mismatch (-want +got):\n%s", diff)
 	}
 
