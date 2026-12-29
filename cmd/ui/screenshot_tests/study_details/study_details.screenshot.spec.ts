@@ -116,7 +116,7 @@ async function navigateToStudyPage(page: Page, options: StudyNavigationOptions =
       await route.fulfill({
         status: 200,
         contentType: 'application/javascript',
-        body: `window.XMC_API_URL = ""; window.XMC_FEATURE_FLAGS = new Proxy({}, { get: (_, prop) => prop !== 'performanceDashboardEnabled' });`,
+        body: `window.XMC_API_URL = ""; window.XMC_FEATURE_FLAGS = new Proxy({}, { get: (target, prop) => (typeof prop === "symbol" || prop === "then" || prop in Object.prototype ? Reflect.get(target, prop) : prop !== "performanceDashboardEnabled") });`,
       });
     });
   }
