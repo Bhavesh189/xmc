@@ -2264,8 +2264,10 @@ class StudyResultTest(_IsolatedEnvTestCase):
                 self.assertEqual(best.parameters[key], expected_val)
                 self.assertIs(type(best.parameters[key]), expected_type)
 
+        self.assertIsInstance(best.parameters, types.MappingProxyType)
+        params_view: Any = best.parameters
         with self.assertRaises(TypeError):
-            best.parameters["epochs"] = 99  # type: ignore[index]
+            params_view["epochs"] = 99
 
         stub.get_work_unit.assert_called_once_with(
             experiment_state_service_pb2.GetWorkUnitRequest(name="experiments/123/workUnits/7"),
