@@ -14,9 +14,12 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -26,6 +29,7 @@ import (
 	xidmsgpb "xmanager_cloud/api/protos/xid"
 	"xmanager_cloud/internal/auth"
 	"xmanager_cloud/internal/grpcerr"
+	"xmanager_cloud/internal/logging"
 	"xmanager_cloud/internal/storage"
 )
 
@@ -433,5 +437,78 @@ func TestGetExperiment_LegacyStudyMetricIDNotRevalidated(t *testing.T) {
 	want.Acls = xidAcls
 	if diff := cmp.Diff(want, got, protocmp.Transform()); diff != "" {
 		t.Errorf("GetExperiment() mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestGetExperiment_LoggingLevels(t *testing.T) {
+	const payloadSentinel = "sentinel-experiment-payload"
+	xidAcls := &xidmsgpb.XidAcls{
+		Owners: []*xidmsgpb.XidAcls_Role{{Principal: &xidmsgpb.XidAcls_Role_User{User: "alice@example.com"}}},
+	}
+	storedExp := &msgpb.Experiment{
+		Name:   "experiments/123",
+		Title:  payloadSentinel,
+		Status: &msgpb.ExperimentStatus{ActiveState: msgpb.ExperimentStatus_ACTIVE},
+	}
+
+	testCases := []struct {
+		name            string
+		level           slog.Level
+		wantSubstrings  []string
+		forbidSubstring []string
+	}{
+		{
+			name:  "info logs name without full payload",
+			level: slog.LevelInfo,
+			wantSubstrings: []string{
+				`"Fetch experiment"`,
+				`"Fetched experiment"`,
+				`"name":"experiments/123"`,
+			},
+			forbidSubstring: []string{
+				`"Fetched experiment response"`,
+				payloadSentinel,
+			},
+		},
+		{
+			name:  "debug logs full experiment response",
+			level: slog.LevelDebug,
+			wantSubstrings: []string{
+				`"Fetched experiment"`,
+				`"Fetched experiment response"`,
+				payloadSentinel,
+			},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			ctx := logging.WithLogger(t.Context(), slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: tc.level})))
+
+			srv := newTestServer(t,
+				withStorage(&storage.MockStorage{Experiment: storedExp}),
+				withAuthorizer(&mockAuthenticator{email: "alice@example.com"}),
+				withXidClient(&mockXidClient{
+					getXidEntryResp: &xidmsgpb.XidEntry{Name: proto.String("xids/123"), Acls: xidAcls},
+				}),
+			)
+
+			if _, err := srv.GetExperiment(ctx, &msgpb.GetExperimentRequest{Name: "experiments/123"}); err != nil {
+				t.Fatalf("GetExperiment() unexpected err = %v", err)
+			}
+
+			gotLogs := logs.String()
+			for _, want := range tc.wantSubstrings {
+				if !strings.Contains(gotLogs, want) {
+					t.Errorf("logs missing %q:\n%s", want, gotLogs)
+				}
+			}
+			for _, forbid := range tc.forbidSubstring {
+				if strings.Contains(gotLogs, forbid) {
+					t.Errorf("logs unexpectedly contained %q:\n%s", forbid, gotLogs)
+				}
+			}
+		})
 	}
 }
