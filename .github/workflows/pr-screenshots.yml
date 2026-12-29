@@ -1,0 +1,62 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: 'PR Screenshots'
+
+on:
+  pull_request:
+    # 'edited' re-runs the check when only the description changes.
+    types: [opened, synchronize, reopened, edited]
+  # Merge groups have no PR description. The job reports success there so that it can be a
+  # required check.
+  merge_group:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  pr-screenshots:
+    name: 'UI Screenshots in PR Description'
+    runs-on: 'ubuntu-latest'
+    timeout-minutes: 5
+    steps:
+      - name: 'Checkout code'
+        if: github.event_name == 'pull_request'
+        uses: 'actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683' # v4.2.2
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+
+      - name: 'Set up Python 3.13'
+        if: github.event_name == 'pull_request'
+        uses: 'actions/setup-python@42375524e23c412d93fb67b49958b491fce71c38' # v5.4.0
+        with:
+          python-version: '3.13'
+
+      - name: 'Check for screenshots of UI changes'
+        if: github.event_name == 'pull_request'
+        env:
+          # The checker needs only the standard library, so skip the tooling virtualenv.
+          XMC_BYPASS_VENV: '1'
+        run: |
+          # Read the untrusted description from the event file: it can exceed the size limit of
+          # an environment variable and must never be expanded inline in this script.
+          jq -r '.pull_request.body // ""' "${GITHUB_EVENT_PATH}" > "${RUNNER_TEMP}/pr_body.md"
+          # HEAD is GitHub's test merge, so HEAD^1 is the exact base commit it was merged into.
+          python3 tools/pr_review/check_pr_screenshots.py \
+            --body-file "${RUNNER_TEMP}/pr_body.md" --base-ref 'HEAD^1'
