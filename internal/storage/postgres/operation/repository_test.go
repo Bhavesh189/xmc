@@ -481,7 +481,10 @@ func TestTxRepository_AddWorkUnitOperations(t *testing.T) {
 	if err := rbTx.Rollback(ctx); err != nil {
 		t.Fatalf("rbTx.Rollback() failed: %v", err)
 	}
-	_, _, oid, _ := validator.ValidateOperationName(abortedOp.GetName())
+	_, _, oid, err := validator.ValidateOperationName(abortedOp.GetName())
+	if err != nil {
+		t.Fatalf("ValidateOperationName(%q) failed: %v", abortedOp.GetName(), err)
+	}
 	if _, err := repo.FetchWorkUnitOperation(ctx, testXID, testWID, oid); !errors.Is(err, grpcerr.ErrNotFound) {
 		t.Errorf("FetchWorkUnitOperation() after rollback = %v, want NotFound", err)
 	}

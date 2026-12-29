@@ -420,7 +420,7 @@ func TestCreateWorkUnit_TransactionRetryAndErrorPaths(t *testing.T) {
 			got, op, err := workunit.CreateWorkUnit(ctx, tc.storage, wu, "test@example.com")
 			if tc.wantErr != nil {
 				if !errors.Is(err, tc.wantErr) || got != nil || op != nil {
-					t.Fatalf("CreateWorkUnit() = (%v, %v, %v), want nil, nil, %v", got, op, err, tc.wantErr)
+					t.Fatalf("CreateWorkUnit() = (%v, %v, %v), want nil WU/op and error %v", got, op, err, tc.wantErr)
 				}
 				return
 			}
