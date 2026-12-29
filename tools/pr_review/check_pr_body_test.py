@@ -92,19 +92,56 @@ class CheckBodyTest(unittest.TestCase):
         self.assertEqual(result["assumption_count"], 1)
 
     def test_each_missing_section_is_reported(self) -> None:
+        expected_required = [f"## {name}" for name in cli.REQUIRED_SECTIONS]
         for name in cli.REQUIRED_SECTIONS:
             with self.subTest(section=name):
-                violations = _violations(_body(omit=name))
+                with self.assertRaises(HandledError) as ctx:
+                    cli.check_body(_body(omit=name))
+                assert ctx.exception.details is not None
                 self.assertIn(
                     {"line": None, "text": f"## {name}", "reason": "missing required section"},
-                    violations,
+                    ctx.exception.details["violations"],
                 )
+                self.assertEqual(ctx.exception.details["required_sections"], expected_required)
+                self.assertIn(
+                    "keep ## Summary alongside ## Motivation & Context", ctx.exception.instruction
+                )
+                self.assertIn("--print-template", ctx.exception.instruction)
+
+    def test_missing_multiple_sections_includes_full_required_list(self) -> None:
+        draft = f"## Summary\nAdds a thing.\n\n## Assumptions\n{_VALID_ASSUMPTION}\n\nTAG=agy\n"
+        with self.assertRaises(HandledError) as ctx:
+            cli.check_body(draft)
+        assert ctx.exception.details is not None
+        self.assertEqual(
+            [v["text"] for v in ctx.exception.details["violations"]],
+            [
+                "## Motivation & Context",
+                "## Key Changes",
+                "## Verification & Testing",
+                "## Related Issues / Bugs",
+            ],
+        )
+        self.assertEqual(
+            ctx.exception.details["required_sections"],
+            [f"## {name}" for name in cli.REQUIRED_SECTIONS],
+        )
 
     def test_missing_tag_line_is_reported(self) -> None:
+        with self.assertRaises(HandledError) as ctx:
+            cli.check_body(_body(tag=False))
+        assert ctx.exception.details is not None
         self.assertEqual(
-            _violations(_body(tag=False)),
+            ctx.exception.details["violations"],
             [{"line": None, "text": "TAG=agy", "reason": "missing TAG=agy line"}],
         )
+        self.assertNotIn("required_sections", ctx.exception.details)
+
+    def test_assumption_only_violation_omits_required_sections(self) -> None:
+        with self.assertRaises(HandledError) as ctx:
+            cli.check_body(_body("- incomplete — missing impact"))
+        assert ctx.exception.details is not None
+        self.assertNotIn("required_sections", ctx.exception.details)
 
     def test_none_forms(self) -> None:
         for name, assumptions in {
@@ -158,10 +195,41 @@ class CheckBodyTest(unittest.TestCase):
         self.assertEqual([v["text"] for v in _violations(text)], ["incomplete — missing impact"])
 
 
+class RenderTemplateTest(unittest.TestCase):
+    """Canonical PR body template rendering and self-validation."""
+
+    def test_template_contains_all_required_elements(self) -> None:
+        template = cli.render_template()
+        for name in cli.REQUIRED_SECTIONS:
+            self.assertIn(f"## {name}\n", template)
+        self.assertIn(
+            f"- <assumption>{cli.SEPARATOR}<why it was assumed>{cli.SEPARATOR}<impact if wrong>",
+            template,
+        )
+        self.assertIn(cli.NONE_BULLET, template)
+        self.assertIn("\nTAG=agy\n", template)
+        self.assertIn("\nCONV=<conversation_id>\n", template)
+
+    def test_template_passes_validation_as_is(self) -> None:
+        result = cli.check_body(cli.render_template())
+        self.assertEqual(result["sections"], list(cli.REQUIRED_SECTIONS))
+        self.assertEqual(result["assumption_count"], 1)
+
+    def test_template_passes_validation_when_filled_in(self) -> None:
+        filled = cli.render_template().replace(
+            f"- <assumption>{cli.SEPARATOR}<why it was assumed>{cli.SEPARATOR}<impact if wrong>",
+            f"- {cli.NONE_BULLET}",
+        )
+        filled = filled.replace("CONV=<conversation_id>", "CONV=conv-123")
+        result = cli.check_body(filled)
+        self.assertEqual(result["sections"], list(cli.REQUIRED_SECTIONS))
+        self.assertEqual(result["assumption_count"], 0)
+
+
 class CliTest(unittest.TestCase):
     """CLI input handling, JSON output and exit codes."""
 
-    def _run(self, *argv: str, stdin: str = "") -> tuple[int, dict]:
+    def _run_raw(self, *argv: str, stdin: str = "") -> tuple[int, str, str]:
         out, err = io.StringIO(), io.StringIO()
         with (
             mock.patch.dict("os.environ", {"XMC_BYPASS_VENV": "1"}),
@@ -172,7 +240,11 @@ class CliTest(unittest.TestCase):
             self.assertRaises(SystemExit) as exit_ctx,
         ):
             cli.main()
-        return int(exit_ctx.exception.code or 0), json.loads(out.getvalue() or err.getvalue())
+        return int(exit_ctx.exception.code or 0), out.getvalue(), err.getvalue()
+
+    def _run(self, *argv: str, stdin: str = "") -> tuple[int, dict]:
+        code, out, err = self._run_raw(*argv, stdin=stdin)
+        return code, json.loads(out or err)
 
     def test_body_file_success(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -189,6 +261,40 @@ class CliTest(unittest.TestCase):
         self.assertEqual(payload["error_type"], "handled")
         self.assertIn("<impact if", payload["instruction"])
         self.assertEqual(payload["details"]["violations"][0]["line"], 12)
+        self.assertNotIn("required_sections", payload["details"])
+
+    def test_stdin_missing_section_reports_required_sections(self) -> None:
+        code, payload = self._run("--body-file", "-", stdin=_body(omit="Summary"))
+        self.assertEqual(code, 1)
+        self.assertEqual(payload["error_type"], "handled")
+        self.assertEqual(
+            payload["details"]["required_sections"],
+            [f"## {name}" for name in cli.REQUIRED_SECTIONS],
+        )
+        self.assertIn("keep ## Summary alongside ## Motivation & Context", payload["instruction"])
+        self.assertIn("--print-template", payload["instruction"])
+
+    def test_print_template_outputs_valid_markdown_and_exits_zero(self) -> None:
+        code, stdout, stderr = self._run_raw("--print-template")
+        self.assertEqual(code, 0)
+        self.assertEqual(stderr, "")
+        self.assertEqual(stdout, cli.render_template())
+
+        validate_code, payload = self._run("--body-file", "-", stdin=stdout)
+        self.assertEqual(validate_code, 0)
+        self.assertEqual(payload["status"], "success")
+        self.assertEqual(payload["result"]["sections"], list(cli.REQUIRED_SECTIONS))
+
+    def test_mutually_exclusive_and_missing_args_exit_two(self) -> None:
+        for name, argv in {
+            "missing_both": (),
+            "both_provided": ("--print-template", "--body-file", "-"),
+        }.items():
+            with self.subTest(case=name):
+                code, stdout, stderr = self._run_raw(*argv)
+                self.assertEqual(code, 2)
+                self.assertEqual(stdout, "")
+                self.assertTrue(stderr)
 
     def test_missing_file_is_handled_error(self) -> None:
         with self.assertRaises(HandledError) as ctx:

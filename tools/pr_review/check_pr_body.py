@@ -18,7 +18,8 @@
 Checks the required `##` sections and `TAG=agy` line from
 `.agents/skills/xmc_create_pr/SKILL.md`, and that every top-level `## Assumptions`
 bullet reads `<assumption> — <why> — <impact if wrong>` or is exactly
-`None — requirements were fully specified.`.
+`None — requirements were fully specified.`. Also supports `--print-template` to
+emit the canonical markdown PR body scaffold.
 """
 
 from __future__ import annotations
@@ -46,6 +47,30 @@ REQUIRED_SECTIONS = (
 )
 NONE_BULLET = "None — requirements were fully specified."
 SEPARATOR = " — "
+
+_SECTION_PLACEHOLDERS: dict[str, str] = {
+    "Summary": "<!-- Concise 2-3 sentence overview of what this PR introduces or fixes. -->",
+    "Motivation & Context": (
+        "<!-- Explanation of the underlying problem, business/technical rationale, "
+        "and design choices. -->"
+    ),
+    "Key Changes": (
+        "- <!-- Bulleted highlight of structural code adjustments -->\n"
+        "- <!-- Targeted package, binary, or deployment modifications -->"
+    ),
+    "Assumptions": (
+        f"<!-- List each assumption as: `<assumption>{SEPARATOR}<why it was assumed>"
+        f"{SEPARATOR}<impact if wrong>` -->\n"
+        f"<!-- Replace the bullet below with `{NONE_BULLET}` when no assumptions were made. -->\n"
+        f"- <assumption>{SEPARATOR}<why it was assumed>{SEPARATOR}<impact if wrong>"
+    ),
+    "Verification & Testing": (
+        "- **Commands Executed**: `<!-- e.g. python3 ./tools/run_affected_tests.py -->`\n"
+        "- **Coverage & Test Status**: <!-- Summary of unit/integration test results "
+        "and pass state. -->"
+    ),
+    "Related Issues / Bugs": "<!-- Fixes #<issue_number> / Fixes bug <bug_id> (or N/A) -->",
+}
 
 _FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 _HEADING_RE = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.*?)[ \t#]*$")
@@ -190,6 +215,27 @@ def _assumption_violations(bullets: list[_Bullet], present: bool) -> list[dict[s
     ]
 
 
+def render_template() -> str:
+    """Returns the canonical markdown PR body template.
+
+    Returns:
+        Markdown template containing all required sections, a valid example
+        `## Assumptions` bullet, and `TAG=agy` / `CONV=<conversation_id>` trailers.
+    """
+    blocks = [f"## {name}\n{_SECTION_PLACEHOLDERS[name]}" for name in REQUIRED_SECTIONS]
+    return "\n\n".join(blocks) + "\n\nTAG=agy\nCONV=<conversation_id>\n"
+
+
+def _build_violation_details(
+    violations: list[dict[str, Any]], has_missing_sections: bool
+) -> dict[str, Any]:
+    """Builds structured HandledError details for template violations."""
+    details: dict[str, Any] = {"violations": violations}
+    if has_missing_sections:
+        details["required_sections"] = [f"## {name}" for name in REQUIRED_SECTIONS]
+    return details
+
+
 def check_body(text: str) -> dict[str, Any]:
     """Validates PR body text.
 
@@ -208,13 +254,15 @@ def check_body(text: str) -> dict[str, Any]:
         bullets, "Assumptions" in body.sections
     )
     if violations:
+        has_missing_sections = any(name not in body.sections for name in REQUIRED_SECTIONS)
         raise HandledError(
             f"PR body has {len(violations)} template violation(s).",
-            "Add each missing section or TAG=agy line from the template in "
-            ".agents/skills/xmc_create_pr/SKILL.md §3 step 6, and rewrite every flagged "
-            "## Assumptions bullet as '<assumption> — <why it was assumed> — <impact if "
-            f"wrong>' (or exactly '{NONE_BULLET}'), then rerun this check.",
-            details={"violations": violations},
+            f"All {len(REQUIRED_SECTIONS)} sections are required (keep ## Summary alongside "
+            "## Motivation & Context). Run ./tools/pr_review/check_pr_body.py --print-template "
+            "for the canonical template, add each missing section or TAG=agy line, and rewrite "
+            "every flagged ## Assumptions bullet as '<assumption> — <why it was assumed> — "
+            f"<impact if wrong>' (or exactly '{NONE_BULLET}'), then rerun this check.",
+            details=_build_violation_details(violations, has_missing_sections),
         )
     return {
         "sections": list(body.sections),
@@ -257,18 +305,28 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
             "Validate a PR body's required sections, TAG=agy line, and "
-            "'<assumption> — <why> — <impact if wrong>' assumption bullets."
+            "'<assumption> — <why> — <impact if wrong>' assumption bullets, "
+            "or print the canonical PR body template."
         ),
     )
-    parser.add_argument(
-        "--body-file", required=True, help="PR body markdown file, or '-' for stdin."
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument("--body-file", help="PR body markdown file, or '-' for stdin.")
+    group.add_argument(
+        "--print-template",
+        action="store_true",
+        help="Print the canonical PR body markdown template and exit.",
     )
     return parser
 
 
 def main() -> None:
     """Run the PR body checker CLI."""
-    run_tool(build_parser(), check_pr_body)
+    parser = build_parser()
+    args = parser.parse_args()
+    if args.print_template:
+        sys.stdout.write(render_template())
+        sys.exit(0)
+    run_tool(parser, check_pr_body)
 
 
 if __name__ == "__main__":
