@@ -19,8 +19,11 @@ suggestion, which exhausts container memory unless cleared after every SuggestTr
 Kept free of google-vizier and jax imports so it can be unit tested without them.
 """
 
+import logging
 from collections.abc import Callable
 from typing import Any
+
+_LOGGER = logging.getLogger(__name__)
 
 
 def install_suggest_cache_clear(
@@ -46,6 +49,12 @@ def install_suggest_cache_clear(
         try:
             return suggest_trials(servicer, request, context)
         finally:
-            clear_caches()
+            try:
+                clear_caches()
+            except Exception:
+                _LOGGER.warning(
+                    "Failed to clear caches after SuggestTrials",
+                    exc_info=True,
+                )
 
     servicer_cls.SuggestTrials = cache_clearing_suggest_trials

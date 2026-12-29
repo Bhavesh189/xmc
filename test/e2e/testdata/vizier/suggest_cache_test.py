@@ -65,6 +65,30 @@ class InstallSuggestCacheClearTest(unittest.TestCase):
 
         self.assertEqual(cleared, 1)
 
+    def test_clear_caches_failure_logs_warning_and_preserves_result_or_error(self):
+        class FakeServicer:
+            def SuggestTrials(self, request: str, _context: object = None) -> str:
+                if request == "fail":
+                    raise RuntimeError("designer failure")
+                return f"ok:{request}"
+
+        def failing_clear_caches() -> None:
+            raise OSError("cache clear failed")
+
+        suggest_cache.install_suggest_cache_clear(FakeServicer, failing_clear_caches)
+        servicer = FakeServicer()
+
+        with self.assertLogs(suggest_cache.__name__, level="WARNING") as logs:
+            self.assertEqual(servicer.SuggestTrials("req-1"), "ok:req-1")
+        self.assertTrue(any("Failed to clear caches" in line for line in logs.output))
+
+        with (
+            self.assertLogs(suggest_cache.__name__, level="WARNING") as err_logs,
+            self.assertRaisesRegex(RuntimeError, "designer failure"),
+        ):
+            servicer.SuggestTrials("fail")
+        self.assertTrue(any("Failed to clear caches" in line for line in err_logs.output))
+
 
 if __name__ == "__main__":
     unittest.main()
