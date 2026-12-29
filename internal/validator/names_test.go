@@ -11,6 +11,9 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+
+//revive:disable:file-length-limit -- resource name parsing and validation test matrix; to be split by resource
+
 package validator
 
 import (

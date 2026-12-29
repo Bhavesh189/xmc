@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//revive:disable:file-length-limit -- storage interface definitions and shared model types; to be split by domain entity
+
 // Package storage defines the interface for all data persistence operations
 // required by the Experiment State Server.
 package storage

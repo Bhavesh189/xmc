@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//revive:disable:file-length-limit -- study controller reconciliation test suite; to be split by scenario
+
 package worker
 
 import (

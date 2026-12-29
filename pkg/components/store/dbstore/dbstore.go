@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//revive:disable:file-length-limit -- storage-backed component store implementation; to be split by entity
+
 // Package dbstore provides a storage.Storage-backed implementation of store.Store.
 package dbstore
 

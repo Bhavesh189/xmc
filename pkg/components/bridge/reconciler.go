@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//revive:disable:file-length-limit -- GitOps bridge reconciliation loop; to be split by responsibility
+
 // Package bridge implements the GitOps Bridge Controller reconciliation loop.
 package bridge
 

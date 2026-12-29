@@ -11,6 +11,9 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+
+//revive:disable:file-length-limit -- Spanner query planner, filter builder, and pagination; to be split by responsibility
+
 // Package querytools contains a query generation library for spanner queries.
 // It supports user-defined filtering using the AIP-160 syntax, query
 // planning to select the optimal table (or tables with joins) to satisfy the

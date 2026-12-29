@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//revive:disable:file-length-limit -- health service HTTP/gRPC handler test suite; to be split by endpoint
+
 package main
 
 import (

@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//revive:disable:file-length-limit -- dashboard request validation test matrix; to be split by validator
+
 package validator
 
 import (
