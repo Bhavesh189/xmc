@@ -137,7 +137,8 @@ If your organization maintains a delegated DNS zone (e.g. in [Cloud DNS](https:/
    - UI: `my-dev.example.com`
    - API: `api.my-dev.example.com`
    - gRPC: `grpc.my-dev.example.com`
-3. Map the Gateway's static IP (retrieved during deployment) to these domain names by adding **A records** in the DNS managed zone of your shared domain.
+   - Metrics Ingestion *(optional, only when `gateway_metrics_ingest_enabled: true` / `gateway.metricsIngestEnabled: true`)*: `metrics-ingest.my-dev.example.com`
+3. Map the Gateway's static IP (retrieved during deployment) to these domain names by adding **A records** in the DNS managed zone of your shared domain. If you enable external metrics ingestion for MultiKueue workers, provision the `metrics-ingest.<environment>.<domain>` A record *before* enabling the flag so TLS certificate authorization succeeds without interrupting existing UI/API/gRPC certificates.
 
 ##### Option B: Using Google Cloud-provided Endpoints Domains (`cloud.goog`)
 If you do not have any custom domain or DNS zone, you can use Google Cloud Endpoints to register free public DNS records under Google's managed `cloud.goog` domain.
@@ -146,6 +147,7 @@ The domain names will have the following structure:
 - UI: `<environment>.endpoints.<project_id>.cloud.goog`
 - API: `api.<environment>.endpoints.<project_id>.cloud.goog`
 - gRPC: `grpc.<environment>.endpoints.<project_id>.cloud.goog`
+- Metrics Ingestion *(optional, only when `gateway_metrics_ingest_enabled: true` / `gateway.metricsIngestEnabled: true`)*: `metrics-ingest.<environment>.endpoints.<project_id>.cloud.goog`
 
 To configure this:
 1. In your configuration file (e.g. `xmanager-cloud-deployment.yaml`), set the `domain_name` variable to:

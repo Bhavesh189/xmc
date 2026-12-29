@@ -66,7 +66,16 @@ HTTP status mapping in section 3 is identical regardless of which bus is in use.
 
 - `X-Job-Name` *(Optional)*: Fallback job name identifier if `job_name` is omitted in individual JSON metric records.
 - `X-Replica-ID` *(Optional)*: Fallback worker rank identifier if `replica_id` is omitted in individual JSON metric records.
-- `Authorization: Bearer <token>` *(Required if auth enabled)*: Used by distributed workers to authenticate telemetry.
+- `Authorization: Bearer <token>` *(Required when authentication is enabled)*: CLI-audience HS256 session JWT (`oauth2.CLIAudience`) used by remote workers to authenticate telemetry over `https://metrics-ingest.<domain>`.
+
+#### Authentication & External Ingestion
+
+- **Configuration**:
+  - `-require_auth` flag or `INGESTION_REQUIRE_AUTH=true` (parsed via `strconv.ParseBool`) enables Bearer JWT authentication on `POST /api/v1/metrics` while keeping `/healthz`, `/readyz`, and `/metrics` unauthenticated for kubelet and GKE Load Balancer health probes.
+  - The HS256 signing key is loaded exclusively from `JWT_SECRET_FILE` or `JWT_SECRET` via `pkg/auth/oauth2.LoadJWTSecretFromEnv` (never via CLI flags), enforcing the shared 32-byte minimum length. Setting `INGESTION_REQUIRE_AUTH=true` without a valid secret fails startup closed; running without authentication logs a startup `WARN`.
+- **Audience Isolation**: Only `oauth2.CLIAudience` tokens are accepted. Browser Dashboard session cookies (`oauth2.FrontendAudience`) are rejected with `401 Unauthorized`.
+- **Telemetry**: Authentication rejections increment `xmc_ingestion_auth_failures_total{reason="missing_token|invalid_token"}`.
+- **Worker Token Lifecycle (Deferred Follow-Up)**: Validation is stateless (signature, issuer, `CLIAudience`, and expiration only; no per-request `IsUserAuthorized` IAM lookup). Automated minting, injection, and refresh of job-scoped worker tokens for MultiKueue jobs exceeding the default CLI session TTL (`12h`) is tracked as a follow-up outside this change.
 
 #### Forward & Backward Compatibility
 - Uses `protojson.UnmarshalOptions{DiscardUnknown: true}` to gracefully discard unknown or newly introduced schema fields without rejecting client requests with `400 Bad Request`.

@@ -52,9 +52,7 @@ func (am *AuthMiddleware) Middleware(next http.Handler) http.Handler {
 		authHeader := r.Header.Get("Authorization")
 		tokenStr, ok := strings.CutPrefix(authHeader, "Bearer ")
 		if !ok || strings.TrimSpace(tokenStr) == "" {
-			if am.metrics != nil {
-				am.metrics.RecordAuthFailure("missing_token")
-			}
+			am.metrics.RecordAuthFailure("missing_token")
 			http.Error(w, "Unauthorized: missing or invalid Authorization header", http.StatusUnauthorized)
 			return
 		}
@@ -64,9 +62,7 @@ func (am *AuthMiddleware) Middleware(next http.Handler) http.Handler {
 			return
 		}
 
-		if am.metrics != nil {
-			am.metrics.RecordAuthFailure("invalid_token")
-		}
+		am.metrics.RecordAuthFailure("invalid_token")
 		http.Error(w, "Unauthorized: invalid token", http.StatusUnauthorized)
 	})
 }

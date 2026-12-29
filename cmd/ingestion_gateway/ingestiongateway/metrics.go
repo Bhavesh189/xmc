@@ -86,7 +86,7 @@ func newGatewayMetricCollectors(reg *prometheus.Registry) *GatewayMetrics {
 			[]string{"reason"},
 		),
 		AuthFailuresTotal: prometheus.NewCounterVec(
-			prometheus.CounterOpts{Name: "ingestion_gateway_auth_failures_total", Help: "Total number of authentication failures."},
+			prometheus.CounterOpts{Name: "xmc_ingestion_auth_failures_total", Help: "Total number of authentication failures."},
 			[]string{"reason"},
 		),
 		BrokersConnections: prometheus.NewGauge(prometheus.GaugeOpts{Name: "franz_go_brokers_connections", Help: "Number of active Franz-Go broker connections."}),
