@@ -242,9 +242,10 @@ describe('ExperimentPage Component', () => {
 
       expect(await harness.hasStudyBudgetScorecard()).toBe(false);
       expect(await harness.hasStudyAlgorithmScorecard()).toBe(false);
+      expect(await harness.hasStudySearchSpaceScorecard()).toBe(false);
     });
 
-    it('renders StudyBudgetScorecard and StudyAlgorithmScorecard for STUDY experiments', async () => {
+    it('renders StudyBudgetScorecard, StudyAlgorithmScorecard, and StudySearchSpaceScorecard for STUDY experiments', async () => {
       state.experimentService.getExperiment.mockReturnValue(
         of({
           ...MOCK_EXPERIMENT,
@@ -253,6 +254,13 @@ describe('ExperimentPage Component', () => {
             maxTrialBudget: 10,
             algorithm: 'QUASI_RANDOM_SEARCH',
             maxParallelTrials: 4,
+            parameters: [
+              {
+                parameterId: 'learning_rate',
+                scaleType: 'LOG',
+                doubleValueSpec: { minValue: 0.0001, maxValue: 0.1 },
+              },
+            ],
           },
           status: {
             activeState: 'ACTIVE',
@@ -273,9 +281,14 @@ describe('ExperimentPage Component', () => {
       const algorithmCard = await harness.getStudyAlgorithmScorecard();
       expect(await algorithmCard.getAlgorithm()).toBe('Quasi-Random Search');
       expect(await algorithmCard.getParallelTrialsValue()).toBe('4');
+
+      expect(await harness.hasStudySearchSpaceScorecard()).toBe(true);
+      const searchSpaceCard = await harness.getStudySearchSpaceScorecard();
+      expect(await searchSpaceCard.getParameterCountText()).toBe('1 parameter');
+      expect(await searchSpaceCard.getChipNames()).toEqual(['learning_rate']);
     });
 
-    it('renders StudyAlgorithmScorecard when performance dashboards are disabled', async () => {
+    it('renders StudyAlgorithmScorecard and StudySearchSpaceScorecard when performance dashboards are disabled', async () => {
       state.featureFlagService.isPerformanceDashboardEnabled = false;
       state.experimentService.getExperiment.mockReturnValue(
         of({
@@ -285,6 +298,13 @@ describe('ExperimentPage Component', () => {
             maxTrialBudget: 20,
             algorithm: 'GRID_SEARCH',
             maxParallelTrials: 2,
+            parameters: [
+              {
+                parameterId: 'optimizer',
+                scaleType: 'SCALE_TYPE_UNSPECIFIED',
+                categoricalValueSpec: { values: ['adam', 'sgd'] },
+              },
+            ],
           },
         }),
       );
@@ -293,21 +313,49 @@ describe('ExperimentPage Component', () => {
 
       expect(await harness.hasStudyBudgetScorecard()).toBe(true);
       expect(await harness.hasStudyAlgorithmScorecard()).toBe(true);
+      expect(await harness.hasStudySearchSpaceScorecard()).toBe(true);
       const algorithmCard = await harness.getStudyAlgorithmScorecard();
       expect(await algorithmCard.getAlgorithm()).toBe('Grid Search');
       expect(await algorithmCard.getParallelTrialsValue()).toBe('2');
+      const searchSpaceCard = await harness.getStudySearchSpaceScorecard();
+      expect(await searchSpaceCard.getChipNames()).toEqual(['optimizer']);
       expect(state.dashboardService.getChartData).not.toHaveBeenCalled();
     });
 
-    it('updates StudyAlgorithmScorecard after a refresh', async () => {
+    it('updates StudyAlgorithmScorecard and StudySearchSpaceScorecard after a refresh', async () => {
       const initialStudy: Experiment = {
         ...MOCK_EXPERIMENT,
         experimentType: 'STUDY',
-        studyConfig: { algorithm: 'RANDOM_SEARCH', maxParallelTrials: 2 },
+        studyConfig: {
+          algorithm: 'RANDOM_SEARCH',
+          maxParallelTrials: 2,
+          parameters: [
+            {
+              parameterId: 'lr',
+              scaleType: 'LOG',
+              doubleValueSpec: { minValue: 0.001, maxValue: 0.1 },
+            },
+          ],
+        },
       };
       const refreshedStudy: Experiment = {
         ...initialStudy,
-        studyConfig: { algorithm: 'GRID_SEARCH', maxParallelTrials: 8 },
+        studyConfig: {
+          algorithm: 'GRID_SEARCH',
+          maxParallelTrials: 8,
+          parameters: [
+            {
+              parameterId: 'batch_size',
+              scaleType: 'LINEAR',
+              integerValueSpec: { minValue: '16', maxValue: '128' },
+            },
+            {
+              parameterId: 'dropout',
+              scaleType: 'SCALE_TYPE_UNSPECIFIED',
+              doubleValueSpec: { minValue: 0.1, maxValue: 0.5 },
+            },
+          ],
+        },
       };
       state.experimentService.getExperiment
         .mockReturnValueOnce(of(initialStudy))
@@ -316,12 +364,16 @@ describe('ExperimentPage Component', () => {
       const comp = bootstrap(ExperimentPage);
       const harness = await getHarness(ExperimentPageHarness);
       const algorithmCard = await harness.getStudyAlgorithmScorecard();
+      const searchSpaceCard = await harness.getStudySearchSpaceScorecard();
       expect(await algorithmCard.getAlgorithm()).toBe('Random Search');
       expect(await algorithmCard.getParallelTrialsValue()).toBe('2');
+      expect(await searchSpaceCard.getChipNames()).toEqual(['lr']);
 
       comp.refresh();
       expect(await algorithmCard.getAlgorithm()).toBe('Grid Search');
       expect(await algorithmCard.getParallelTrialsValue()).toBe('8');
+      expect(await searchSpaceCard.getParameterCountText()).toBe('2 parameters');
+      expect(await searchSpaceCard.getChipNames()).toEqual(['batch_size', 'dropout']);
     });
 
     it('recovers on subsequent refresh after a failed getExperiment refresh', async () => {
