@@ -375,11 +375,11 @@ def _fake_sdk_modules(ess: Any) -> dict[str, Any]:
     )
     status_pb2 = ns(ExperimentStatus=ns(FAILED=3))
     study_pb2 = ns(
-        ParameterSpec=type("ParameterSpec", (), {"LOG": 1, "__init__": lambda self, **kw: None}),
+        ParameterSpec=type("ParameterSpec", (), {"LOG": 2, "__init__": lambda self, **kw: None}),
         DoubleValueSpec=lambda **kw: ns(**kw),
         DiscreteValueSpec=lambda **kw: ns(**kw),
         CategoricalValueSpec=lambda **kw: ns(**kw),
-        MetricSpec=type("MetricSpec", (), {"MINIMIZE": 1, "__init__": lambda self, **kw: None}),
+        MetricSpec=type("MetricSpec", (), {"MINIMIZE": 2, "__init__": lambda self, **kw: None}),
         StudyConfig=lambda **kw: ns(**kw),
     )
     ess_ctx = MagicMock()
@@ -507,7 +507,7 @@ class TestHpoS13Orchestration(unittest.TestCase):
 
         modules = _fake_sdk_modules(MagicMock())
         study_pb2 = modules["xmanager_cloud.experiment_state_server.proto.study_pb2"]
-        study_pb2.MetricSpec = type("MetricSpec", (types.SimpleNamespace,), {"MINIMIZE": 1})
+        study_pb2.MetricSpec = type("MetricSpec", (types.SimpleNamespace,), {"MINIMIZE": 2})
         with (
             patch.dict(sys.modules, modules),
             patch.object(s13, "submit_study_config", side_effect=_capture),

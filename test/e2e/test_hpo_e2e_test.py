@@ -132,9 +132,9 @@ class TestHpoE2EHelpers(unittest.TestCase):
     def test_submit_study_via_sdk_delegates_to_shared_helper(self) -> None:
         ns = types.SimpleNamespace
         study_pb2 = ns(
-            ParameterSpec=type("ParameterSpec", (ns,), {"LOG": 1}),
+            ParameterSpec=type("ParameterSpec", (ns,), {"LOG": 2}),
             DoubleValueSpec=ns,
-            MetricSpec=type("MetricSpec", (ns,), {"MINIMIZE": 1}),
+            MetricSpec=type("MetricSpec", (ns,), {"MINIMIZE": 2}),
             StudyConfig=ns,
         )
         modules = {
