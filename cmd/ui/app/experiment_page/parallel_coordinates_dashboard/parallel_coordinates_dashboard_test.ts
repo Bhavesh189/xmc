@@ -19,12 +19,7 @@ import * as echarts from 'echarts';
 import { NEVER, of, throwError } from 'rxjs';
 
 import { buildParallelAxisId } from 'app/common/components/dashboard/parallel_coordinates_options_builder';
-import {
-  ChartData,
-  ParallelCoordinatesData,
-  PlotType,
-  RunTrajectory,
-} from 'app/service/dashboard_models';
+import { ChartData, PlotType, RunTrajectory } from 'app/service/dashboard_models';
 import { DashboardService } from 'app/service/dashboard_service';
 import { FeatureFlagService } from 'app/service/feature_flag_service';
 import { WorkUnitsService } from 'app/service/work_units_service';
@@ -558,53 +553,5 @@ describe('ParallelCoordinatesDashboard', () => {
     xid.set('99');
     expect(await harness.hasRowClass(0, 'trajectory-row-pinned')).toBe(false);
     expect(await harness.hasRowClass(0, 'trajectory-row-hovered')).toBe(false);
-  });
-
-  it('emits state outputs, renders bestRunWid marker, and supports selectRun/revealRun hooks', async () => {
-    const bestRunWid = signal<string | undefined>('12');
-    const latestData = signal<ParallelCoordinatesData | undefined>(undefined);
-    const latestPinned = signal<RunTrajectory | undefined>(undefined);
-    const latestFiltered = signal<ReadonlySet<string>>(new Set());
-    state.dashboardService.getChartData.mockReturnValue(of(buildPagedStudyData(12)));
-
-    bootstrapTemplate(
-      `<xmc-parallel-coordinates-dashboard
-        xid="42"
-        [bestRunWid]="bestRunWid()"
-        (parallelDataChange)="latestData.set($event)"
-        (pinnedTrajectoryChange)="latestPinned.set($event)"
-        (filteredRunWids)="latestFiltered.set($event)"
-      />`,
-      { bestRunWid, latestData, latestPinned, latestFiltered },
-    );
-    const harness = await getHarness(ParallelCoordinatesDashboardHarness);
-    const comp = getDebugEl(ParallelCoordinatesDashboard)
-      .componentInstance as ParallelCoordinatesDashboard;
-
-    expect(latestData()?.trajectories).toHaveLength(12);
-    expect(latestPinned()).toBeUndefined();
-    expect(latestFiltered().size).toBe(12);
-    expect(getChartSeries().find((s) => s.name === 'Best trial')?.data[0].name).toBe('12');
-
-    comp.selectRun('12');
-    expect(await harness.getPageRangeText()).toBe('11–12 of 12');
-    expect(latestPinned()?.wid).toBe('12');
-    expect(await harness.hasRowClass(1, 'trajectory-row-pinned')).toBe(true);
-    expect(await harness.hasRowClass(1, 'trajectory-row-best')).toBe(true);
-    expect(await harness.hasBestTrialMarker(1)).toBe(true);
-    comp.selectRun('12');
-    expect(latestPinned()?.wid).toBe('12');
-
-    dispatchBrush(0, [[0, 0.25]]);
-    expect(await harness.getActiveBrushChipTexts()).toEqual(['lr: 0–0.25']);
-    expect(latestFiltered().has('12')).toBe(false);
-    comp.selectRun('12');
-    expect(await harness.getActiveBrushChipTexts()).toEqual(['lr: 0–0.25']);
-
-    comp.revealRun('12');
-    expect(await harness.getActiveBrushChipTexts()).toEqual([]);
-    expect(latestFiltered().has('12')).toBe(true);
-    expect(await harness.getPageRangeText()).toBe('11–12 of 12');
-    expect(await harness.hasRowClass(1, 'trajectory-row-pinned')).toBe(true);
   });
 });

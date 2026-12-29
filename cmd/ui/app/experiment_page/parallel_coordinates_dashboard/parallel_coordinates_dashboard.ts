@@ -22,7 +22,6 @@ import {
   inject,
   input,
   OnDestroy,
-  output,
   signal,
   untracked,
   viewChild,
@@ -45,7 +44,6 @@ import {
   ChartData,
   ParallelCoordinatesData,
   PlotType,
-  RunTrajectory,
   TrajectoryWorkUnitState,
 } from 'app/service/dashboard_models';
 import { buildStudyChartName } from 'app/service/dashboard_normalizer';
@@ -159,10 +157,6 @@ const TRAJECTORY_STATUS_MAP: Readonly<Record<TrajectoryWorkUnitState, StatusOpti
 })
 export class ParallelCoordinatesDashboard implements OnDestroy {
   readonly xid = input.required<string>();
-  readonly bestRunWid = input<string | undefined>(undefined);
-  readonly parallelDataChange = output<ParallelCoordinatesData | undefined>();
-  readonly pinnedTrajectoryChange = output<RunTrajectory | undefined>();
-  readonly filteredRunWids = output<ReadonlySet<string>>();
   readonly chartCanvas = viewChild<ElementRef<HTMLDivElement>>('chartCanvas');
   private readonly fallbackWorkUnitsTable = viewChild(WorkUnitsTable);
 
@@ -194,7 +188,6 @@ export class ParallelCoordinatesDashboard implements OnDestroy {
 
   protected readonly parallelData = computed(() => extractParallelData(this.chartData()));
   protected readonly view = new StudyTrajectoryState(this.parallelData);
-  protected readonly pinnedTrajectory = computed(() => this.view.pinnedTrajectory(this.xid()));
 
   protected readonly axes = computed(() => this.parallelData()?.axes ?? []);
   protected readonly displayedColumns = computed(() => [
@@ -216,12 +209,9 @@ export class ParallelCoordinatesDashboard implements OnDestroy {
         this.lastXid = xid;
       });
     });
-    effect(() => this.parallelDataChange.emit(this.parallelData()));
-    effect(() => this.pinnedTrajectoryChange.emit(this.pinnedTrajectory()));
-    effect(() => this.filteredRunWids.emit(this.view.filteredWidSet()));
     effect(() => {
       const [el, d] = [this.chartCanvas()?.nativeElement, this.parallelData()];
-      const state = this.view.renderState(this.xid(), this.bestRunWid());
+      const state = this.view.renderState(this.xid());
       if (el && d) untracked(() => this.ensureAndRenderChart(el, d, state));
       else this.cleanupChart();
     });
@@ -236,8 +226,6 @@ export class ParallelCoordinatesDashboard implements OnDestroy {
     if (this.isDashboardEnabled) this.refreshTrigger$.next();
   }
 
-  selectRun = (wid: string): void => this.view.selectRun(this.xid(), wid);
-  revealRun = (wid: string): void => this.view.revealRun(this.xid(), wid, this.chartInstance);
   protected clearBrush = (dim?: number): void => this.view.clear(this.chartInstance, dim);
   protected getStatusOption = (state: TrajectoryWorkUnitState): StatusOption =>
     TRAJECTORY_STATUS_MAP[state] ?? StatusOption.UNKNOWN;

@@ -78,21 +78,12 @@ limitations under the License.
               type="button"
               data-testid="pin-row-btn"
               [class]="pinMeta.cssClass"
-              [attr.aria-pressed]="pinnedTrajectory()?.wid === row.wid"
+              [attr.aria-pressed]="view.isPinned(row.wid, xid())"
               [attr.aria-label]="pinMeta.verb + ' trial ' + row.wid"
               (click)="view.handlePinButtonClick($event, xid(), row.wid)"
             >
               <mat-icon aria-hidden="true">push_pin</mat-icon>
             </button>
-            @if (bestRunWid() === row.wid) {
-              <mat-icon
-                class="best-trial-marker"
-                data-testid="best-trial-marker"
-                aria-label="Best trial"
-                title="Best trial"
-                >emoji_events</mat-icon
-              >
-            }
           </td>
         </ng-container>
         <ng-container matColumnDef="wid">
@@ -164,8 +155,8 @@ limitations under the License.
           data-testid="trajectory-row"
           mat-row
           tabindex="0"
-          [class]="view.rowClass(row.wid, xid(), bestRunWid())"
-          [attr.aria-selected]="pinnedTrajectory()?.wid === row.wid"
+          [class]="view.rowClass(row.wid, xid())"
+          [attr.aria-selected]="view.isPinned(row.wid, xid())"
           [attr.data-wid]="row.wid"
           (mouseenter)="view.setHover(xid(), row.wid)"
           (mouseleave)="view.clearHover(xid(), row.wid)"

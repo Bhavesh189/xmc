@@ -180,9 +180,4 @@ export class ParallelCoordinatesDashboardHarness extends ComponentHarness {
       await this.locatorForAll('[data-testid="trajectory-row"] .work-unit-link')()
     )[rowIndex]?.dispatchEvent('keydown', { key });
   }
-  async hasBestTrialMarker(rowIndex: number): Promise<boolean> {
-    return !!(await this.locatorForOptional(
-      `[data-testid="trajectory-row"]:nth-of-type(${rowIndex + 1}) [data-testid="best-trial-marker"]`,
-    )());
-  }
 }

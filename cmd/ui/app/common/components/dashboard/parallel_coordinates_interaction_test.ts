@@ -22,6 +22,7 @@ import {
   extractParallelEventWid,
   formatParameterValue,
   formatTrajectoryTooltip,
+  partitionParallelItems,
 } from './parallel_coordinates_interaction';
 
 describe('parallel_coordinates_interaction', () => {
@@ -96,15 +97,40 @@ describe('parallel_coordinates_interaction', () => {
     expect(extractParallelEventWid({ componentType: 'parallelAxis', name: '2' })).toBeNull();
 
     const active = new Map([['1', { name: '1', value: [0.1, 0.2] }]]);
-    const overlays = buildHighlightSeries(active, {
-      bestRunWid: '1',
-      hoveredWid: '1',
-      pinnedWid: '1',
-    });
-    expect(overlays.map((s) => ({ name: s.name, z: s.z, silent: s.silent }))).toEqual([
-      { name: 'Best trial', z: 3, silent: true },
-      { name: 'Hovered trial', z: 4, silent: true },
-      { name: 'Pinned trial', z: 5, silent: true },
+    const overlays = buildHighlightSeries(active, { hoveredWid: '1', pinnedWid: '1' });
+    expect(overlays.map((s) => ({ id: s.id, name: s.name, z: s.z, silent: s.silent }))).toEqual([
+      { id: 'Hovered trial', name: 'Hovered trial', z: 4, silent: true },
+      { id: 'Pinned trial', name: 'Pinned trial', z: 5, silent: true },
     ]);
+  });
+
+  it('partitions trajectories by objective presence, matchedWids filtering, and empty input', () => {
+    const encode = (t: (typeof DATA.trajectories)[number]) => ({
+      value: [t.objectiveValue ?? null],
+      hasObj: t.objectiveValue != null,
+    });
+
+    const withObj = partitionParallelItems(DATA.trajectories, encode, true);
+    expect(withObj.measured.map((i) => i.name)).toEqual(['9007199254740993']);
+    expect(withObj.unmeasured.map((i) => i.name)).toEqual(['2']);
+    expect(withObj.dimmed).toEqual([]);
+    expect([...withObj.activeByWid.keys()]).toEqual(['9007199254740993', '2']);
+
+    const withoutObj = partitionParallelItems(DATA.trajectories, encode, false);
+    expect(withoutObj.measured.map((i) => i.name)).toEqual(['9007199254740993', '2']);
+    expect(withoutObj.unmeasured).toEqual([]);
+
+    const filtered = partitionParallelItems(DATA.trajectories, encode, true, new Set(['2']));
+    expect(filtered.measured).toEqual([]);
+    expect(filtered.unmeasured.map((i) => i.name)).toEqual(['2']);
+    expect(filtered.dimmed.map((i) => i.name)).toEqual(['9007199254740993']);
+    expect(filtered.activeByWid.has('9007199254740993')).toBe(false);
+    expect(filtered.activeByWid.has('2')).toBe(true);
+
+    const empty = partitionParallelItems([], encode, true);
+    expect(empty.measured).toEqual([]);
+    expect(empty.unmeasured).toEqual([]);
+    expect(empty.dimmed).toEqual([]);
+    expect(empty.activeByWid.size).toBe(0);
   });
 });

@@ -27,7 +27,6 @@ export interface ParallelCoordinatesRenderState {
   readonly matchedWids?: ReadonlySet<string>;
   readonly hoveredWid?: string | null;
   readonly pinnedWid?: string | null;
-  readonly bestRunWid?: string | null;
 }
 const HTML_ESC: Record<string, string> = {
   '&': '&amp;',
@@ -92,7 +91,6 @@ const SILENT_OVERLAY = {
   inactiveOpacity: 1,
 };
 const OVERLAYS = [
-  ['bestRunWid', 'Best trial', 3, 2.5, 0.95, '#1e8e3e', 0],
   ['hoveredWid', 'Hovered trial', 4, 3, 0.95, '#1a73e8', 0],
   ['pinnedWid', 'Pinned trial', 5, 4, 1, '#174ea6', 8],
 ] as const;

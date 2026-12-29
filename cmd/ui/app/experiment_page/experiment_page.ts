@@ -12,14 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 import { CommonModule } from '@angular/common';
-import {
-  ChangeDetectionStrategy,
-  Component,
-  DestroyRef,
-  inject,
-  signal,
-  viewChild,
-} from '@angular/core';
+import { ChangeDetectionStrategy, Component, DestroyRef, inject, viewChild } from '@angular/core';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { MatButtonModule } from '@angular/material/button';
 import { MatCardModule } from '@angular/material/card';
@@ -60,7 +53,6 @@ import { WorkUnitsStatusBar } from 'app/common/components/work_units_status_bar/
 import { XidBadge } from 'app/common/components/xid_badge/xid_badge';
 import { ProcessedUrl, processUrls } from 'app/common/url/url_processor';
 import { Experiment } from 'app/protos/experiment_state_server';
-import { ParallelCoordinatesData, RunTrajectory } from 'app/service/dashboard_models';
 import { ExperimentService } from 'app/service/experiment_service';
 import { SnackbarService } from 'app/service/snackbar_service';
 import { WorkUnitsService } from 'app/service/work_units_service';
@@ -131,9 +123,6 @@ const STUDY_STOP_COPY: StopOperationCopy = {
 export class ExperimentPage {
   readonly workUnitsTable = viewChild(WorkUnitsTable);
   readonly parallelCoordinatesDashboard = viewChild(ParallelCoordinatesDashboard);
-  readonly studyParallelData = signal<ParallelCoordinatesData | undefined>(undefined);
-  readonly pinnedStudyTrajectory = signal<RunTrajectory | undefined>(undefined);
-  readonly filteredStudyRunWids = signal<ReadonlySet<string>>(new Set());
   protected xid$: Observable<string>;
   protected experiment$: Observable<Experiment | null>;
   protected isExperimentLoading$ = new BehaviorSubject<boolean>(false);
@@ -162,11 +151,6 @@ export class ExperimentPage {
       map((params) => params.get('xid')!),
       distinctUntilChanged(),
     );
-    this.xid$.pipe(takeUntilDestroyed(this.destroyRef)).subscribe(() => {
-      this.studyParallelData.set(undefined);
-      this.pinnedStudyTrajectory.set(undefined);
-      this.filteredStudyRunWids.set(new Set());
-    });
     this.experiment$ = this.initExperimentStream();
     this.urls$ = this.initUrlsStream();
 

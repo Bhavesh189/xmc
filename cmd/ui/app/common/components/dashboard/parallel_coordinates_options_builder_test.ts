@@ -325,7 +325,7 @@ describe('parallel_coordinates_options_builder', () => {
     expect(noneSeries[1].data).toHaveLength(3);
   });
 
-  it('renders distinct silent best, hover, and pin overlay series and omits filtered-out overlays', () => {
+  it('renders distinct silent hover and pin overlay series and omits filtered-out overlays', () => {
     const data: ParallelCoordinatesData = {
       axes: [{ parameterId: 'lr', scaleType: 'LINEAR', doubleRange: { minValue: 0, maxValue: 1 } }],
       objective: { metricId: 'loss', goal: 'MINIMIZE', minValue: 0, maxValue: 1 },
@@ -347,7 +347,6 @@ describe('parallel_coordinates_options_builder', () => {
       ],
     };
     const opt = buildParallelCoordinatesOption(data, undefined, {
-      bestRunWid: '9007199254740993',
       hoveredWid: '9007199254740994',
       pinnedWid: '9007199254740993',
     });
@@ -362,12 +361,6 @@ describe('parallel_coordinates_options_builder', () => {
         }>
       ).map((s) => [s.name, s]),
     );
-    expect(byName.get('Best trial')).toMatchObject({
-      silent: true,
-      z: 3,
-      lineStyle: { width: 2.5, color: '#1e8e3e' },
-      data: [{ name: '9007199254740993', value: [0.1, 0.1] }],
-    });
     expect(byName.get('Hovered trial')).toMatchObject({
       silent: true,
       z: 4,
@@ -383,11 +376,9 @@ describe('parallel_coordinates_options_builder', () => {
     const filtered = buildParallelCoordinatesOption(data, undefined, {
       matchedWids: new Set(['9007199254740994']),
       pinnedWid: '9007199254740993',
-      bestRunWid: '9007199254740993',
     });
     const names = (filtered.series as Array<{ name: string }>).map((s) => s.name);
     expect(names).not.toContain('Pinned trial');
-    expect(names).not.toContain('Best trial');
     const formatter = (opt.tooltip as { formatter: (p: unknown) => string }).formatter;
     expect(formatter({ componentType: 'series', name: '9007199254740993' })).toContain(
       'WID 9007199254740993',

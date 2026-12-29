@@ -35,7 +35,6 @@ const PIN_STATE_META = {
 const ROW_CLASSES = {
   hovered: 'trajectory-row-hovered',
   pinned: 'trajectory-row-pinned',
-  best: 'trajectory-row-best',
 } as const;
 const isInteractiveDescendant = (e: Event): boolean =>
   e.target instanceof Element &&
@@ -171,20 +170,16 @@ export class StudyTrajectoryState {
     const d = this.parallelData();
     return d ? filterRuns(d.trajectories, this.activeBrushes(), d) : [];
   });
-  readonly filteredWidSet = computed<ReadonlySet<string>>(
-    () => new Set(this.filteredRuns().map((t) => t.wid)),
-  );
   readonly sortDir = computed<SortDirection>(
     () => this.sortDirOverride() ?? defaultSortDir(this.parallelData()?.objective?.goal),
   );
-  readonly sortedRuns = computed(() => sortByObjective(this.filteredRuns(), this.sortDir()));
   readonly pageIndex = computed(() =>
     clampPageIndex(this.rawPageIndex(), this.filteredRuns().length, this.pageSize()),
   );
   readonly view = computed(() => {
     const brushes = [...this.activeBrushes().values()].sort((a, b) => a.dim - b.dim);
-    const runs = this.sortedRuns();
-    const matchedWids = brushes.length ? this.filteredWidSet() : undefined;
+    const runs = sortByObjective(this.filteredRuns(), this.sortDir());
+    const matchedWids = brushes.length ? new Set(runs.map((t) => t.wid)) : undefined;
     const page = paginateRuns(runs, this.pageIndex(), this.pageSize());
     return { brushes, sortDir: this.sortDir(), matchedWids, page, filteredCount: runs.length };
   });
@@ -203,16 +198,6 @@ export class StudyTrajectoryState {
     const key = buildRunKey(xid, wid);
     this.pinnedRunKey.set(this.pinnedRunKey() === key ? null : key);
   };
-  selectRun(xid: string, wid: string): void {
-    if (!this.parallelData()?.trajectories.some((t) => t.wid === wid)) return;
-    this.pinnedRunKey.set(buildRunKey(xid, wid));
-    const idx = this.sortedRuns().findIndex((t) => t.wid === wid);
-    if (idx >= 0) this.rawPageIndex.set(Math.floor(idx / this.pageSize()));
-  }
-  revealRun(xid: string, wid: string, chart?: echarts.ECharts): void {
-    this.clear(chart);
-    this.selectRun(xid, wid);
-  }
   reconcileSelection(xid: string, data?: ParallelCoordinatesData): void {
     if (!data?.trajectories) return;
     const wids = new Set(data.trajectories.map((t) => t.wid));
@@ -238,27 +223,23 @@ export class StudyTrajectoryState {
   };
   syncToChart = (c?: echarts.ECharts) =>
     this.activeBrushes().forEach((b) => this.dispatch(c, b.axisId, [[...b.rawInterval]]));
-  pinnedTrajectory(xid: string): RunTrajectory | undefined {
-    const wid = extractWidForXid(this.pinnedRunKey(), xid);
-    return wid ? this.parallelData()?.trajectories.find((t) => t.wid === wid) : undefined;
-  }
-  renderState = (xid: string, bestRunWid?: string) => ({
+  isPinned = (wid: string, xid: string): boolean =>
+    extractWidForXid(this.pinnedRunKey(), xid) === wid;
+  renderState = (xid: string) => ({
     matchedWids: this.view().matchedWids,
     hoveredWid: extractWidForXid(this.hoveredRunKey(), xid),
     pinnedWid: extractWidForXid(this.pinnedRunKey(), xid),
-    bestRunWid: bestRunWid ?? null,
   });
-  rowClass = (wid: string, xid: string, bestRunWid?: string): string =>
+  rowClass = (wid: string, xid: string): string =>
     [
       'trajectory-row',
       extractWidForXid(this.hoveredRunKey(), xid) === wid && ROW_CLASSES.hovered,
-      extractWidForXid(this.pinnedRunKey(), xid) === wid && ROW_CLASSES.pinned,
-      bestRunWid === wid && ROW_CLASSES.best,
+      this.isPinned(wid, xid) && ROW_CLASSES.pinned,
     ]
       .filter(Boolean)
       .join(' ');
   pinMeta = (wid: string, xid: string) =>
-    PIN_STATE_META[extractWidForXid(this.pinnedRunKey(), xid) === wid ? 'pinned' : 'unpinned'];
+    PIN_STATE_META[this.isPinned(wid, xid) ? 'pinned' : 'unpinned'];
   handleRowClick(event: Event, xid: string, wid: string): void {
     if (!isInteractiveDescendant(event)) this.togglePin(xid, wid);
   }

@@ -216,7 +216,7 @@ describe('trajectory_filter_sort', () => {
     expect(empty.nav.map((b) => b.off)).toEqual([true, true, true, true]);
   });
 
-  it('tracks lossless xid:wid hover/pin state, selectRun, revealRun, and reconcileSelection', () => {
+  it('tracks lossless xid:wid hover/pin state, brush exclusion, reconcileSelection, and reset', () => {
     const bigWid = '9007199254740993';
     expect(buildRunKey('42', bigWid)).toBe(`42:${bigWid}`);
     expect(extractWidForXid(`42:${bigWid}`, '42')).toBe(bigWid);
@@ -251,24 +251,12 @@ describe('trajectory_filter_sort', () => {
     st.togglePin('42', '2');
     expect(st.pinnedRunKey()).toBeNull();
 
-    st.selectRun('42', bigWid);
-    expect(st.pinnedRunKey()).toBe(`42:${bigWid}`);
-    expect(st.pageIndex()).toBe(1);
-    st.selectRun('42', bigWid);
-    expect(st.pinnedRunKey()).toBe(`42:${bigWid}`);
-    st.selectRun('42', 'unknown');
-    expect(st.pinnedRunKey()).toBe(`42:${bigWid}`);
-
+    st.togglePin('42', bigWid);
     st.onBrushEvent({ parallelAxisId: 'parallel-axis-0', intervals: [[0, 0.25]] });
-    expect(st.filteredWidSet().has(bigWid)).toBe(false);
+    expect(st.filteredRuns().some((t) => t.wid === bigWid)).toBe(false);
     expect(st.pinnedRunKey()).toBe(`42:${bigWid}`);
-    st.selectRun('42', bigWid);
-    expect(st.activeBrushes().size).toBe(1);
-
-    st.revealRun('42', bigWid);
-    expect(st.activeBrushes().size).toBe(0);
+    st.clear();
     expect(st.pinnedRunKey()).toBe(`42:${bigWid}`);
-    expect(st.pageIndex()).toBe(1);
 
     st.reconcileSelection('42', undefined);
     expect(st.pinnedRunKey()).toBe(`42:${bigWid}`);
