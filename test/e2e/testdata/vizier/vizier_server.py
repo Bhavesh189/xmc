@@ -24,7 +24,9 @@ import signal
 import threading
 
 import grpc
+import jax
 import server_env
+import suggest_cache
 import supported_algorithms
 from vizier._src.service import vizier_service, vizier_service_pb2
 from vizier.service import servers
@@ -77,6 +79,7 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     settings = server_env.load_server_env(os.environ)
     install_algorithm_guard()
+    suggest_cache.install_suggest_cache_clear(vizier_service.VizierServicer, jax.clear_caches)
     server = servers.DefaultVizierServer(
         host="0.0.0.0", port=settings.port, database_url=settings.database_url
     )

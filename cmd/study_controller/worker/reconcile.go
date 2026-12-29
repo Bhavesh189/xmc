@@ -45,6 +45,7 @@ const (
 	scheduleTimeout            = 2 * time.Second
 	heartbeatTimeout           = 5 * time.Second
 	maxBatchCreateWorkUnits    = 500
+	defaultAlgorithmBatchSize  = 1
 	objectiveSettleWindow      = 15 * time.Second
 	objectiveMissingDeadline   = 5 * time.Minute
 	infeasibleReasonNoMetric   = "objective metric not reported"
@@ -222,7 +223,7 @@ func (r *studyReconciler) dispatchTrials(
 	if totalTrials >= effectiveBudget {
 		return r.closeLaunch(ctx, name, studyName, xid, cfg, awaitingTrials)
 	}
-	count := min(int(cfg.GetMaxParallelTrials())-activeTrials, effectiveBudget-totalTrials, maxBatchCreateWorkUnits)
+	count := suggestionBatchSize(cfg, activeTrials, totalTrials, effectiveBudget)
 	if count <= 0 {
 		return defaultReconcileTickDelay, nil
 	}
@@ -248,6 +249,14 @@ func (r *studyReconciler) dispatchTrials(
 		return r.closeLaunch(ctx, name, studyName, xid, cfg, awaitingTrials)
 	}
 	return defaultReconcileTickDelay, nil
+}
+
+func suggestionBatchSize(cfg *spb.StudyConfig, activeTrials, totalTrials, effectiveBudget int) int {
+	maxBatch := maxBatchCreateWorkUnits
+	if cfg.GetAlgorithm() == "DEFAULT" {
+		maxBatch = defaultAlgorithmBatchSize
+	}
+	return min(int(cfg.GetMaxParallelTrials())-activeTrials, effectiveBudget-totalTrials, maxBatch)
 }
 
 func (r *studyReconciler) closeLaunch(
