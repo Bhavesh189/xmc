@@ -372,6 +372,12 @@ sequenceDiagram
   Because both rows are written directly to the shared ESS database in the creation transaction,
   `ESS` never calls `DashboardService.CreateChart` for study charts, and a crash or Dashboard
   Service outage cannot leave a new study with a missing, `FAILED`, or stuck-`PROVISIONING` chart.
+  (Work-unit `ChartArtifact` provisioning still calls `DashboardService.CreateChart` asynchronously
+  with forwarded caller credentials: `dashboard-service` gRPC validates `CLIENT_ID` on forwarded
+  tokens and supports `IAP_EXPECTED_ISSUER` and JWKS validator parity with `ESS`, while full
+  `IAP_EXPECTED_HTTP_AUDIENCE` and `IAP_EXPECTED_GRPC_AUDIENCE` parity lands in a follow-up change,
+  so IAP-fronted gRPC callers creating work-unit `ChartArtifact`s record `FAILED` with
+  `Unauthenticated` until then; study charts are unaffected.)
   User `CreateArtifact` calls continue to reject experiment-level `ChartArtifact` payloads with
   `INVALID_ARGUMENT`. When no Dashboard Service is configured (`ess_dashboard_service_addr` empty,
   the Helm default when `dashboardServiceDeployment.enabled` is `false`), `ESS` skips the child XID

@@ -23,34 +23,14 @@ import (
 	"xmanager_cloud/internal/storage"
 )
 
-// recordingStorage wraps MockStorage to record CreateArtifact/UpdateArtifact calls, context errors,
-// and optional blocking or panic injection for async observer tests.
+// recordingStorage wraps MockStorage to record UpdateArtifact calls, context errors, and optional
+// panic injection for async observer tests.
 type recordingStorage struct {
 	*storage.MockStorage
-	mu                                       sync.Mutex
-	panicCreateArtifact, panicUpdateArtifact bool
-	blockCreate                              chan struct{}
-	createdArtifacts                         []*essmsgpb.Artifact
-	createCtxErrs, updateCtxErrs             []error
-	updateUpdates                            []*storage.ArtifactUpdate
-}
-
-func (s *recordingStorage) CreateArtifact(ctx context.Context, artifact *essmsgpb.Artifact) (*essmsgpb.Artifact, error) {
-	if s.blockCreate != nil {
-		<-s.blockCreate
-	}
-	if s.panicCreateArtifact {
-		panic("unexpected CreateArtifact panic")
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.createCtxErrs = append(s.createCtxErrs, ctx.Err())
-	created, err := s.MockStorage.CreateArtifact(ctx, artifact)
-	if err != nil {
-		return nil, err
-	}
-	s.createdArtifacts = append(s.createdArtifacts, proto.Clone(created).(*essmsgpb.Artifact))
-	return created, nil
+	mu                  sync.Mutex
+	panicUpdateArtifact bool
+	updateCtxErrs       []error
+	updateUpdates       []*storage.ArtifactUpdate
 }
 
 func (s *recordingStorage) UpdateArtifact(ctx context.Context, update *storage.ArtifactUpdate) (storage.UpdatedArtifacts, error) {

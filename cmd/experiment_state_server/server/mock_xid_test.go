@@ -17,7 +17,6 @@ package server
 import (
 	"context"
 	"sync"
-	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/metadata"
@@ -32,11 +31,10 @@ type mockXidClient struct {
 	getXidEntryResp, createXidEntryResp, updateXidEntryResp                                            *xidmsgpb.XidEntry
 	getXidEntryCalls, createXidEntryCalls                                                              int
 	createXidEntryResps                                                                                []*xidmsgpb.XidEntry
-	createXidEntryErrs, createXidEntryCtxErrs                                                          []error
+	createXidEntryErrs                                                                                 []error
 	gotCreateXidEntryReq                                                                               *xidmsgpb.CreateXidEntryRequest
 	createXidEntryReqs                                                                                 []*xidmsgpb.CreateXidEntryRequest
 	createXidEntryMD                                                                                   []metadata.MD
-	createXidEntryDeadlines                                                                            []time.Time
 	checkUserAuthorizationResp                                                                         *xidmsgpb.CheckUserAuthorizationResponse
 	listXidEntriesResp                                                                                 *xidmsgpb.ListXidEntriesResponse
 	gotListXidEntriesReq                                                                               *xidmsgpb.ListXidEntriesRequest
@@ -54,8 +52,7 @@ func (m *mockXidClient) CreateXidEntry(ctx context.Context, in *xidmsgpb.CreateX
 	m.createXidEntryCalls, m.gotCreateXidEntryReq = idx+1, in
 	m.createXidEntryReqs = append(m.createXidEntryReqs, in)
 	md, _ := metadata.FromOutgoingContext(ctx)
-	dl, _ := ctx.Deadline()
-	m.createXidEntryMD, m.createXidEntryCtxErrs, m.createXidEntryDeadlines = append(m.createXidEntryMD, md), append(m.createXidEntryCtxErrs, ctx.Err()), append(m.createXidEntryDeadlines, dl)
+	m.createXidEntryMD = append(m.createXidEntryMD, md)
 	if idx < len(m.createXidEntryErrs) && m.createXidEntryErrs[idx] != nil {
 		return nil, m.createXidEntryErrs[idx]
 	}

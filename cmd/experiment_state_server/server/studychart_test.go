@@ -171,6 +171,12 @@ func TestCreateExperiment_StudyChartChildXIDFailureAndUnconfiguredDashboard(t *t
 				if childReq.GetParentXid() != "xids/123" || childReq.GetCreator() != "test@example.com" {
 					t.Errorf("child XID req = (parent=%q, creator=%q), want (xids/123, test@example.com)", childReq.GetParentXid(), childReq.GetCreator())
 				}
+				childMD := xidClient.createXidEntryMD[1]
+				for _, kv := range [][2]string{{"authorization", "Bearer token-xyz"}, {"x-goog-iap-jwt-assertion", "iap-xyz"}, {"x-goog-user-email", "creator@example.com"}} {
+					if got := childMD.Get(kv[0]); len(got) != 1 || got[0] != kv[1] {
+						t.Errorf("child XID outgoing[%q] = %v, want [%q]", kv[0], got, kv[1])
+					}
+				}
 			}
 			if delta := studyChartFailureCount(studyChartStageArtifact) - beforeArt; delta != tc.wantArtifactDelta {
 				t.Errorf("failure counter delta = %v, want %v", delta, tc.wantArtifactDelta)
