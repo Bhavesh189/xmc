@@ -385,11 +385,8 @@ func (r *studyReconciler) reportTerminalTrials(ctx context.Context, xid int64, s
 	var awaiting int
 	var errs []error
 	for _, wu := range workUnits {
-		if wu == nil {
-			continue
-		}
 		trialID := wu.GetTrialId()
-		if _, terminal := terminalInVizier[trialID]; trialID == "" || terminal || seenTrials[trialID] {
+		if trialID == "" || terminalInVizier[trialID] != study.TrialStateUnspecified || seenTrials[trialID] {
 			continue
 		}
 		seenTrials[trialID] = true
@@ -414,13 +411,16 @@ func (r *studyReconciler) reportTerminalTrials(ctx context.Context, xid int64, s
 			}
 			continue
 		}
-		trialState := study.TrialStateSucceeded
-		if params.Infeasible {
-			trialState = study.TrialStateInfeasible
-		}
-		terminalInVizier[params.TrialID] = trialState
+		terminalInVizier[params.TrialID] = reportedTrialState(params.Infeasible)
 	}
 	return trialReportOutcome{awaiting: awaiting, skipDispatch: skipDispatch, terminalStates: terminalInVizier, objectives: objectives}, errors.Join(errs...)
+}
+
+func reportedTrialState(infeasible bool) study.TrialState {
+	if infeasible {
+		return study.TrialStateInfeasible
+	}
+	return study.TrialStateSucceeded
 }
 
 func (r *studyReconciler) queryTrialObjectives(ctx context.Context, xid int64, metricID string) (map[int64]metricsquery.WorkUnitMetricValue, bool) {
@@ -467,7 +467,7 @@ func selectStudyResult(cfg *spb.StudyConfig, workUnits []*spb.WorkUnit, terminal
 	var bestWU *spb.WorkUnit
 	var bestVal metricsquery.WorkUnitMetricValue
 	for _, wu := range workUnits {
-		if wu == nil || wu.GetCurrentWorkUnitExecution().GetStatus().GetState() != spb.WorkUnitStatus_COMPLETED || terminalStates[wu.GetTrialId()] != study.TrialStateSucceeded {
+		if wu.GetCurrentWorkUnitExecution().GetStatus().GetState() != spb.WorkUnitStatus_COMPLETED || terminalStates[wu.GetTrialId()] != study.TrialStateSucceeded {
 			continue
 		}
 		_, wid, err := validator.ValidateWorkUnitName(wu.GetName())
@@ -478,7 +478,7 @@ func selectStudyResult(cfg *spb.StudyConfig, workUnits []*spb.WorkUnit, terminal
 		if !ok || math.IsNaN(val.Value) || math.IsInf(val.Value, 0) {
 			continue
 		}
-		if bestWU == nil || (val.Value == bestVal.Value && wid < bestWID) || (minimize && val.Value < bestVal.Value) || (!minimize && val.Value > bestVal.Value) {
+		if bestWU == nil || isBetterObjective(minimize, val.Value, wid, bestVal.Value, bestWID) {
 			bestWID, bestWU, bestVal = wid, wu, val
 		}
 	}
@@ -491,6 +491,13 @@ func selectStudyResult(cfg *spb.StudyConfig, workUnits []*spb.WorkUnit, terminal
 			WorkUnit: bestWU.GetName(), TrialId: bestWU.GetTrialId(), ObjectiveValue: bestVal.Value, Step: bestVal.Step,
 		},
 	}
+}
+
+func isBetterObjective(minimize bool, val float64, wid int64, bestVal float64, bestWID int64) bool {
+	if val == bestVal {
+		return wid < bestWID
+	}
+	return (minimize && val < bestVal) || (!minimize && val > bestVal)
 }
 
 func resolveTrialCompletion(studyName, metricID string, wu *spb.WorkUnit, now time.Time, objectives map[int64]metricsquery.WorkUnitMetricValue, metricsFailed bool) (study.CompleteTrialParams, trialReportAction, error) {
