@@ -203,12 +203,16 @@ func (h *Handler) scheduleNextTick(ctx context.Context, name string, xid int64, 
 	if nextTick <= 0 || h.scheduler == nil {
 		return false, nil
 	}
+	scheduleFn := h.scheduler.AddDelayedMessage
+	delay := nextTick
 	if releaseErr != nil && !errors.Is(releaseErr, redislock.ErrLeaseLost) {
-		err := scheduleReconcileTickWith(ctx, h.scheduler.PostponeDelayedMessage, name, xid, releaseFailureTickDelay)
-		return err == nil, err
+		scheduleFn = h.scheduler.PostponeDelayedMessage
+		delay = releaseFailureTickDelay
 	}
-	err := scheduleReconcileTick(ctx, h.scheduler, name, xid, nextTick)
-	return err == nil, err
+	if err := scheduleReconcileTickWith(ctx, scheduleFn, name, xid, delay); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (h *Handler) reconcileWithLease(ctx context.Context, workerID string, xid int64, lease Lease) (nextTick time.Duration, releaseErr error, err error) {
