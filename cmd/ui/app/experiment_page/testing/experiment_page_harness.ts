@@ -23,6 +23,7 @@ import { StudyAlgorithmScorecardHarness } from '../study_scorecards/testing/stud
 import { StudyBestTrialScorecardHarness } from '../study_scorecards/testing/study_best_trial_scorecard_harness';
 import { StudyBudgetScorecardHarness } from '../study_scorecards/testing/study_budget_scorecard_harness';
 import { StudyConfigSummaryHarness } from '../study_scorecards/testing/study_config_summary_harness';
+import { StudySearchSpaceScorecardHarness } from '../study_scorecards/testing/study_search_space_scorecard_harness';
 
 /** Harness for interacting with <xmc-experiment-page> in tests. */
 export class ExperimentPageHarness extends ComponentHarness {
@@ -54,6 +55,9 @@ export class ExperimentPageHarness extends ComponentHarness {
   private readonly _studyBudgetScorecard = this.locatorForOptional(StudyBudgetScorecardHarness);
   private readonly _studyAlgorithmScorecard = this.locatorForOptional(
     StudyAlgorithmScorecardHarness,
+  );
+  private readonly _studySearchSpaceScorecard = this.locatorForOptional(
+    StudySearchSpaceScorecardHarness,
   );
   private readonly _studyBestTrialScorecard = this.locatorForOptional(
     StudyBestTrialScorecardHarness,
@@ -205,6 +209,18 @@ export class ExperimentPageHarness extends ComponentHarness {
     const card = await this._studyAlgorithmScorecard();
     if (!card) {
       throw new Error('StudyAlgorithmScorecard not found.');
+    }
+    return card;
+  }
+
+  async hasStudySearchSpaceScorecard(): Promise<boolean> {
+    return !!(await this._studySearchSpaceScorecard());
+  }
+
+  async getStudySearchSpaceScorecard(): Promise<StudySearchSpaceScorecardHarness> {
+    const card = await this._studySearchSpaceScorecard();
+    if (!card) {
+      throw new Error('StudySearchSpaceScorecard not found.');
     }
     return card;
   }

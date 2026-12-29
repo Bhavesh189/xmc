@@ -29,6 +29,7 @@ filegroup(
         "Dockerfile",
         "requirements.txt",
         "server_env.py",
+        "suggest_cache.py",
         "supported_algorithms.py",
         "vizier_server.py",
     ],
@@ -47,6 +48,20 @@ py_test(
     srcs = ["server_env_test.py"],
     main = "server_env_test.py",
     deps = [":server_env"],
+)
+
+py_library(
+    name = "suggest_cache",
+    srcs = ["suggest_cache.py"],
+    imports = ["."],
+)
+
+py_test(
+    name = "suggest_cache_test",
+    size = "small",
+    srcs = ["suggest_cache_test.py"],
+    main = "suggest_cache_test.py",
+    deps = [":suggest_cache"],
 )
 
 py_library(

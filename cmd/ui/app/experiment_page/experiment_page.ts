@@ -64,6 +64,7 @@ import { StudyAlgorithmScorecard } from './study_scorecards/study_algorithm_scor
 import { StudyBestTrialScorecard } from './study_scorecards/study_best_trial_scorecard';
 import { StudyBudgetScorecard } from './study_scorecards/study_budget_scorecard';
 import { StudyConfigSummary } from './study_scorecards/study_config_summary';
+import { StudySearchSpaceScorecard } from './study_scorecards/study_search_space_scorecard';
 import { WorkUnitsTable } from './work_units_table/work_units_table';
 
 interface StopOperationCopy {
@@ -108,6 +109,7 @@ const STUDY_STOP_COPY: StopOperationCopy = {
     StudyBestTrialScorecard,
     StudyBudgetScorecard,
     StudyConfigSummary,
+    StudySearchSpaceScorecard,
     WorkUnitsTable,
     PriorityChip,
     ArtifactsList,

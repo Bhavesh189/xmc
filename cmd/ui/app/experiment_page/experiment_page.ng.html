@@ -170,6 +170,7 @@ limitations under the License.
           <section class="study-scorecards-grid" aria-label="Study scorecards">
             <xmc-study-budget-scorecard [experiment]="experiment" />
             <xmc-study-algorithm-scorecard [studyConfig]="experiment.studyConfig" />
+            <xmc-study-search-space-scorecard [studyConfig]="experiment.studyConfig" />
             <xmc-study-best-trial-scorecard
               [xid]="xid"
               [parallelData]="parallelCoordinatesDashboard()?.studyParallelData()"
