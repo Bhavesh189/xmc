@@ -26,7 +26,11 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from decimal import Decimal
 from typing import Any
 
-from test.e2e.lib.hpo_deployer import XMC_NAMESPACE
+from test.e2e.lib.hpo_deployer import (
+    CLICKHOUSE_PASSWORD,
+    CLICKHOUSE_SERVICE_HOST,
+    XMC_NAMESPACE,
+)
 from test.e2e.lib.jobset_verifier import DEFAULT_QUEUE_NAME, E2E_IMAGE
 from test.e2e.lib.polling import poll_until
 
@@ -44,6 +48,8 @@ STUDY_RECONCILE_DELAYED_ZSET = "delayed:xmc-study-reconcile-stream:zset"
 JOBSET_RESOURCE = "jobsets.jobset.x-k8s.io"
 POST_FINALIZATION_OBSERVE_SECONDS = 25.0
 PRESERVED_NON_TRIAL_TOKEN = "${KEEP_ME}"
+# Non-zero so that a reported objective cannot be mistaken for a default 0.0 measurement.
+TRIAL_LOSS = 0.25
 
 VIZIER_TRIALS_PROBE_SCRIPT = (
     "import json, sys, grpc\n"
@@ -64,6 +70,25 @@ VIZIER_TRIALS_PROBE_SCRIPT = (
     "    token = resp.next_page_token\n"
     "print(json.dumps(trials))\n"
 )
+
+
+def log_loss_command(loss: float = TRIAL_LOSS) -> str:
+    """Returns a shell command that writes ``loss`` for the running work unit to ClickHouse.
+
+    The busybox trial image has no ``xmc`` SDK, so the row goes straight to the ClickHouse HTTP
+    endpoint, keyed by the actuator-injected ``XMC_*`` IDs. Run it last: ``wget`` exits non-zero on
+    an HTTP error, which fails the work unit instead of leaving its trial without an objective.
+    """
+    insert = (
+        "INSERT INTO xmc_metrics (xid, work_unit_id, execution_id, job_name, replica_id, "
+        "metric_name, metric_value, step, timestamp) VALUES ($XMC_XID, $XMC_WORK_UNIT_ID, "
+        f"$XMC_EXECUTION_ID, 'worker', '0', 'loss', {loss}, 1, now64(6))"
+    )
+    return (
+        'wget -q -O - --header "X-ClickHouse-User: default" '
+        f'--header "X-ClickHouse-Key: {CLICKHOUSE_PASSWORD}" '
+        f'--post-data "{insert}" http://{CLICKHOUSE_SERVICE_HOST}:8123/'
+    )
 
 
 def format_trial_param_value(value: Any) -> str:
@@ -220,8 +245,12 @@ def assert_vizier_trials_reported(
     metric_id: str,
     *,
     allow_infeasible: bool = False,
+    expected_value: float | None = None,
 ) -> None:
-    """Asserts all ``expected_count`` Vizier trials are terminal with expected M1 measurement."""
+    """Asserts all ``expected_count`` Vizier trials are terminal and report ``metric_id``.
+
+    When ``expected_value`` is set, every feasible trial must report exactly that value.
+    """
     ids = {str(t.get("id", "")) for t in trials if t.get("id")}
     if len(trials) != expected_count or len(ids) != expected_count:
         raise AssertionError(f"Expected {expected_count} distinct Vizier trials, got {trials!r}")
@@ -236,6 +265,11 @@ def assert_vizier_trials_reported(
             metrics = trial.get("metrics")
             if not isinstance(metrics, Mapping) or metric_id not in metrics:
                 raise AssertionError(f"Trial {trial.get('id')!r} missing metric {metric_id!r}")
+            if expected_value is not None and metrics[metric_id] != expected_value:
+                raise AssertionError(
+                    f"Trial {trial.get('id')!r} reported {metric_id}={metrics[metric_id]!r}, "
+                    f"expected {expected_value!r}"
+                )
 
 
 def _pod_specs(jobset: Mapping[str, Any]) -> list[Mapping[str, Any]]:
@@ -457,7 +491,10 @@ def verify_s1_3_budget_parallel_and_placeholders(ctx: str, grpc_endpoint: str) -
             parameter_id="bs", discrete_value_spec=sp.DiscreteValueSpec(values=[16.0, 32.0])
         ),
     ]
-    cmd = f"echo lr={xm_cloud.param('lr')} bs={xm_cloud.param('bs')} keep={PRESERVED_NON_TRIAL_TOKEN}; sleep 2"
+    cmd = (
+        f"echo lr={xm_cloud.param('lr')} bs={xm_cloud.param('bs')} "
+        f"keep={PRESERVED_NON_TRIAL_TOKEN}; sleep 2; {log_loss_command()}"
+    )
     ev = f"echo eval={xm_cloud.param('bs')}; sleep 1"
     xid = _submit_study(
         "hpo-s1-3-budget5-parallel2",
@@ -481,7 +518,8 @@ def verify_s1_3_budget_parallel_and_placeholders(ctx: str, grpc_endpoint: str) -
                 js.get("metadata", {}).get("labels", {}).get("xmc.google.com/work-unit-id", "")
             )
             assert_jobset_placeholder_injection(js, p_map[wid], PRESERVED_NON_TRIAL_TOKEN)
-        assert_vizier_trials_reported(read_vizier_trials(ctx, xid), 5, "loss")
+        trials = read_vizier_trials(ctx, xid)
+        assert_vizier_trials_reported(trials, 5, "loss", expected_value=TRIAL_LOSS)
 
         log_args = ("logs", "deploy/xmc-study-controller")
         before = count_study_reconcile_activity(_kubectl(ctx, *log_args).stdout, xid)
@@ -513,12 +551,13 @@ def verify_s1_3_append_mode(ctx: str, grpc_endpoint: str) -> None:
             parameter_id="alpha", discrete_value_spec=sp.DiscreteValueSpec(values=[16.0, 32.0])
         ),
     ]
+    cmd = f'echo "$@"; {log_loss_command()}'
     xid = _submit_study(
         "hpo-s1-3-append-mode",
         params,
         1,
         1,
-        lambda exe, ex: xm.Job(executable=exe, executor=ex, args=["sh", "-c", 'echo "$@"', "--"]),
+        lambda exe, ex: xm.Job(executable=exe, executor=ex, args=["sh", "-c", cmd, "--"]),
     )
     with experiment_state_api.ExperimentStateGRpcApi(endpoint=grpc_endpoint) as ess:
         exp, wus = _wait_finalized(ess, xid, max_parallel=1, timeout=180.0)
@@ -527,7 +566,8 @@ def verify_s1_3_append_mode(ctx: str, grpc_endpoint: str) -> None:
         jobsets = list_study_jobsets(ctx, xid)
         assert_distinct_trials_and_jobsets(wus, jobsets, 1)
         assert_jobset_append_injection(jobsets[0], extract_work_unit_params(wus[0]))
-        assert_vizier_trials_reported(read_vizier_trials(ctx, xid), 1, "loss")
+        trials = read_vizier_trials(ctx, xid)
+        assert_vizier_trials_reported(trials, 1, "loss", expected_value=TRIAL_LOSS)
 
 
 def verify_s1_3_last_child_race(ctx: str, grpc_endpoint: str) -> None:
@@ -543,7 +583,7 @@ def verify_s1_3_last_child_race(ctx: str, grpc_endpoint: str) -> None:
             parameter_id="lr", double_value_spec=sp.DoubleValueSpec(min_value=1e-3, max_value=1e-2)
         )
     ]
-    cmd = f"echo lr={xm_cloud.param('lr')}; sleep 8"
+    cmd = f"echo lr={xm_cloud.param('lr')}; sleep 8; {log_loss_command()}"
     xid = _submit_study(
         "hpo-s1-3-last-child-race",
         params,
@@ -595,7 +635,8 @@ def verify_s1_3_last_child_race(ctx: str, grpc_endpoint: str) -> None:
         assert_study_finalized(exp)
         assert_all_work_units_completed(wus)
         assert_distinct_trials_and_jobsets(wus, list_study_jobsets(ctx, xid), 1)
-        assert_vizier_trials_reported(read_vizier_trials(ctx, xid), 1, "loss")
+        trials = read_vizier_trials(ctx, xid)
+        assert_vizier_trials_reported(trials, 1, "loss", expected_value=TRIAL_LOSS)
         assert_no_pending_redis_tick(ctx, xid)
 
 

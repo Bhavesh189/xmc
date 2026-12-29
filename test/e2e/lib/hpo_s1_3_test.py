@@ -200,9 +200,30 @@ class TestHpoS13Validators(unittest.TestCase):
             s13.assert_vizier_trials_reported(
                 trials, expected_count=3, metric_id="accuracy", allow_infeasible=True
             )
+        measured = [{"id": "1", "state": "SUCCEEDED", "metrics": {"loss": s13.TRIAL_LOSS}}]
+        s13.assert_vizier_trials_reported(measured, 1, "loss", expected_value=s13.TRIAL_LOSS)
+        with self.assertRaisesRegex(AssertionError, "reported loss=0.0, expected 0.25"):
+            s13.assert_vizier_trials_reported(trials[:1], 1, "loss", expected_value=s13.TRIAL_LOSS)
         active_trial = [{"id": "1", "state": "ACTIVE", "infeasible_reason": "", "metrics": {}}]
         with self.assertRaises(AssertionError):
             s13.assert_vizier_trials_reported(active_trial, expected_count=1, metric_id="loss")
+
+    def test_log_loss_command_expands_ids_and_propagates_failure(self) -> None:
+        env = {"XMC_XID": "7", "XMC_WORK_UNIT_ID": "2", "XMC_EXECUTION_ID": "3"}
+        stub = 'wget() { for a in "$@"; do echo "$a"; done; return 1; }; '
+        proc = subprocess.run(
+            ["/bin/sh", "-c", stub + s13.log_loss_command(0.5)],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        args = proc.stdout.splitlines()
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertEqual(args[-1], f"http://{s13.CLICKHOUSE_SERVICE_HOST}:8123/")
+        sql = args[args.index("--post-data") + 1]
+        self.assertTrue(sql.startswith("INSERT INTO xmc_metrics (xid, work_unit_id,"), sql)
+        self.assertIn("VALUES (7, 2, 3, 'worker', '0', 'loss', 0.5, 1, now64(6))", sql)
 
     def test_placeholder_mode_injection_and_no_implicit_env(self) -> None:
         params = {"lr": "0.01", "bs": "16"}
@@ -446,7 +467,8 @@ class TestHpoS13Orchestration(unittest.TestCase):
             for i in range(1, 6)
         ]
         trials5 = [
-            {"id": str(i), "state": "SUCCEEDED", "metrics": {"loss": 0.0}} for i in range(1, 6)
+            {"id": str(i), "state": "SUCCEEDED", "metrics": {"loss": s13.TRIAL_LOSS}}
+            for i in range(1, 6)
         ]
         ess = MagicMock()
         ess.list_work_units.return_value = types.SimpleNamespace(

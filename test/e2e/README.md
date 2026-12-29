@@ -64,7 +64,7 @@ The orchestrator tags every failure with the lifecycle phase that raised it ([`l
 | `spanner-setup` | `SpannerManager.setup()` | Infra |
 | `postgres-setup` | `KindClusterManager.wait_for_postgres()` | Infra |
 | `helm-deploy` | `HelmDeployer.deploy()`, including the JobSet and Kueue controller installation and the wait for workload readiness | Product |
-| `hpo-deploy` | `HpoDeployer.deploy()` (opt-in `--hpo` mode): ClickHouse, dev-only Vizier fixture, `study-controller-oidc` Secret, and `stable-2026b` profile | Product |
+| `hpo-deploy` | `HpoDeployer.deploy()` (opt-in `--hpo` mode): ClickHouse with the [`schema.sql`](../../deploy/clickhouse/schema.sql) metrics tables, dev-only Vizier fixture, `study-controller-oidc` Secret, and `stable-2026b` profile | Product |
 | `tests` | `PlaywrightTestExecutor.execute()`: virtualenv setup, the Dex token fetch, and the selected E2E scenario suite | Product |
 
 `runner.py` exits with the outcome of its last attempt (`Outcome` in [`lib/outcome.py`](lib/outcome.py)):
