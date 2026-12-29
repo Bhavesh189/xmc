@@ -165,7 +165,7 @@ class HpoDeployer:
         Raises:
             FileNotFoundError: If ``deploy/clickhouse/schema.sql`` does not exist.
             ValueError: If the schema file is empty or whitespace-only.
-            RuntimeError: If ``kubectl exec`` / ``clickhouse-client`` exits non-zero.
+            RuntimeError: If ``kubectl exec`` / ``clickhouse-client`` times out or exits non-zero.
         """
         schema_path = os.path.join(self.cfg.workspace_root, CLICKHOUSE_SCHEMA_REL)
         with open(schema_path, encoding="utf-8") as handle:
@@ -189,14 +189,20 @@ class HpoDeployer:
             "--multiquery",
         ]
         logger.info("Applying ClickHouse schema from %s into deploy/clickhouse", schema_path)
-        result = subprocess.run(
-            cmd,
-            input=schema_sql,
-            capture_output=True,
-            text=True,
-            timeout=CLICKHOUSE_SCHEMA_TIMEOUT_SECONDS,
-            check=False,
-        )
+        try:
+            result = subprocess.run(
+                cmd,
+                input=schema_sql,
+                capture_output=True,
+                text=True,
+                timeout=CLICKHOUSE_SCHEMA_TIMEOUT_SECONDS,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            raise RuntimeError(
+                f"Failed to apply ClickHouse schema from {schema_path}: "
+                f"command timed out after {CLICKHOUSE_SCHEMA_TIMEOUT_SECONDS}s"
+            ) from None
         if result.returncode != 0:
             details = (result.stderr or result.stdout or "").strip()
             raise RuntimeError(

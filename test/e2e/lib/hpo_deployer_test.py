@@ -226,6 +226,23 @@ class TestHpoDeployer(unittest.TestCase):
         self.assertIn("Code: 62. Syntax error", msg)
         self.assertNotIn("secret-pw-value", msg)
 
+    @patch("test.e2e.lib.hpo_deployer.subprocess.run")
+    def test_apply_clickhouse_schema_sanitizes_timeout_error(self, mock_subproc: MagicMock) -> None:
+        self._write_schema_file("SELECT 1;\n")
+        mock_subproc.side_effect = subprocess.TimeoutExpired(
+            cmd=["kubectl", "exec", "deploy/clickhouse", "--", "--password", "secret-pw-value"],
+            timeout=hd.CLICKHOUSE_SCHEMA_TIMEOUT_SECONDS,
+        )
+
+        with self.assertRaises(RuntimeError) as ctx:
+            self.deployer.apply_clickhouse_schema(password="secret-pw-value")
+
+        msg = str(ctx.exception)
+        self.assertIn("timed out", msg)
+        self.assertNotIn("secret-pw-value", msg)
+        self.assertIsNone(ctx.exception.__cause__)
+        self.assertTrue(ctx.exception.__suppress_context__)
+
     def test_apply_clickhouse_schema_missing_or_empty_file_raises(self) -> None:
         with self.assertRaises(FileNotFoundError):
             self.deployer.apply_clickhouse_schema()
