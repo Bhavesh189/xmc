@@ -65,6 +65,7 @@ This document defines standards and policy rules for AI agents acting as **Code 
   - **Disclosure Entry Format**: Record one bullet per assumption as `<assumption> — <why it was assumed> — <impact if wrong>`. The impact clause is mandatory: it tells the reviewer which assumptions are cheap to accept and which must be verified before merge.
   - **Verify Before Assuming**: Assumptions are a last resort, not a shortcut. If an assumption is cheaply checkable by reading the code, running a test, or asking the user, resolve it instead of listing it. Reserve the section for what genuinely could not be settled during the task.
   - **Halt on Load-Bearing Assumptions**: If proceeding under an unverified assumption would silently break a public API, protobuf schema, CLI flag, security boundary, or any core system contract, agents MUST NOT resolve it unilaterally—seek explicit user confirmation per **System Contract & API Changes** in [Core Engineering Standards](core_engineering.md#5-strict-testing-coverage--pr-granularity) before implementing.
+- **Screenshots for UI Changes**: A PR that changes production UI files MUST show the affected pages in a `## Screenshots` section, or state `None — <reason>` when nothing visible changes. Test-only PRs are exempt. CI enforces this with [`check_pr_screenshots.py`](../../tools/pr_review/check_pr_screenshots.py); see [XMC Create PR Skill](../skills/xmc_create_pr/SKILL.md#3-pull-request-creation--pr-body-population) (Step 6) for how to capture and host images.
 - **Mandatory PR Description Update Tool Policy**: When updating an existing PR description, ALWAYS use `tools/pr_review/update_pr_description.py` via the procedure detailed in [XMC Create PR Skill](../skills/xmc_create_pr/SKILL.md#4-pr-description-updates-via-helper-tool). Do NOT use `gh pr edit` or raw inline shell commands, as GraphQL classic projects deprecation breaks `gh pr edit`.
 - **Prohibition of Raw Log Dumps vs. Allowed Agent Artifacts**:
   - **Forbidden Raw Noise**: NEVER copy-paste un-formatted `git log` output, raw commit history, or indiscriminate wall-of-text commit listings into the PR description or PR comments.
@@ -80,6 +81,9 @@ This document defines standards and policy rules for AI agents acting as **Code 
   ## Key Changes
   - <Bulleted highlight of structural code adjustments>
   - <Targeted package, binary, or deployment modifications>
+
+  ## Screenshots
+  <Only when production UI files change; otherwise delete this section.>
 
   ## Assumptions
   - <Assumption made during development> — <why it was assumed> — <impact if wrong>
