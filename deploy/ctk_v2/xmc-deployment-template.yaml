@@ -39,10 +39,11 @@ vars:
   # Suffix for your resources (e.g., dev, staging, prod)
   environment: dev
 
-  # Optional: Umbrella Helm release name override (defaults to xmc-<environment> in the blueprint).
-  # Existing deployments provisioned under xmc-<deployment_name>-<environment> must pin their
-  # legacy release name here for zero-downtime in-place upgrades, or reassign kept CRD/VAP
-  # release annotations before switching (see deploy/ctk_v2/README.md).
+  # Optional: Main XMC Helm release (deploy/helm) name override. Defaults to
+  # xmc-<deployment_name>-<environment> in the blueprint to preserve in-place upgrades for
+  # existing deployments. New deployments may opt into a shorter name (e.g., "xmc-dev");
+  # changing this on an existing deployment triggers a destructive ForceNew replacement
+  # (see deploy/ctk_v2/README.md).
   # helm_release_name: "xmc-dev"
 
   # The DNS Domain Name for XMC (e.g., xmc.example.com)

@@ -142,8 +142,16 @@ class WorkloadIdentityBindingTest(unittest.TestCase):
             ),
         )
         spanner_block = extract_module_block(self.blueprint_text, "db_spanner")
-        self.assertRegex(
+        ess_match = re.search(
+            r"(?ms)^(?P<indent>[ \t]+)ess:\s*\n(?P<body>.*?)(?=^(?P=indent)\S|\Z)",
             spanner_block,
+        )
+        self.assertIsNotNone(ess_match, "ess database block not found in db_spanner")
+        assert ess_match is not None
+        ess_block = ess_match.group("body")
+        self.assertNotIn("xids-db-", ess_block)
+        self.assertRegex(
+            ess_block,
             re.compile(
                 r'role:\s*roles/spanner\.databaseUser\s*\n\s+member:\s*"serviceAccount:\$\(workload_service_account\.service_account_email\)"',
                 re.MULTILINE,

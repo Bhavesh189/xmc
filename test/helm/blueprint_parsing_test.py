@@ -148,8 +148,8 @@ class BlueprintParsingTest(unittest.TestCase):
             set_values.get("redisPassword"),
         )
 
-    def test_blueprint_aligns_helm_release_name(self) -> None:
-        """Verifies CTK v2 defaults umbrella Helm release_name to xmc-$(vars.environment)."""
+    def test_blueprint_exposes_configurable_helm_release_name(self) -> None:
+        """Verifies CTK v2 exposes helm_release_name while keeping the backward-compatible default."""
         with open(find_repo_file(BLUEPRINT_PATH), encoding="utf-8") as blueprint_file:
             blueprint = blueprint_file.read()
         with open(find_repo_file(DEPLOYMENT_TEMPLATE_PATH), encoding="utf-8") as template_file:
@@ -157,7 +157,10 @@ class BlueprintParsingTest(unittest.TestCase):
 
         self.assertRegex(
             blueprint,
-            re.compile(r'^  helm_release_name:\s*"xmc-\$\(vars\.environment\)"', re.MULTILINE),
+            re.compile(
+                r'^  helm_release_name:\s*"xmc-\$\(vars\.deployment_name\)-\$\(vars\.environment\)"',
+                re.MULTILINE,
+            ),
         )
         helm_block = extract_module_block(blueprint, "xmc_app_helm")
         self.assertRegex(
