@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//revive:disable:file-length-limit -- AIP-160 filter recursive-descent parser; TODO: split by grammar rule
+
 package filter
 
 import (
