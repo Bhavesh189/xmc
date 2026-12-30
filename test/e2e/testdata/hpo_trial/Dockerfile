@@ -12,26 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# DEV/TEST ONLY HPO trial worker image using the real xmc Python SDK.
-# Build from the repository root:
-#   docker build -t xmc-hpo-trial:e2e -f test/e2e/testdata/hpo_trial/Dockerfile .
-# Base image: python:3.11.18-slim, pinned by digest (matches test/e2e/testdata/vizier/Dockerfile).
 FROM python:3.11.18-slim@sha256:db20d8506e2f15b6db39b40b6015ca46bae855dec6dd326d462cfe79ae972893
-
-ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1 \
-    HOME=/tmp
-
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 HOME=/tmp
 WORKDIR /app
 COPY api/protos/metrics/metrics.proto /app/api/protos/metrics/metrics.proto
 COPY sdks/python/xmc /app/sdks/python/xmc
-RUN pip install --no-cache-dir /app/sdks/python/xmc
-
 COPY test/e2e/testdata/hpo_trial/trial_worker.py /app/trial_worker.py
-
-RUN groupadd --system --gid 10001 worker \
-    && useradd --system --uid 10001 --gid worker --no-create-home worker \
-    && python -c "import xmc; xmc.Metric()"
+RUN pip install --no-cache-dir /app/sdks/python/xmc && groupadd --system --gid 10001 worker && useradd --system --uid 10001 --gid worker --no-create-home worker && python -c "import xmc; xmc.Metric()"
 USER 10001:10001
-
 ENTRYPOINT ["python", "/app/trial_worker.py"]

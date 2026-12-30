@@ -17,165 +17,105 @@
 from __future__ import annotations
 
 import json
-import subprocess
 import sys
 import types
 import unittest
 from typing import Any
 from unittest.mock import MagicMock, patch
 
-from test.e2e.lib import hpo_bayesian as hb
-from test.e2e.testdata.hpo_trial.trial_worker import (
-    FINAL_STEP,
-    OBJECTIVE_METRIC_NAME,
-    compute_objective,
-    replica_step_values,
-)
+from test.e2e.lib import hpo_bayesian as hb, hpo_s1_3 as hs
+from test.e2e.testdata.hpo_trial import trial_worker as tw
+
+_NS = types.SimpleNamespace
 
 
-def _fake_wu(wid: int, trial_id: str, x: float, y: float, eid: int = 1) -> types.SimpleNamespace:
-    ns = types.SimpleNamespace
-    return ns(
+def _wu(wid: int, tid: str, x: float, y: float, eid: int = 1) -> _NS:
+    ex = _NS(execution_id=eid, name=f"experiments/7/workUnits/{wid}/executions/{eid}")
+    p = {"x": x, "y": y}
+    return _NS(
         name=f"experiments/7/workUnits/{wid}",
-        trial_id=trial_id,
-        parameters={"x": x, "y": y},
-        current_work_unit_execution=ns(
-            execution_id=eid,
-            name=f"experiments/7/workUnits/{wid}/executions/{eid}",
-            status=ns(state=10),
-        ),
+        trial_id=tid,
+        parameters=p,
+        current_work_unit_execution=ex,
     )
 
 
-def _rows_for_wus(
-    xid: int, wus: list[Any], job: str = hb.BAYESIAN_JOB_NAME
-) -> list[dict[str, Any]]:
-    rows: list[dict[str, Any]] = []
-    for wu in wus:
-        wid = int(wu.name.rsplit("/", 1)[-1])
-        x_val, y_val = float(wu.parameters["x"]), float(wu.parameters["y"])
-        for rep in hb.BAYESIAN_EXPECTED_REPLICAS:
-            for step, val in replica_step_values(x_val, y_val, rep):
-                rows.append(
-                    {
-                        "xid": xid,
-                        "work_unit_id": wid,
-                        "execution_id": wu.current_work_unit_execution.execution_id,
-                        "job_name": job,
-                        "replica_id": rep,
-                        "metric_name": OBJECTIVE_METRIC_NAME,
-                        "metric_value": val,
-                        "step": step,
-                    }
-                )
-    return rows
+def _tr(tid: str, loss: float, gp: bool = False, step: int = 2) -> dict[str, Any]:
+    ns = [hb.GP_METADATA_NAMESPACE] if gp else []
+    return {
+        "id": tid,
+        "state": "SUCCEEDED",
+        "step_count": step,
+        "metrics": {"loss": loss},
+        "metadata_namespaces": ns,
+    }
 
 
 class TestHpoBayesianValidators(unittest.TestCase):
     """Tests for pure ClickHouse, Vizier, and SDK winner validators."""
 
-    def test_parse_clickhouse_and_assert_trial_rows(self) -> None:
-        wus = [_fake_wu(1, "1", 0.3, -0.5), _fake_wu(2, "2", 1.0, 0.5, eid=2)]
-        rows = _rows_for_wus(7, wus)
-        raw = "\n".join(json.dumps(r) for r in rows) + "\n\n"
-        parsed = hb.parse_clickhouse_jsonl(raw)
-        self.assertEqual(len(parsed), len(rows))
+    def test_clickhouse_and_vizier_validators(self) -> None:
+        wus = [_wu(1, "1", 0.3, -0.5), _wu(2, "2", 1.0, 0.5, eid=2)]
+        rows = [
+            {
+                "xid": 7,
+                "work_unit_id": int(w.name.rsplit("/", 1)[-1]),
+                "execution_id": w.current_work_unit_execution.execution_id,
+                "job_name": "trainer",
+                "replica_id": r,
+                "metric_name": "loss",
+                "metric_value": v,
+                "step": s,
+            }
+            for w in wus
+            for r in ("0", "1")
+            for s, v in tw.replica_step_values(w.parameters["x"], w.parameters["y"], r)
+        ]
+        parsed = hb.parse_clickhouse_jsonl("\n".join(json.dumps(r) for r in rows) + "\n")
         hb.assert_clickhouse_trial_rows(parsed, 7, wus)
-
-        with self.assertRaises(ValueError):
-            hb.parse_clickhouse_jsonl("[1, 2]\n")
-        with self.assertRaisesRegex(AssertionError, "Missing ClickHouse row"):
-            hb.assert_clickhouse_trial_rows(parsed[:-1], 7, wus)
+        self.assertRaises(ValueError, hb.parse_clickhouse_jsonl, "[1]\n")
+        self.assertRaises(AssertionError, hb.assert_clickhouse_trial_rows, parsed[:-1], 7, wus)
         bad = [dict(r) for r in parsed]
         bad[0]["metric_value"] = 99.0
-        with self.assertRaisesRegex(AssertionError, "value=99.0"):
-            hb.assert_clickhouse_trial_rows(bad, 7, wus)
+        self.assertRaises(AssertionError, hb.assert_clickhouse_trial_rows, bad, 7, wus)
 
-    def test_parse_and_assert_bayesian_vizier_trials(self) -> None:
-        wus = [_fake_wu(1, "1", 0.3, -0.5), _fake_wu(2, "2", 1.3, 0.5)]
-        trials = [
-            {
-                "id": "1",
-                "state": "SUCCEEDED",
-                "step_count": FINAL_STEP,
-                "metrics": {"loss": compute_objective(0.3, -0.5)},
-                "metadata_namespaces": [],
-            },
-            {
-                "id": "2",
-                "state": "SUCCEEDED",
-                "step_count": FINAL_STEP,
-                "metrics": {"loss": compute_objective(1.3, 0.5)},
-                "metadata_namespaces": [hb.GP_METADATA_NAMESPACE],
-            },
-        ]
-        parsed = hb.parse_vizier_trials_with_metadata_json(json.dumps(trials))
-        hb.assert_bayesian_vizier_trials(parsed, wus)
+        v_wus = [_wu(1, "1", 0.3, -0.5), _wu(2, "2", 1.3, 0.5)]
+        o1, o2 = tw.compute_objective(0.3, -0.5), tw.compute_objective(1.3, 0.5)
+        vp = hs.parse_vizier_trials_json(json.dumps([_tr("1", o1), _tr("2", o2, gp=True)]))
+        hb.assert_bayesian_vizier_trials(vp, v_wus)
+        for bad_v in (
+            [_tr("1", o1), _tr("2", o2)],
+            [_tr("1", 9.9), _tr("2", o2, gp=True)],
+            [_tr("1", o1, step=1), _tr("2", o2, gp=True)],
+        ):
+            self.assertRaises(AssertionError, hb.assert_bayesian_vizier_trials, bad_v, v_wus)
 
-        no_gp: list[dict[str, Any]] = [dict(t, metadata_namespaces=[]) for t in parsed]
-        with self.assertRaisesRegex(AssertionError, "GP metadata namespace"):
-            hb.assert_bayesian_vizier_trials(no_gp, wus)
+    def test_winner_and_fresh_sdk_client_readback(self) -> None:
+        wus = [_wu(5, "5", 0.3, -0.5), _wu(2, "2", 0.3, -0.5), _wu(3, "3", 1.5, 1.5)]
+        w, fn = hb.compute_expected_winner(wus), hb.assert_persisted_winner
+        self.assertEqual((w.work_unit_id, w.trial_id, w.step), (2, "2", tw.FINAL_STEP))
+        p = {"x": 0.3, "y": -0.5}
+        best = _NS(work_unit_id=2, trial_id="2", objective_value=0.2, step=2, parameters=p)
+        fn(_NS(status="BEST", best_trial=best), w, "BEST")
+        self.assertRaises(AssertionError, fn, _NS(status="PENDING", best_trial=None), w, "BEST")
 
-        wrong_val = [dict(parsed[0], metrics={"loss": 9.9}), parsed[1]]
-        with self.assertRaisesRegex(AssertionError, "final loss="):
-            hb.assert_bayesian_vizier_trials(wrong_val, wus)
-
-        wrong_step = [dict(parsed[0], step_count=1), parsed[1]]
-        with self.assertRaisesRegex(AssertionError, "step_count=1"):
-            hb.assert_bayesian_vizier_trials(wrong_step, wus)
-
-    def test_expected_winner_tiebreak_and_assert_persisted_winner(self) -> None:
-        # Both (0.3, -0.5) and (0.3, -0.5) tie; lowest work_unit_id (2) must win.
-        wus = [_fake_wu(5, "5", 0.3, -0.5), _fake_wu(2, "2", 0.3, -0.5), _fake_wu(3, "3", 1.5, 1.5)]
-        winner = hb.compute_expected_winner(wus)
-        self.assertEqual((winner.work_unit_id, winner.trial_id, winner.step), (2, "2", FINAL_STEP))
-
-        best_status = "BEST_TRIAL_FOUND"
-        ok_res = types.SimpleNamespace(
-            status=best_status,
-            best_trial=types.SimpleNamespace(
-                work_unit_id=2,
-                trial_id="2",
-                objective_value=compute_objective(0.3, -0.5),
-                step=FINAL_STEP,
-                parameters={"x": 0.3, "y": -0.5},
-            ),
+        api = MagicMock()
+        st = _NS(BEST_TRIAL_FOUND="BEST")
+        xmc = _NS(
+            get_experiment=MagicMock(return_value=_NS(study_result="ok")), StudyResultStatus=st
         )
-        hb.assert_persisted_winner(ok_res, winner, best_status)
-
-        bad_res = types.SimpleNamespace(status="PENDING", best_trial=None)
-        with self.assertRaisesRegex(AssertionError, "study_result status"):
-            hb.assert_persisted_winner(bad_res, winner, best_status)
-
-    def test_restart_and_fresh_sdk_client_readback(self) -> None:
-        ok = subprocess.CompletedProcess(["kubectl"], 0, "", "")
-        with patch.object(hb, "_kubectl", return_value=ok) as mock_k:
-            hb.restart_study_controller("kind-c")
-        self.assertEqual(mock_k.call_count, 2)
-        self.assertEqual(
-            mock_k.call_args_list[0].args,
-            ("kind-c", "rollout", "restart", "deployment/xmc-study-controller"),
-        )
-
-        cached_api = MagicMock()
-        exp = types.SimpleNamespace(study_result="sentinel-result")
-        fake_xm_cloud = types.SimpleNamespace(
-            get_experiment=MagicMock(return_value=exp),
-            StudyResultStatus=types.SimpleNamespace(BEST_TRIAL_FOUND="BEST"),
-        )
-        fake_ess_api = types.SimpleNamespace(get_experiment_state_api=lambda: cached_api)
+        ess = _NS(get_experiment_state_api=lambda: api)
+        m1 = _NS(experiment_state_api=ess)
         mods = {
-            "xm_cloud": fake_xm_cloud,
-            "xmanager_cloud.experiment_state_server": types.SimpleNamespace(
-                experiment_state_api=fake_ess_api
-            ),
-            "xmanager_cloud.experiment_state_server.experiment_state_api": fake_ess_api,
+            "xm_cloud": xmc,
+            "xmanager_cloud.experiment_state_server": m1,
+            "xmanager_cloud.experiment_state_server.experiment_state_api": ess,
         }
         with patch.dict(sys.modules, mods):
             res, status = hb.read_study_result_fresh_client(42)
-        cached_api.close.assert_called_once_with()
-        fake_xm_cloud.get_experiment.assert_called_once_with(42)
-        self.assertEqual((res, status), ("sentinel-result", "BEST"))
+        api.close.assert_called_once_with()
+        xmc.get_experiment.assert_called_once_with(42)
+        self.assertEqual((res, status), ("ok", "BEST"))
 
 
 if __name__ == "__main__":

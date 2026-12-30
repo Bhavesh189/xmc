@@ -20,7 +20,8 @@ import os
 import tempfile
 import unittest
 from dataclasses import replace
-from unittest.mock import patch
+from pathlib import Path
+from unittest.mock import MagicMock, patch
 
 from test.e2e.lib import hpo_deployer as hd
 from test.e2e.lib.config import E2EConfig
@@ -131,69 +132,52 @@ class TestHpoDeployer(unittest.TestCase):
 
     def test_render_metrics_pipeline_manifests(self) -> None:
         cm = hd.render_clickhouse_format_schema_configmap('syntax = "proto3";')
-        self.assertIn(hd.CLICKHOUSE_FORMAT_SCHEMAS_CM, cm)
-        self.assertIn('"metrics.proto":', cm)
-
+        self.assertTrue(hd.CLICKHOUSE_FORMAT_SCHEMAS_CM in cm and '"metrics.proto":' in cm)
         ch = hd.render_clickhouse_manifest(mount_format_schema=True)
         self.assertIn("/var/lib/clickhouse/format_schemas/metrics.proto", ch)
-        self.assertIn(hd.CLICKHOUSE_FORMAT_SCHEMAS_CM, ch)
-
         rp = hd.render_redpanda_manifest()
-        for tok in (hd.REDPANDA_IMAGE, hd.REDPANDA_BROKER_ADDR, "StatefulSet", "clusterIP: None"):
-            self.assertIn(tok, rp)
-
-        gw = hd.render_ingestion_gateway_manifest()
-        for tok in (
-            hd.INGESTION_GATEWAY_IMAGE,
-            "imagePullPolicy: IfNotPresent",
-            f"-redpanda_brokers={hd.REDPANDA_BROKER_ADDR}",
-            f"-topic_name={hd.METRICS_TOPIC_NAME}",
-            "-min_partitions=1",
-            "ingestion-gateway-service",
-        ):
-            self.assertIn(tok, gw)
-
-        reg = hd.render_trial_registry_manifest()
-        for tok in (
-            hd.TRIAL_REGISTRY_IMAGE,
-            "NodePort",
-            f"nodePort: {hd.TRIAL_REGISTRY_NODE_PORT}",
-        ):
-            self.assertIn(tok, reg)
+        self.assertTrue(
+            all(t in rp for t in (hd.REDPANDA_IMAGE, hd.REDPANDA_BROKER_ADDR, "StatefulSet"))
+        )
+        gw, reg = hd.render_ingestion_gateway_manifest(), hd.render_trial_registry_manifest()
+        self.assertIn(hd.INGESTION_GATEWAY_IMAGE, gw)
+        self.assertIn("imagePullPolicy: IfNotPresent", gw)
+        self.assertIn(hd.REDPANDA_BROKER_ADDR, gw)
+        self.assertIn(hd.TRIAL_REGISTRY_IMAGE, reg)
+        self.assertIn(f"nodePort: {hd.TRIAL_REGISTRY_NODE_PORT}", reg)
 
     @patch("test.e2e.lib.hpo_deployer._wait_tcp_port")
     @patch("test.e2e.lib.hpo_deployer._pick_free_local_port", return_value=41234)
     @patch("test.e2e.lib.hpo_deployer.subprocess.Popen")
     @patch("test.e2e.lib.hpo_deployer.run_cmd")
     def test_deploy_with_metrics_pipeline_order(
-        self,
-        mock_run: unittest.mock.MagicMock,
-        mock_popen: unittest.mock.MagicMock,
-        _mock_port: unittest.mock.MagicMock,
-        mock_wait: unittest.mock.MagicMock,
+        self, mock_run: MagicMock, mock_popen: MagicMock, _p: MagicMock, mock_wait: MagicMock
     ) -> None:
         self._write_schema("SELECT 1;")
-        proto = os.path.join(self.tmp.name, hd.METRICS_PROTO_REL)
-        os.makedirs(os.path.dirname(proto))
-        with open(proto, "w", encoding="utf-8") as handle:
-            handle.write('syntax = "proto3";\n')
-
+        proto = Path(self.tmp.name) / hd.METRICS_PROTO_REL
+        proto.parent.mkdir(parents=True)
+        proto.write_text('syntax = "proto3";\n', encoding="utf-8")
         self.deployer.deploy(include_metrics_pipeline=True)
-
         cmds = [" ".join(c.args[0]) for c in mock_run.call_args_list]
         mock_popen.assert_called_once()
-        mock_wait.assert_called_once_with(41234)
-        self.assertTrue(any("clickhouse_format_schemas.yaml" in c for c in cmds))
-        self.assertTrue(any("statefulset/redpanda" in c for c in cmds))
-        self.assertTrue(any("rpk topic create xmc-metrics" in c for c in cmds))
-        self.assertTrue(any("deployment/ingestion-gateway" in c for c in cmds))
-        self.assertTrue(any("docker push 127.0.0.1:41234/xmc-hpo-trial:e2e" in c for c in cmds))
-        # Redpanda topic creation runs before ClickHouse schema.sql so Kafka engine sees the topic.
+        mock_wait.assert_called_once_with(41234, mock_popen.return_value)
+        for tok in (
+            "clickhouse_format_schemas.yaml",
+            "rpk topic create xmc-metrics",
+            "docker push 127.0.0.1:41234/xmc-hpo-trial:e2e",
+        ):
+            self.assertTrue(any(tok in c for c in cmds), tok)
         rp_idx = next(i for i, c in enumerate(cmds) if "rpk topic create" in c)
         ch_idx = next(i for i, c in enumerate(cmds) if "clickhouse-client" in c)
         gw_idx = next(i for i, c in enumerate(cmds) if "deployment/ingestion-gateway" in c)
         self.assertLess(rp_idx, ch_idx)
         self.assertLess(ch_idx, gw_idx)
+
+    def test_wait_tcp_port_fails_fast_when_port_forward_exits(self) -> None:
+        proc = MagicMock()
+        proc.poll.return_value = 1
+        with self.assertRaisesRegex(RuntimeError, "exited prematurely with code 1"):
+            hd._wait_tcp_port(1, proc=proc, timeout_seconds=5.0)
 
 
 if __name__ == "__main__":

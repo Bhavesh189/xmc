@@ -289,7 +289,7 @@ class TestE2EOrchestrator(unittest.TestCase):
             "i",
             "c",
             "kind",
-            "/workspace",
+            "/ws",
             "/s",
             temp_dir=self.tmp_dir.name,
             db_backend=DatabaseBackend.POSTGRES,
@@ -297,8 +297,7 @@ class TestE2EOrchestrator(unittest.TestCase):
             allow_preview_profile=True,
         )
         orch = E2EOrchestrator(cfg)
-        self.assertTrue(orch.builder.include_hpo)
-        self.assertTrue(orch.builder.include_hpo_bayesian)
+        self.assertTrue(orch.builder.include_hpo and orch.builder.include_hpo_bayesian)
         orch.kind, orch.builder, orch.helm, orch.hpo, orch.tester = (MagicMock() for _ in range(5))
         orch.builder.build_all.return_value = ["ingestion_gateway_image:latest"]
         with self.assertLogs("xmc_e2e_runner", level="WARNING"):

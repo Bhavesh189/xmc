@@ -62,11 +62,14 @@ VIZIER_TRIALS_PROBE_SCRIPT = (
     "    req = vizier_service_pb2.ListTrialsRequest(parent=sys.argv[1], page_token=token)\n"
     "    resp = stub.ListTrials(req, timeout=10)\n"
     "    for t in resp.trials:\n"
-    "        m = {x.metric_id: x.value for x in t.final_measurement.metrics} "
-    "if t.HasField('final_measurement') else {}\n"
+    "        has_fm = t.HasField('final_measurement')\n"
+    "        m = {x.metric_id: x.value for x in t.final_measurement.metrics} if has_fm else {}\n"
+    "        step = int(t.final_measurement.step_count) if has_fm else 0\n"
+    "        ns = sorted({kv.ns for kv in t.metadata if kv.ns})\n"
     "        trials.append({'id': t.id or t.name.rsplit('/', 1)[-1], "
     "'state': study_pb2.Trial.State.Name(t.state), "
-    "'infeasible_reason': t.infeasible_reason, 'metrics': m})\n"
+    "'infeasible_reason': t.infeasible_reason, 'step_count': step, "
+    "'metrics': m, 'metadata_namespaces': ns})\n"
     "    if not resp.next_page_token:\n"
     "        break\n"
     "    token = resp.next_page_token\n"
@@ -223,7 +226,9 @@ def parse_vizier_trials_json(raw_stdout: str) -> list[dict[str, Any]]:
             "id": str(i.get("id", "")),
             "state": str(i.get("state", "")),
             "infeasible_reason": str(i.get("infeasible_reason", "")),
+            "step_count": int(i.get("step_count", 0)),
             "metrics": dict(i["metrics"]) if isinstance(i.get("metrics"), Mapping) else {},
+            "metadata_namespaces": [str(ns) for ns in (i.get("metadata_namespaces") or [])],
         }
         for i in parsed
         if isinstance(i, Mapping)
@@ -440,6 +445,10 @@ def _wait_finalized(
         return (exp, wus) if is_study_finalized(exp) else None
 
     return poll_until(_probe, f"study {xid} finalization", timeout, 2.0)
+
+
+kubectl = _kubectl
+wait_finalized = _wait_finalized
 
 
 def _assert_outside_git_repo() -> None:

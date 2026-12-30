@@ -20,6 +20,7 @@ import json
 import os
 import socket
 import subprocess
+from typing import Any
 
 from test.e2e.lib.command import run_cmd
 from test.e2e.lib.config import (
@@ -77,8 +78,7 @@ def render_clickhouse_manifest(
     svc = "[{name: http, port: 8123, targetPort: 8123}, {name: tcp, port: 9000, targetPort: 9000}]"
     probe = "{httpGet: {path: /ping, port: 8123}, initialDelaySeconds: 1, periodSeconds: 2}"
     schema_mount = (
-        "          volumeMounts: [{name: format-schemas, "
-        "mountPath: /var/lib/clickhouse/format_schemas/metrics.proto, subPath: metrics.proto}]\n"
+        "          volumeMounts: [{name: format-schemas, mountPath: /var/lib/clickhouse/format_schemas/metrics.proto, subPath: metrics.proto}]\n"
         f"      volumes: [{{name: format-schemas, configMap: {{name: {CLICKHOUSE_FORMAT_SCHEMAS_CM}}}}}]\n"
         if mount_format_schema
         else ""
@@ -107,42 +107,20 @@ def render_redpanda_manifest(namespace: str = XMC_NAMESPACE) -> str:
         "[{name: kafka, port: 9092, targetPort: 9092}, {name: admin, port: 9644, targetPort: 9644}]"
     )
     args = json.dumps(
-        [
-            "redpanda",
-            "start",
-            "--mode",
-            "dev-container",
-            "--smp",
-            "1",
-            "--memory",
-            "512M",
-            "--reserve-memory",
-            "0M",
-            "--overprovisioned",
-            "--node-id",
-            "0",
-            "--check=false",
-            "--kafka-addr",
-            "0.0.0.0:9092",
-            "--advertise-kafka-addr",
-            REDPANDA_BROKER_ADDR,
-        ]
+        (
+            "redpanda start --mode dev-container --smp 1 --memory 512M --reserve-memory 0M "
+            "--overprovisioned --node-id 0 --check=false --kafka-addr 0.0.0.0:9092 "
+            f"--advertise-kafka-addr {REDPANDA_BROKER_ADDR}"
+        ).split()
     )
     probe = "{tcpSocket: {port: 9092}, initialDelaySeconds: 2, periodSeconds: 2}"
     return (
-        f"apiVersion: v1\nkind: Service\n"
-        f"metadata: {{name: redpanda, namespace: {namespace}}}\n"
-        f"spec:\n  clusterIP: None\n  publishNotReadyAddresses: true\n"
-        f"  selector: {{app: redpanda}}\n  ports: {svc}\n---\n"
-        f"apiVersion: apps/v1\nkind: StatefulSet\n"
-        f"metadata: {{name: redpanda, namespace: {namespace}}}\n"
-        f"spec:\n  serviceName: redpanda\n  replicas: 1\n"
-        f"  selector: {{matchLabels: {{app: redpanda}}}}\n"
-        f"  template:\n    metadata: {{labels: {{app: redpanda}}}}\n"
-        f"    spec:\n      containers:\n        - name: redpanda\n"
-        f"          image: {REDPANDA_IMAGE}\n          imagePullPolicy: IfNotPresent\n"
-        f"          args: {args}\n          ports: {ports}\n"
-        f"          readinessProbe: {probe}\n"
+        f"apiVersion: v1\nkind: Service\nmetadata: {{name: redpanda, namespace: {namespace}}}\n"
+        f"spec: {{clusterIP: None, publishNotReadyAddresses: true, selector: {{app: redpanda}}, ports: {svc}}}\n---\n"
+        f"apiVersion: apps/v1\nkind: StatefulSet\nmetadata: {{name: redpanda, namespace: {namespace}}}\n"
+        f"spec:\n  serviceName: redpanda\n  replicas: 1\n  selector: {{matchLabels: {{app: redpanda}}}}\n"
+        f"  template:\n    metadata: {{labels: {{app: redpanda}}}}\n    spec:\n      containers:\n"
+        f"        - {{name: redpanda, image: {REDPANDA_IMAGE}, imagePullPolicy: IfNotPresent, args: {args}, ports: {ports}, readinessProbe: {probe}}}\n"
     )
 
 
@@ -154,28 +132,16 @@ def render_ingestion_gateway_manifest(
 ) -> str:
     """Renders the in-KinD Ingestion Gateway Deployment and Service YAML."""
     args = json.dumps(
-        [
-            "-port=8080",
-            f"-redpanda_brokers={broker_addr}",
-            f"-topic_name={topic}",
-            "-min_partitions=1",
-            "-min_replicas=1",
-        ]
+        f"-port=8080 -redpanda_brokers={broker_addr} -topic_name={topic} -min_partitions=1 -min_replicas=1".split()
     )
     probe = "{httpGet: {path: /readyz, port: 8080}, initialDelaySeconds: 2, periodSeconds: 2}"
     return (
-        f"apiVersion: apps/v1\nkind: Deployment\n"
-        f"metadata: {{name: ingestion-gateway, namespace: {namespace}}}\n"
+        f"apiVersion: apps/v1\nkind: Deployment\nmetadata: {{name: ingestion-gateway, namespace: {namespace}}}\n"
         f"spec:\n  replicas: 1\n  selector: {{matchLabels: {{app: ingestion-gateway}}}}\n"
-        f"  template:\n    metadata: {{labels: {{app: ingestion-gateway}}}}\n"
-        f"    spec:\n      containers:\n        - name: ingestion-gateway\n"
-        f"          image: {json.dumps(image)}\n          imagePullPolicy: IfNotPresent\n"
-        f"          args: {args}\n          ports: [{{name: http-port, containerPort: 8080}}]\n"
-        f"          readinessProbe: {probe}\n---\n"
-        f"apiVersion: v1\nkind: Service\n"
-        f"metadata: {{name: ingestion-gateway-service, namespace: {namespace}}}\n"
-        f"spec:\n  selector: {{app: ingestion-gateway}}\n"
-        f"  ports: [{{name: http-port, port: 8080, targetPort: http-port}}]\n"
+        f"  template:\n    metadata: {{labels: {{app: ingestion-gateway}}}}\n    spec:\n      containers:\n"
+        f"        - {{name: ingestion-gateway, image: {json.dumps(image)}, imagePullPolicy: IfNotPresent, args: {args}, ports: [{{name: http-port, containerPort: 8080}}], readinessProbe: {probe}}}\n---\n"
+        f"apiVersion: v1\nkind: Service\nmetadata: {{name: ingestion-gateway-service, namespace: {namespace}}}\n"
+        f"spec: {{selector: {{app: ingestion-gateway}}, ports: [{{name: http-port, port: 8080, targetPort: http-port}}]}}\n"
     )
 
 
@@ -185,18 +151,12 @@ def render_trial_registry_manifest(
     """Renders a pinned in-KinD OCI registry Deployment and NodePort Service for trial pulls."""
     probe = "{httpGet: {path: /v2/, port: 5000}, initialDelaySeconds: 1, periodSeconds: 2}"
     return (
-        f"apiVersion: apps/v1\nkind: Deployment\n"
-        f"metadata: {{name: e2e-registry, namespace: {namespace}}}\n"
+        f"apiVersion: apps/v1\nkind: Deployment\nmetadata: {{name: e2e-registry, namespace: {namespace}}}\n"
         f"spec:\n  replicas: 1\n  selector: {{matchLabels: {{app: e2e-registry}}}}\n"
-        f"  template:\n    metadata: {{labels: {{app: e2e-registry}}}}\n"
-        f"    spec:\n      containers:\n        - name: registry\n"
-        f"          image: {TRIAL_REGISTRY_IMAGE}\n          imagePullPolicy: IfNotPresent\n"
-        f"          ports: [{{name: http, containerPort: 5000}}]\n"
-        f"          readinessProbe: {probe}\n---\n"
-        f"apiVersion: v1\nkind: Service\n"
-        f"metadata: {{name: e2e-registry, namespace: {namespace}}}\n"
-        f"spec:\n  type: NodePort\n  selector: {{app: e2e-registry}}\n"
-        f"  ports: [{{name: http, port: 5000, targetPort: 5000, nodePort: {node_port}}}]\n"
+        f"  template:\n    metadata: {{labels: {{app: e2e-registry}}}}\n    spec:\n      containers:\n"
+        f"        - {{name: registry, image: {TRIAL_REGISTRY_IMAGE}, imagePullPolicy: IfNotPresent, ports: [{{name: http, containerPort: 5000}}], readinessProbe: {probe}}}\n---\n"
+        f"apiVersion: v1\nkind: Service\nmetadata: {{name: e2e-registry, namespace: {namespace}}}\n"
+        f"spec: {{type: NodePort, selector: {{app: e2e-registry}}, ports: [{{name: http, port: 5000, targetPort: 5000, nodePort: {node_port}}}]}}\n"
     )
 
 
@@ -234,10 +194,14 @@ def _pick_free_local_port() -> int:
         return int(sock.getsockname()[1])
 
 
-def _wait_tcp_port(port: int, timeout_seconds: float = 30.0) -> None:
+def _wait_tcp_port(
+    port: int, proc: subprocess.Popen[Any] | None = None, timeout_seconds: float = 30.0
+) -> None:
     """Polls ``127.0.0.1:<port>`` until a TCP connection succeeds."""
 
     def _probe() -> bool | None:
+        if proc is not None and proc.poll() is not None:
+            raise RuntimeError(f"Port-forward process exited prematurely with code {proc.poll()}")
         try:
             with socket.create_connection(("127.0.0.1", port), timeout=1.0):
                 return True
@@ -267,29 +231,23 @@ class HpoDeployer:
     def _kubectl(self, *args: str) -> None:
         run_cmd(["kubectl", "--context", self.cfg.kube_context, "-n", XMC_NAMESPACE, *args])
 
-    def create_clickhouse_format_schema_configmap(self) -> None:
-        """Applies the ``clickhouse-format-schemas`` ConfigMap containing ``metrics.proto``."""
-        proto_path = os.path.join(self.cfg.workspace_root, METRICS_PROTO_REL)
-        with open(proto_path, encoding="utf-8") as handle:
-            proto_src = handle.read()
-        path = self._write_temp_file(
-            "clickhouse_format_schemas.yaml", render_clickhouse_format_schema_configmap(proto_src)
-        )
+    def _apply_and_wait(self, filename: str, content: str, resource: str | None = None) -> None:
+        path = self._write_temp_file(filename, content)
         self._kubectl("apply", "-f", path)
+        if resource:
+            self._kubectl("rollout", "status", resource, "--timeout=180s")
 
     def deploy_clickhouse(self, *, mount_format_schema: bool = False) -> None:
         """Deploys the lightweight in-KinD ClickHouse instance and waits for readiness."""
         manifest = render_clickhouse_manifest(mount_format_schema=mount_format_schema)
-        path = self._write_temp_file("clickhouse.yaml", manifest)
-        self._kubectl("apply", "-f", path)
-        self._kubectl("rollout", "status", "deployment/clickhouse", "--timeout=180s")
+        self._apply_and_wait("clickhouse.yaml", manifest, "deployment/clickhouse")
 
     def apply_clickhouse_schema(self) -> None:
         """Applies ``deploy/clickhouse/schema.sql`` so ``xmc_metrics`` exists for objective queries."""
-        path = os.path.join(self.cfg.workspace_root, CLICKHOUSE_SCHEMA_REL)
-        with open(path, encoding="utf-8") as handle:
-            schema = handle.read()
-        # The container's own CLICKHOUSE_PASSWORD keeps the credential out of the logged command.
+        with open(
+            os.path.join(self.cfg.workspace_root, CLICKHOUSE_SCHEMA_REL), encoding="utf-8"
+        ) as h:
+            schema = h.read()
         client = 'clickhouse-client --password "$CLICKHOUSE_PASSWORD" --multiquery'
         cmd = ["kubectl", "--context", self.cfg.kube_context, "-n", XMC_NAMESPACE]
         run_cmd(
@@ -300,28 +258,18 @@ class HpoDeployer:
 
     def deploy_redpanda(self) -> None:
         """Deploys single-node Redpanda in KinD and creates the ``xmc-metrics`` topic."""
-        path = self._write_temp_file("redpanda.yaml", render_redpanda_manifest())
-        self._kubectl("apply", "-f", path)
-        self._kubectl("rollout", "status", "statefulset/redpanda", "--timeout=180s")
-        topic_cmd = (
-            f"rpk topic describe {METRICS_TOPIC_NAME} >/dev/null 2>&1 "
-            f"|| rpk topic create {METRICS_TOPIC_NAME} --partitions 1 --replicas 1"
-        )
-        self._kubectl("exec", "redpanda-0", "--", "sh", "-c", topic_cmd)
-
-    def deploy_ingestion_gateway(self) -> None:
-        """Deploys the locally built Ingestion Gateway into KinD and waits for readiness."""
-        path = self._write_temp_file("ingestion_gateway.yaml", render_ingestion_gateway_manifest())
-        self._kubectl("apply", "-f", path)
-        self._kubectl("rollout", "status", "deployment/ingestion-gateway", "--timeout=180s")
+        self._apply_and_wait("redpanda.yaml", render_redpanda_manifest(), "statefulset/redpanda")
+        t = METRICS_TOPIC_NAME
+        c = f"rpk topic describe {t} >/dev/null 2>&1 || rpk topic create {t} --partitions 1 --replicas 1"
+        self._kubectl("exec", "redpanda-0", "--", "sh", "-c", c)
 
     def deploy_trial_registry_and_push(self, local_image: str = HPO_TRIAL_IMAGE_TAG) -> str:
         """Deploys the in-KinD OCI registry, pushes ``local_image``, and returns its pull ref."""
-        path = self._write_temp_file("e2e_registry.yaml", render_trial_registry_manifest())
-        self._kubectl("apply", "-f", path)
-        self._kubectl("rollout", "status", "deployment/e2e-registry", "--timeout=180s")
+        self._apply_and_wait(
+            "e2e_registry.yaml", render_trial_registry_manifest(), "deployment/e2e-registry"
+        )
         port = _pick_free_local_port()
-        pf_cmd = [
+        pf_args = [
             "kubectl",
             "--context",
             self.cfg.kube_context,
@@ -331,19 +279,16 @@ class HpoDeployer:
             "svc/e2e-registry",
             f"{port}:5000",
         ]
-        pf = subprocess.Popen(pf_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        pf = subprocess.Popen(pf_args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         push_ref = f"127.0.0.1:{port}/{local_image}"
         try:
-            _wait_tcp_port(port)
+            _wait_tcp_port(port, pf)
             run_cmd(["docker", "tag", local_image, push_ref])
             run_cmd(["docker", "push", push_ref])
         finally:
             run_cmd(["docker", "rmi", push_ref], check=False)
             pf.terminate()
-            try:
-                pf.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                pf.kill()
+            pf.wait(timeout=5)
         return f"localhost:{TRIAL_REGISTRY_NODE_PORT}/{local_image}"
 
     def deploy_vizier_fixture(self) -> None:
@@ -353,18 +298,19 @@ class HpoDeployer:
 
     def create_study_controller_oidc_secret(self) -> None:
         """Creates the dedicated study-controller-oidc Secret in namespace ``xmc``."""
-        path = self._write_temp_file(
+        self._apply_and_wait(
             "study_controller_oidc_secret.yaml", render_study_controller_oidc_secret()
         )
-        self._kubectl("apply", "-f", path)
 
     def install_profile(self, values_yaml: str | None = None) -> None:
         """Installs the ``xmc-profile`` Helm release from ``deploy/profiles/stable-2026b``."""
-        content = render_hpo_profile_values() if values_yaml is None else values_yaml
-        vals = self._write_temp_file("xmc_profile_values.yaml", content)
+        vals = self._write_temp_file(
+            "xmc_profile_values.yaml",
+            render_hpo_profile_values() if values_yaml is None else values_yaml,
+        )
         chart = os.path.join(self.cfg.workspace_root, "deploy", "profiles", HPO_PREVIEW_PROFILE)
-        cmd = f"helm upgrade --install {PROFILE_RELEASE_NAME} {chart}".split()
-        run_cmd([*cmd, "--kube-context", self.cfg.kube_context, "-n", XMC_NAMESPACE, "-f", vals])
+        cmd = f"helm upgrade --install {PROFILE_RELEASE_NAME} {chart} --kube-context {self.cfg.kube_context} -n {XMC_NAMESPACE}".split()
+        run_cmd([*cmd, "-f", vals])
 
     def deploy(self, *, include_metrics_pipeline: bool | None = None) -> None:
         """Provisions HPO dependencies, optional metrics ingestion stack, and ``stable-2026b``."""
@@ -372,11 +318,21 @@ class HpoDeployer:
             self.cfg.hpo_bayesian if include_metrics_pipeline is None else include_metrics_pipeline
         )
         if with_metrics:
-            self.create_clickhouse_format_schema_configmap()
+            with open(
+                os.path.join(self.cfg.workspace_root, METRICS_PROTO_REL), encoding="utf-8"
+            ) as h:
+                proto = h.read()
+            self._apply_and_wait(
+                "clickhouse_format_schemas.yaml", render_clickhouse_format_schema_configmap(proto)
+            )
             self.deploy_clickhouse(mount_format_schema=True)
             self.deploy_redpanda()
             self.apply_clickhouse_schema()
-            self.deploy_ingestion_gateway()
+            self._apply_and_wait(
+                "ingestion_gateway.yaml",
+                render_ingestion_gateway_manifest(),
+                "deployment/ingestion-gateway",
+            )
             self.deploy_trial_registry_and_push()
         else:
             self.deploy_clickhouse()

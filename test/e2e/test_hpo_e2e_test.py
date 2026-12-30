@@ -252,40 +252,31 @@ class TestHpoScenarioSelection(unittest.TestCase):
             self.assertEqual(hpo.parse_scenario([]), hpo.SCENARIO_WALKING_SKELETON)
         with patch.dict("os.environ", {"XMC_HPO_E2E_SCENARIO": "bayesian"}, clear=True):
             self.assertEqual(hpo.parse_scenario([]), hpo.SCENARIO_BAYESIAN)
-            self.assertEqual(
-                hpo.parse_scenario(["--scenario", "walking-skeleton"]),
-                hpo.SCENARIO_WALKING_SKELETON,
-            )
+            self.assertEqual(hpo.parse_scenario(["--scenario", "all"]), hpo.SCENARIO_ALL)
 
     def test_run_hpo_e2e_bayesian_dispatches_without_walking_skeleton(self) -> None:
-        ep_ctx = MagicMock()
-        ep_ctx.__enter__.return_value = "127.0.0.1:50051"
-        ep_ctx.__exit__.return_value = False
-        fake_ess = types.SimpleNamespace(ExperimentStateGRpcApi=MagicMock())
-        fake_proto = types.SimpleNamespace(api_pb2=types.SimpleNamespace())
+        ep, ns = MagicMock(), types.SimpleNamespace
+        ep.__enter__.return_value, ep.__exit__.return_value = "127.0.0.1:50051", False
+        ess = ns(ExperimentStateGRpcApi=MagicMock())
         mods = {
-            "xmanager_cloud.experiment_state_server": types.SimpleNamespace(
-                experiment_state_api=fake_ess
-            ),
-            "xmanager_cloud.experiment_state_server.proto": fake_proto,
+            "xmanager_cloud.experiment_state_server": ns(experiment_state_api=ess),
+            "xmanager_cloud.experiment_state_server.proto": ns(api_pb2=ns()),
         }
         with (
             patch.dict(sys.modules, mods),
-            patch.dict("os.environ", {"XMC_AUTH_TOKEN": "tok"}, clear=False),
-            patch.object(hpo, "wait_for_component") as mock_wait,
-            patch.object(hpo, "resolve_grpc_endpoint", return_value=ep_ctx),
-            patch.object(hpo, "assert_cel_rejects_unacknowledged_experimental") as mock_cel,
-            patch.object(hpo, "run_s1_3_scenarios") as mock_s13,
-            patch.object(hpo, "run_bayesian_measured_scenario") as mock_bayes,
-            patch.object(hpo, "verify_s1_1_negative_gates") as mock_neg,
+            patch.dict("os.environ", {"XMC_AUTH_TOKEN": "tok"}),
+            patch.object(hpo, "wait_for_component") as mw,
+            patch.object(hpo, "resolve_grpc_endpoint", return_value=ep),
+            patch.object(hpo, "assert_cel_rejects_unacknowledged_experimental") as m_cel,
+            patch.object(hpo, "run_s1_3_scenarios") as m_s13,
+            patch.object(hpo, "run_bayesian_measured_scenario") as m_bay,
+            patch.object(hpo, "verify_s1_1_negative_gates") as m_neg,
         ):
             hpo.run_hpo_e2e(scenario=hpo.SCENARIO_BAYESIAN)
-
-        self.assertEqual(mock_wait.call_count, 3)
-        mock_cel.assert_not_called()
-        mock_s13.assert_not_called()
-        mock_neg.assert_not_called()
-        mock_bayes.assert_called_once_with(hpo.DEFAULT_KUBE_CONTEXT, "127.0.0.1:50051")
+        self.assertEqual(mw.call_count, 3)
+        for m in (m_cel, m_s13, m_neg):
+            m.assert_not_called()
+        m_bay.assert_called_once_with(hpo.DEFAULT_KUBE_CONTEXT, "127.0.0.1:50051")
 
 
 if __name__ == "__main__":

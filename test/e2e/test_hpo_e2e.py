@@ -374,12 +374,7 @@ def parse_scenario(argv: Sequence[str] | None = None) -> str:
     """Parses ``--scenario`` (defaulting to ``$XMC_HPO_E2E_SCENARIO`` or ``walking-skeleton``)."""
     default = os.environ.get("XMC_HPO_E2E_SCENARIO", SCENARIO_WALKING_SKELETON)
     parser = argparse.ArgumentParser(description="Opt-in HPO KinD E2E Suite")
-    parser.add_argument(
-        "--scenario",
-        choices=VALID_SCENARIOS,
-        default=default,
-        help="Scenario to run: walking-skeleton (S1.1-S1.3), bayesian (M2/HPO-11), or all.",
-    )
+    parser.add_argument("--scenario", choices=VALID_SCENARIOS, default=default)
     return str(parser.parse_args(argv).scenario)
 
 
