@@ -112,28 +112,28 @@ function resolveStatusHeader(results, allPassed) {
  */
 function formatMultiResultTable(results) {
   const showVersion = results.some(r => r && r.xmanager_version);
-  const rows = showVersion
-    ? [
-        '| Example ID | Name | XManager Version | Status | Launch | Verify | Experiment / Identifier |',
-        '| --- | --- | --- | --- | --- | --- | --- |',
-      ]
-    : [
-        '| Example ID | Name | Status | Launch | Verify | Experiment / Identifier |',
-        '| --- | --- | --- | --- | --- | --- |',
-      ];
+  const toRow = cells => `| ${cells.join(' | ')} |`;
+  const headers = [
+    'Example ID',
+    'Name',
+    ...(showVersion ? ['XManager Version'] : []),
+    'Status',
+    'Launch',
+    'Verify',
+    'Experiment / Identifier',
+  ];
+  const rows = [toRow(headers), toRow(headers.map(() => '---'))];
   for (const r of results) {
-    const id = r.id || '';
-    const name = r.name || '';
-    const version = r.xmanager_version || 'N/A';
-    const statusBadge = formatStatusBadge(r.status);
-    const launchStatus = r.launch_status || 'N/A';
     const verifyStatus = r.verify_status?.toLowerCase() === 'skipped' ? '⏭️ Skipped' : r.verify_status || 'N/A';
-    const xid = r.xid || 'N/A';
-    rows.push(
-      showVersion
-        ? `| \`${id}\` | ${name} | \`${version}\` | ${statusBadge} | \`${launchStatus}\` | \`${verifyStatus}\` | \`${xid}\` |`
-        : `| \`${id}\` | ${name} | ${statusBadge} | \`${launchStatus}\` | \`${verifyStatus}\` | \`${xid}\` |`
-    );
+    rows.push(toRow([
+      `\`${r.id || ''}\``,
+      r.name || '',
+      ...(showVersion ? [`\`${r.xmanager_version || 'N/A'}\``] : []),
+      formatStatusBadge(r.status),
+      `\`${r.launch_status || 'N/A'}\``,
+      `\`${verifyStatus}\``,
+      `\`${r.xid || 'N/A'}\``,
+    ]));
   }
   return rows;
 }
@@ -151,43 +151,43 @@ function formatSingleResultTable(r) {
   const launchStatus = r.launch_status || 'N/A';
   const verifyStatus = r.verify_status?.toLowerCase() === 'skipped' ? '⏭️ Skipped' : r.verify_status || 'N/A';
   const xid = r.xid || 'N/A';
-  const rows = [
+  return [
     '| Property | Value |',
     '| --- | --- |',
     `| **Example ID** | \`${id}\` |`,
     `| **Name** | ${name} |`,
-  ];
-  if (r.xmanager_version) {
-    rows.push(`| **XManager Version** | \`${r.xmanager_version}\` |`);
-  }
-  rows.push(
+    ...(r.xmanager_version ? [`| **XManager Version** | \`${r.xmanager_version}\` |`] : []),
     `| **Status** | ${statusBadge} |`,
     `| **Launch Step** | \`${launchStatus}\` |`,
     `| **Verify Step** | \`${verifyStatus}\` |`,
-    `| **Experiment / Identifier** | \`${xid}\` |`
-  );
-  return rows;
+    `| **Experiment / Identifier** | \`${xid}\` |`,
+  ];
 }
 
 /**
- * Builds a map of launched Example IDs (disambiguated by xmanager_version when
- * multiple versions of the same example produce valid XIDs) to their XIDs.
+ * Formats `<id>@<xmanager_version>` (or `<id>` when unversioned) for a result.
+ *
+ * @param {object} r
+ * @returns {string}
+ */
+function formatResultKey(r) {
+  const id = r.id || 'unknown';
+  return r.xmanager_version ? `${id}@${r.xmanager_version}` : id;
+}
+
+/**
+ * Builds a map of launched Example IDs (`<id>@<xmanager_version>` when versioned,
+ * or `<id>` when unversioned) to their XIDs.
  *
  * @param {Array<object>} results
  * @returns {Record<string, string>}
  */
 function buildXidMap(results) {
-  const valid = results.filter(r => r.id && r.xid && r.xid !== 'skipped' && r.xid !== 'N/A');
-  const idCounts = {};
-  for (const r of valid) {
-    idCounts[r.id] = (idCounts[r.id] || 0) + 1;
-  }
-  const xidMap = {};
-  for (const r of valid) {
-    const key = idCounts[r.id] > 1 && r.xmanager_version ? `${r.id}@${r.xmanager_version}` : r.id;
-    xidMap[key] = r.xid;
-  }
-  return xidMap;
+  return Object.fromEntries(
+    results
+      .filter(r => r.id && r.xid && r.xid !== 'skipped' && r.xid !== 'N/A')
+      .map(r => [formatResultKey(r), r.xid])
+  );
 }
 
 /**
@@ -234,10 +234,7 @@ function resolveFailureAnnotation(results, matrixResult) {
   }
   const failedIds = results
     .filter(r => r && r.status !== 'PASSED' && r.status !== 'SKIPPED')
-    .map(r => {
-      const label = r.xmanager_version ? `${r.id || 'unknown'}@${r.xmanager_version}` : (r.id || 'unknown');
-      return `${label} (${r.status || 'FAILED'})`;
-    });
+    .map(r => `${formatResultKey(r)} (${r.status || 'FAILED'})`);
   if (failedIds.length > 0) {
     return `::error::One or more example workloads failed launch or verification: ${failedIds.join(', ')}`;
   }

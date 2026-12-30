@@ -45,6 +45,10 @@ _SHA_RE = re.compile(r"[0-9a-fA-F]{7,40}")
 _ARTIFACT_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 _LOG_PREFIX_RE = re.compile(r"^\ufeff?(?:\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\s+)?")
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+# Must stay in sync with `jobs.run-and-verify-examples.name` in
+# `.github/workflows/nightly-examples-e2e.yml` (supports the planned versioned
+# `'Run & Verify: ${{ matrix.example.name }} (xmanager ${{ matrix.xmanager_version }})'`
+# title format tracked in b/565237002).
 _VERSIONED_JOB_RE = re.compile(r"^(?P<base>Run & Verify: .+) \(xmanager (?P<version>[^)]+)\)$")
 
 _FAILURE_CONCLUSIONS = frozenset({"failure", "timed_out", "startup_failure", "action_required"})
@@ -275,13 +279,12 @@ def _resolve_job_identity(job_name: str, name_map: dict[str, str]) -> tuple[str,
     return "", ""
 
 
-def _job_artifact_stems(job: dict[str, Any]) -> tuple[str, ...]:
-    """Returns candidate result artifact stems (`<id>-<version>`, `<id>`) for a failed job."""
-    example_id = str(job.get("example_id") or "")
+def _job_artifact_stem(job: dict[str, Any]) -> str:
+    """Returns the result artifact stem (`<id>-<version>` or `<id>`) for a failed job."""
+    example_id, version = job["example_id"], job["xmanager_version"]
     if not example_id:
-        return ()
-    version = str(job.get("xmanager_version") or "")
-    return (f"{example_id}-{version}", example_id) if version else (example_id,)
+        return ""
+    return f"{example_id}-{version}" if version else example_id
 
 
 def _build_failed_job_entry(
@@ -300,19 +303,17 @@ def _build_failed_job_entry(
         if step.get("conclusion") in bad_conclusions
     ]
     log_path, error_excerpt = _save_job_log(ctx, job_id)
-    entry: dict[str, Any] = {
+    return {
         "job_id": job_id,
         "name": job_name,
         "example_id": example_id,
+        "xmanager_version": xmanager_version,
         "conclusion": job.get("conclusion") or "",
         "failed_steps": failed_steps,
         "log_path": log_path,
         "error_excerpt": error_excerpt,
         "result": None,
     }
-    if xmanager_version:
-        entry["xmanager_version"] = xmanager_version
-    return entry
 
 
 def _collect_failed_jobs(
@@ -416,11 +417,10 @@ def _attach_job_results(
     """Populates `job['result']` on failed matrix jobs from downloaded `result-*` artifacts."""
     downloaded_dirs = set(e2e_artifacts)
     for job in failed_jobs:
-        for stem in _job_artifact_stems(job):
-            artifact_dir = ctx.scratch_dir / f"result-{stem}"
-            if str(artifact_dir) in downloaded_dirs:
-                job["result"] = _load_json_object(ctx, artifact_dir / f"{stem}.json")
-                break
+        stem = _job_artifact_stem(job)
+        artifact_dir = ctx.scratch_dir / f"result-{stem}"
+        if stem and str(artifact_dir) in downloaded_dirs:
+            job["result"] = _load_json_object(ctx, artifact_dir / f"{stem}.json")
 
 
 def _find_prior_green_e2e_sha(target_run: dict[str, Any], e2e_runs: list[dict[str, Any]]) -> str:
@@ -550,7 +550,7 @@ def _enrich_with_failure_diagnostics(
     """Populates failed jobs, parsed result JSON, recent commits, and cluster rollout skew."""
     run_id = int(target_run["databaseId"])
     failed_jobs = _collect_failed_jobs(ctx, run_id, str(target_run.get("conclusion") or ""))
-    result_names = {f"result-{stem}" for job in failed_jobs for stem in _job_artifact_stems(job)}
+    result_names = {f"result-{stem}" for job in failed_jobs if (stem := _job_artifact_stem(job))}
     e2e_artifacts = _download_artifacts(ctx, run_id, result_names, "ui-screenshots-")
     _attach_job_results(ctx, failed_jobs, e2e_artifacts)
     recent_commits = _collect_recent_commits(ctx, target_run)

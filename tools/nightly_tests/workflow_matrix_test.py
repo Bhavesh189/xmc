@@ -26,18 +26,9 @@ from tools.nightly_tests import workflow_matrix as wm
 _WORKFLOW_SAMPLE = textwrap.dedent(
     """\
     jobs:
-      import-smoke:
-        strategy:
-          matrix:
-            xmanager_version:
-              - '0.8.5.post1'
-              - '0.8.4'
       a:
         strategy:
           matrix:
-            xmanager_version:
-              - '0.8.5.post1'
-              - '0.8.4'
             example:
               - id: 'ok_job'
                 name: "OK Job"
@@ -77,6 +68,68 @@ class WorkflowMatrixTest(unittest.TestCase):
         self.assertEqual(
             wm.parse_matrix_items(_WORKFLOW_SAMPLE),
             [expected_first, {"id": "ui_only", "entrypoint": "unterminated"}],
+        )
+
+    def test_parse_matrix_items_ignores_scalar_matrix_dimensions(self) -> None:
+        workflow = textwrap.dedent(
+            """\
+            jobs:
+              import-smoke:
+                strategy:
+                  matrix:
+                    xmanager_version:
+                      - '0.8.5.post1'
+                      - '0.8.4'
+              e2e:
+                strategy:
+                  matrix:
+                    xmanager_version:
+                      - '0.8.5.post1'
+                      - '0.8.4'
+                    example:
+                      - id: 'simple_job'
+                        name: 'Simple Job'
+            """
+        )
+        self.assertEqual(
+            wm.parse_matrix_items(workflow),
+            [{"id": "simple_job", "name": "Simple Job"}],
+        )
+
+    def test_parse_matrix_items_ignores_include_and_exclude_blocks(self) -> None:
+        workflow = textwrap.dedent(
+            """\
+            jobs:
+              e2e:
+                strategy:
+                  matrix:
+                    xmanager_version:
+                      - '0.8.5.post1'
+                      - '0.8.4'
+                    exclude:
+                      - xmanager_version: '0.8.4'
+                        example:
+                          id: 'admin_panel_ui'
+                          name: 'Admin Panel'
+                      - example: {id: 'flow_excluded'}
+                    include:
+                      - xmanager_version: '0.8.5.post1'
+                        example:
+                          id: 'simple_job'
+                        extra_flag: 'true'
+                    example:
+                      - id: 'simple_job'
+                        name: 'Simple Job'
+                      - id: 'admin_panel_ui'
+                        name: 'Admin Panel'
+            """
+        )
+        self.assertEqual(
+            wm.parse_matrix_items(workflow),
+            [
+                {"id": "simple_job", "name": "Simple Job"},
+                {"id": "admin_panel_ui", "name": "Admin Panel"},
+            ],
         )
 
     def test_resolve_workflow_path_handles_repo_dir_cwd_and_default(self) -> None:

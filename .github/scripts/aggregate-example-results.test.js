@@ -510,7 +510,7 @@ test('aggregateResults renders XManager Version column and disambiguates xidMap 
   assert.deepStrictEqual(xidMap, {
     'simple_job@0.8.5.post1': '9001',
     'simple_job@0.8.4': '9002',
-    sidecar: '9003'
+    'sidecar@0.8.5.post1': '9003'
   });
   assert.ok(
     summaryMarkdown.includes(
@@ -529,7 +529,42 @@ test('aggregateResults renders XManager Version column and disambiguates xidMap 
   );
 });
 
-test('aggregateResults single result includes XManager Version row and resolveFailureAnnotation includes version', () => {
+test('aggregateResults renders N/A version cell for unversioned rows in mixed results', () => {
+  const results = [
+    {
+      id: 'simple_job',
+      name: 'Simple Job',
+      xmanager_version: '0.8.5.post1',
+      status: 'PASSED',
+      launch_status: 'success',
+      verify_status: 'success',
+      xid: '9001'
+    },
+    {
+      id: 'sidecar',
+      name: 'Sidecar Job',
+      status: 'PASSED',
+      launch_status: 'success',
+      verify_status: 'success',
+      xid: '9003'
+    }
+  ];
+
+  const { xidMap, summaryMarkdown, allPassed } = aggregateResults(results);
+
+  assert.strictEqual(allPassed, true);
+  assert.deepStrictEqual(xidMap, {
+    'simple_job@0.8.5.post1': '9001',
+    sidecar: '9003'
+  });
+  assert.ok(
+    summaryMarkdown.includes(
+      '| `sidecar` | Sidecar Job | `N/A` | ✅ PASSED | `success` | `success` | `9003` |'
+    )
+  );
+});
+
+test('aggregateResults single result renders XManager Version row', () => {
   const results = [
     {
       id: 'simple_job',
@@ -545,8 +580,23 @@ test('aggregateResults single result includes XManager Version row and resolveFa
   const { xidMap, summaryMarkdown, allPassed } = aggregateResults(results);
 
   assert.strictEqual(allPassed, false);
-  assert.deepStrictEqual(xidMap, { simple_job: '9010' });
+  assert.deepStrictEqual(xidMap, { 'simple_job@0.8.4': '9010' });
   assert.ok(summaryMarkdown.includes('| **XManager Version** | `0.8.4` |'));
+});
+
+test('resolveFailureAnnotation labels versioned failures with id@version', () => {
+  const results = [
+    {
+      id: 'simple_job',
+      name: 'Simple Job',
+      xmanager_version: '0.8.4',
+      status: 'VERIFY_FAILED',
+      launch_status: 'success',
+      verify_status: 'failure',
+      xid: '9010'
+    }
+  ];
+
   assert.strictEqual(
     resolveFailureAnnotation(results),
     '::error::One or more example workloads failed launch or verification: simple_job@0.8.4 (VERIFY_FAILED)'
