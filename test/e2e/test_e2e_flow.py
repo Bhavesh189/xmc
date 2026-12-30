@@ -292,7 +292,7 @@ def _verify_live_priority_and_metadata_updates(page: Page, experiment_name: str)
     _patch_resource(
         page,
         experiment_name,
-        {"title": f"Mutated Experiment {int(time.time())}", "priority": "HIGH"},
+        {"title": f"Mutated Experiment {int(time.time())}", "priority": "HIGH"},  # noqa: TID251
         "title,priority",
     )
     exp_res = page.request.get(f"{BASE_URL}/v1/{experiment_name}")
@@ -421,7 +421,7 @@ def test_admin_flow_and_experiment_lifecycle(
     save_screenshot(page, screenshots_dir, "01_dashboard_with_warning_banner")
 
     # 3. Create private experiment via API with admin-only ACLs
-    experiment_title = f"E2E Automated Experiment {int(time.time())}"
+    experiment_title = f"E2E Automated Experiment {int(time.time())}"  # noqa: TID251
     logger.info("Creating experiment via REST API: %s", experiment_title)
 
     payload: dict[str, Any] = {
@@ -475,7 +475,10 @@ def test_admin_flow_and_experiment_lifecycle(
     # 5. Run work units through the actuator, Kueue, and the reconciler to terminal states
     work_unit_states = _verify_work_unit_terminal_states(page, experiment_name)
 
-    # 6. Assert experiment appears in the UI table
+    # 6. Smoke-check health, dashboard, and ROD services through gateway-proxy
+    _verify_gateway_service_routes(page, experiment_name, next(iter(work_unit_states)))
+
+    # 7. Assert experiment appears in the UI table
     logger.info("Reloading dashboard to verify experiment in table...")
     page.reload()
 
@@ -489,6 +492,75 @@ def test_admin_flow_and_experiment_lifecycle(
         artifact_name=admin_art_name,
         work_unit_states=work_unit_states,
     )
+
+
+def _assert_json_get(page: Page, path: str) -> dict[str, Any]:
+    """Issues an authenticated GET through the gateway and asserts HTTP 200 JSON dict."""
+    response = page.request.get(f"{BASE_URL}{path}")
+    if response.status != 200:
+        raise RuntimeError(f"GET {path} failed: {response.status} {response.text()}")
+    payload = response.json()
+    if not isinstance(payload, dict):
+        raise RuntimeError(f"Expected JSON object from GET {path}, got {type(payload).__name__}")
+    return payload
+
+
+def _verify_health_gateway_routes(page: Page) -> None:
+    """Verifies gateway routing to health-service endpoints."""
+    scheduling = _assert_json_get(page, "/v1/health/scheduling")
+    if scheduling.get("isSchedulingPaused", False):
+        raise RuntimeError(f"Expected scheduling not paused, got: {scheduling}")
+    _assert_json_get(page, "/v1/health/userinfo")
+    logger.info("✓ Health service gateway routes (/v1/health/scheduling, /v1/health/userinfo) OK.")
+
+
+def _verify_dashboard_gateway_routes(page: Page, experiment_name: str, work_unit_name: str) -> None:
+    """Verifies prefix and regex gateway routing to dashboard-service endpoints."""
+    _assert_json_get(page, "/v1/dashboards")
+    _assert_json_get(page, f"/v1/{experiment_name}/charts")
+    _assert_json_get(page, f"/v1/{work_unit_name}/charts")
+    logger.info("✓ Dashboard service gateway routes (/v1/dashboards, charts regex routes) OK.")
+
+
+def _verify_rod_gateway_routes(page: Page) -> None:
+    """Verifies prefix and exact-match gateway routing to rod-data-provider-service."""
+    queues_payload = _assert_json_get(page, "/v1/clusterqueues")
+    queue_names = {
+        q.get("queueName") for q in (queues_payload.get("queues") or []) if isinstance(q, dict)
+    }
+    if "cpu-cluster-queue" not in queue_names:
+        raise RuntimeError(
+            f"Expected 'cpu-cluster-queue' in GET /v1/clusterqueues, got: {queues_payload}"
+        )
+
+    secondary_res = page.request.post(
+        f"{BASE_URL}/v1/clusterqueues:batchGetSecondaryData",
+        data={"queueNames": ["cpu-cluster-queue"], "range": "RANGE_PRESET_LAST_HOUR"},
+        headers={"Content-Type": "application/json", "Origin": BASE_URL},
+    )
+    if secondary_res.status != 200:
+        raise RuntimeError(
+            f"POST /v1/clusterqueues:batchGetSecondaryData failed: "
+            f"{secondary_res.status} {secondary_res.text()}"
+        )
+    secondary_payload = secondary_res.json()
+    if not isinstance(secondary_payload, dict):
+        raise RuntimeError(
+            f"Expected JSON object from POST /v1/clusterqueues:batchGetSecondaryData, "
+            f"got {type(secondary_payload).__name__}"
+        )
+    if "cpu-cluster-queue" not in (secondary_payload.get("queuePredictability") or {}):
+        raise RuntimeError(
+            f"Expected 'cpu-cluster-queue' in batchGetSecondaryData, got: {secondary_payload}"
+        )
+    logger.info("✓ ROD service gateway routes (/v1/clusterqueues, :batchGetSecondaryData) OK.")
+
+
+def _verify_gateway_service_routes(page: Page, experiment_name: str, work_unit_name: str) -> None:
+    """Runs authenticated gateway smoke checks for health, dashboard, and ROD services."""
+    _verify_health_gateway_routes(page)
+    _verify_dashboard_gateway_routes(page, experiment_name, work_unit_name)
+    _verify_rod_gateway_routes(page)
 
 
 def test_work_unit_lifecycle_and_preemption(
@@ -557,6 +629,32 @@ def test_unauthorized_persona_boundary(
     save_screenshot(page, screenshots_dir, "03_access_denied_unauthorized_persona")
 
 
+def _assert_viewer_forbidden(
+    page: Page,
+    method: str,
+    url: str,
+    label: str,
+    *,
+    data: dict[str, Any] | None = None,
+    blocked_statuses: tuple[int, ...] = (),
+    vuln_msg: str = "",
+) -> None:
+    """Asserts that an unauthorized viewer API call fails with HTTP 403."""
+    logger.info("Asserting negative permission: %s -> 403...", label)
+    headers = {"Origin": BASE_URL}
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    kwargs: dict[str, Any] = {"headers": headers}
+    if data is not None:
+        kwargs["data"] = data
+    res = getattr(page.request, method)(url, **kwargs)
+    if res.status in blocked_statuses:
+        raise RuntimeError(vuln_msg)
+    if res.status != 403:
+        raise RuntimeError(f"Expected status 403 for {label}, got {res.status}: {res.text()}")
+    logger.info("✓ %s returned 403 as expected.", label)
+
+
 def test_viewer_permission_boundaries_and_isolation(
     page: Page,
     screenshots_dir: Path,
@@ -575,125 +673,58 @@ def test_viewer_permission_boundaries_and_isolation(
         RuntimeError: If negative boundary checks or experiment creation fail.
     """
     logger.info("=== Testing Viewer Permission Boundaries and Isolation ===")
-
-    # 1. Authenticate viewer persona
     auth.authenticate(page, VIEWER_USER, VIEWER_PASSWORD, screenshots_dir)
 
-    # 2. Assert user reaches dashboard
     search_input = page.locator("input[data-testid='search-input-field']")
     expect(search_input).to_be_visible(timeout=DEFAULT_TIMEOUT_MS)
     logger.info("✓ Viewer reached dashboard successfully.")
     save_screenshot(page, screenshots_dir, "04_viewer_dashboard_accessible")
 
     exp_path = admin_resources.experiment_name
-    # In ESS, work unit mutations (:stop, :restart) authorize against the parent experiment (xid)
-    # before attempting storage lookup. Thus, testing with a standard work unit path exercises
-    # the negative authorization gate at the experiment boundary without needing full JobSet creation.
     wu_path = f"{exp_path}/workUnits/1"
 
-    # 3. Assert GET admin experiment returns 403
-    logger.info("Asserting negative permission: GET %s -> 403...", exp_path)
-    get_res = page.request.get(f"{BASE_URL}/v1/{exp_path}")
-    if get_res.status != 403:
-        raise RuntimeError(
-            f"Expected status 403 for GET {exp_path}, got {get_res.status}: {get_res.text()}"
-        )
-    logger.info("✓ GET %s returned 403 as expected.", exp_path)
-
-    # 4. Assert POST work units under admin experiment returns 403
-    logger.info("Asserting negative permission: POST %s/workUnits -> 403...", exp_path)
-    post_wu_res = page.request.post(
+    _assert_viewer_forbidden(page, "get", f"{BASE_URL}/v1/{exp_path}", f"GET {exp_path}")
+    _assert_viewer_forbidden(
+        page,
+        "post",
         f"{BASE_URL}/v1/{exp_path}/workUnits",
+        f"POST work units under {exp_path}",
         data={"title": "Viewer Unauthorized Work Unit"},
-        headers={"Content-Type": "application/json", "Origin": BASE_URL},
+        blocked_statuses=(200, 201),
+        vuln_msg="Security vulnerability: Viewer successfully created a work unit under admin experiment via workUnits endpoint!",
     )
-    if post_wu_res.status in (200, 201):
-        raise RuntimeError(
-            "Security vulnerability: Viewer successfully created a work unit under admin experiment via workUnits endpoint!"
-        )
-    if post_wu_res.status != 403:
-        raise RuntimeError(
-            f"Expected status 403 for POST work units under {exp_path}, got {post_wu_res.status}: {post_wu_res.text()}"
-        )
-    logger.info("✓ POST work units under admin exp returned 403 as expected.")
-
-    # 5. Assert PATCH admin experiment returns 403
-    logger.info("Asserting negative permission: PATCH %s -> 403...", exp_path)
-    patch_res = page.request.patch(
+    _assert_viewer_forbidden(
+        page,
+        "patch",
         f"{BASE_URL}/v1/{exp_path}",
+        f"PATCH {exp_path}",
         data={"title": "Tampered Title"},
-        headers={"Content-Type": "application/json", "Origin": BASE_URL},
     )
-    if patch_res.status != 403:
-        raise RuntimeError(
-            f"Expected status 403 for PATCH {exp_path}, got {patch_res.status}: {patch_res.text()}"
-        )
-    logger.info("✓ PATCH %s returned 403 as expected.", exp_path)
-
-    # 6. Assert POST work unit stop returns 403
-    logger.info("Asserting negative permission: POST %s:stop -> 403...", wu_path)
-    stop_res = page.request.post(
-        f"{BASE_URL}/v1/{wu_path}:stop",
-        data={},
-        headers={"Content-Type": "application/json", "Origin": BASE_URL},
+    _assert_viewer_forbidden(
+        page, "post", f"{BASE_URL}/v1/{wu_path}:stop", f"POST {wu_path}:stop", data={}
     )
-    if stop_res.status != 403:
-        raise RuntimeError(
-            f"Expected status 403 for POST {wu_path}:stop, got {stop_res.status}: {stop_res.text()}"
-        )
-    logger.info("✓ POST %s:stop returned 403 as expected.", wu_path)
-
-    # 7. Assert POST work unit restart returns 403
-    logger.info("Asserting negative permission: POST %s:restart -> 403...", wu_path)
-    restart_res = page.request.post(
-        f"{BASE_URL}/v1/{wu_path}:restart",
-        data={},
-        headers={"Content-Type": "application/json", "Origin": BASE_URL},
+    _assert_viewer_forbidden(
+        page, "post", f"{BASE_URL}/v1/{wu_path}:restart", f"POST {wu_path}:restart", data={}
     )
-    if restart_res.status != 403:
-        raise RuntimeError(
-            f"Expected status 403 for POST {wu_path}:restart, got {restart_res.status}: {restart_res.text()}"
-        )
-    logger.info("✓ POST %s:restart returned 403 as expected.", wu_path)
-
-    # 8. Assert POST artifacts under admin experiment returns 403
-    logger.info("Asserting negative permission: POST %s/artifacts -> 403...", exp_path)
-    art_res = page.request.post(
+    _assert_viewer_forbidden(
+        page,
+        "post",
         f"{BASE_URL}/v1/{exp_path}/artifacts",
+        f"POST {exp_path}/artifacts",
         data={"url": {"url": "https://example.com/unauthorized-artifact"}},
-        headers={"Content-Type": "application/json", "Origin": BASE_URL},
+        blocked_statuses=(200, 201),
+        vuln_msg="Security vulnerability: Viewer successfully created an artifact under admin experiment!",
     )
-    if art_res.status in (200, 201):
-        raise RuntimeError(
-            "Security vulnerability: Viewer successfully created an artifact under admin experiment!"
-        )
-    if art_res.status != 403:
-        raise RuntimeError(
-            f"Expected status 403 for POST {exp_path}/artifacts, got {art_res.status}: {art_res.text()}"
-        )
-    logger.info("✓ POST %s/artifacts returned 403 as expected.", exp_path)
-
-    # 9. Assert DELETE artifacts returns 403
-    logger.info(
-        "Asserting negative permission: DELETE %s -> 403...",
-        admin_resources.artifact_name,
-    )
-    del_res = page.request.delete(
+    _assert_viewer_forbidden(
+        page,
+        "delete",
         f"{BASE_URL}/v1/{admin_resources.artifact_name}",
-        headers={"Origin": BASE_URL},
+        f"DELETE {admin_resources.artifact_name}",
+        blocked_statuses=(200, 204),
+        vuln_msg=f"Security vulnerability: Viewer successfully deleted admin artifact {admin_resources.artifact_name}!",
     )
-    if del_res.status in (200, 204):
-        raise RuntimeError(
-            f"Security vulnerability: Viewer successfully deleted admin artifact {admin_resources.artifact_name}!"
-        )
-    if del_res.status != 403:
-        raise RuntimeError(
-            f"Expected status 403 for DELETE artifact, got {del_res.status}: {del_res.text()}"
-        )
-    logger.info("✓ DELETE artifact returned 403 as expected.")
 
-    # 10. Assert viewer can create their own experiment
-    viewer_title = f"Viewer Private Experiment {int(time.time())}"
+    viewer_title = f"Viewer Private Experiment {int(time.time())}"  # noqa: TID251
     logger.info("Creating viewer's own experiment: %s...", viewer_title)
     viewer_payload: dict[str, Any] = {
         "title": viewer_title,
@@ -738,14 +769,21 @@ def test_token_expiration_and_unauthenticated_boundary(page: Page, screenshots_d
         )
     logger.info("✓ Unauthenticated /api/user returned 401.")
 
-    # 2. Unauthenticated /v1/experiments check
-    logger.info("Asserting unauthenticated GET /v1/experiments -> 401...")
-    exp_res = page.request.get(f"{BASE_URL}/v1/experiments")
-    if exp_res.status != 401:
-        raise RuntimeError(
-            f"Expected status 401 for unauthenticated GET /v1/experiments, got {exp_res.status}: {exp_res.text()}"
-        )
-    logger.info("✓ Unauthenticated /v1/experiments returned 401.")
+    # 2. Unauthenticated /v1/* gateway checks across ESS, health, dashboard, and ROD
+    for path in (
+        "/v1/experiments",
+        "/v1/health/scheduling",
+        "/v1/dashboards",
+        "/v1/clusterqueues",
+    ):
+        logger.info("Asserting unauthenticated GET %s -> 401...", path)
+        res = page.request.get(f"{BASE_URL}{path}")
+        if res.status != 401:
+            raise RuntimeError(
+                f"Expected status 401 for unauthenticated GET {path}, "
+                f"got {res.status}: {res.text()}"
+            )
+        logger.info("✓ Unauthenticated %s returned 401.", path)
 
     # 3. Invalid / expired bearer token check
     logger.info("Asserting invalid bearer token GET /api/user -> 401...")
@@ -822,8 +860,8 @@ def verify_cms_bridge_reconciliation() -> None:
     subprocess.run([*kubectl_base, "apply", "-f", "-"], input=manifest, text=True, check=True)
     get_cmd = [*kubectl_base, "get", "component", "e2e-cms-auth-check", "-n", "xmc", "-o", "yaml"]
     try:
-        deadline, last_yaml = time.time() + 30.0, ""
-        while time.time() < deadline:
+        deadline, last_yaml = time.time() + 30.0, ""  # noqa: TID251
+        while time.time() < deadline:  # noqa: TID251
             res = subprocess.run(get_cmd, capture_output=True, text=True, check=False)
             last_yaml = res.stdout
             if "state: COMPONENT_STATE_DISABLED" in last_yaml:

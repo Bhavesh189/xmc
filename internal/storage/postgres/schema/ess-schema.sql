@@ -40,6 +40,9 @@ CREATE TABLE Experiments (
   CompleteTime TIMESTAMPTZ,
   ExperimentType BIGINT NOT NULL DEFAULT 1, -- Experiment.ExperimentType; legacy rows default to STANDARD.
   StudyConfig BYTEA, -- Experiment.study_config (cloud.xmanager.v1.StudyConfig). NULL unless the experiment is a STUDY.
+  StudyFinalizationPending BOOLEAN NOT NULL DEFAULT FALSE, -- ExperimentStatus.study_finalization_pending; legacy rows default to FALSE.
+  LastReconcileTime TIMESTAMPTZ, -- Storage-only heartbeat timestamp of the latest healthy reconcile tick for a STUDY experiment.
+  StudyResult BYTEA, -- Experiment.study_result (cloud.xmanager.v1.StudyResult). NULL until study finalization writes an outcome.
   PRIMARY KEY (Xid)
 );
 
@@ -105,6 +108,8 @@ CREATE TABLE WorkUnits (
   SortPhase BIGINT GENERATED ALWAYS AS (CASE WHEN ExecutionState IN (1, 3, 4) THEN 1 WHEN ExecutionState IN (2) THEN 0 ELSE -1 END) STORED,
   CreateTime TIMESTAMPTZ NOT NULL,
   UpdateTime TIMESTAMPTZ NOT NULL,
+  Parameters BYTEA, -- google.protobuf.Struct, NULL for work units that are not study trials.
+  TrialId TEXT, -- NULL for work units that are not study trials.
   PRIMARY KEY (Xid, WorkUnitId),
   FOREIGN KEY (Xid) REFERENCES Experiments (Xid) ON DELETE CASCADE
 );
@@ -113,6 +118,8 @@ CREATE INDEX WorkUnitsByQueueName ON WorkUnits (QueueName);
 -- Partial index for active work unit queries by position.
 CREATE INDEX WorkUnitsByQueueAndPosition ON WorkUnits (QueueName, SortPhase DESC, PositionInQueue ASC, CreateTime ASC, WorkUnitId ASC, Xid ASC)
   INCLUDE (IsPendingOrRunningJob) WHERE IsPendingOrRunningJob IS NOT NULL;
+-- Enforces per-experiment trial_id uniqueness for STUDY work units while allowing NULL TrialId on STANDARD work units.
+CREATE UNIQUE INDEX WorkUnitsByExperimentAndTrialId ON WorkUnits (Xid, TrialId) WHERE TrialId IS NOT NULL;
 
 -- Table that holds the list of operations.
 CREATE TABLE Operations (
@@ -181,7 +188,7 @@ CREATE TABLE Charts (
   Title TEXT NOT NULL,
   Description TEXT,
   Xid BIGINT NOT NULL,
-  Wid BIGINT NOT NULL DEFAULT 0,
+  Wid BIGINT, -- NULL for experiment-level charts.
   PlotLayout BYTEA,
   Owner TEXT NOT NULL,
   CreatedAt TIMESTAMPTZ NOT NULL,
@@ -211,21 +218,6 @@ CREATE TABLE ChartPlots (
   PRIMARY KEY (ChartId, PlotId),
   FOREIGN KEY (ChartId) REFERENCES Charts (ChartId) ON DELETE CASCADE
 );
-
--- WorkUnitId is nullable (mirrors Artifacts), so it is kept outside the primary key.
-CREATE TABLE ArtifactCharts (
-  Xid BIGINT NOT NULL,
-  WorkUnitId BIGINT,
-  ArtifactId BIGINT NOT NULL,
-  ArtifactChartId TEXT NOT NULL,
-  ChartId TEXT NOT NULL,
-  CreatedAt TIMESTAMPTZ NOT NULL,
-  PRIMARY KEY (Xid, ArtifactId, ArtifactChartId),
-  FOREIGN KEY (Xid, ArtifactId) REFERENCES Artifacts (Xid, ArtifactId) ON DELETE CASCADE,
-  CONSTRAINT FK_ArtifactChart_ChartId FOREIGN KEY (ChartId) REFERENCES Charts (ChartId)
-);
-
-CREATE INDEX ArtifactChartsByChartId ON ArtifactCharts (ChartId);
 
 CREATE TABLE Components (
   ComponentId BIGINT NOT NULL,

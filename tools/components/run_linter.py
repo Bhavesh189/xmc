@@ -16,6 +16,7 @@
 """Runner script for discovering and validating XMC component manifests."""
 
 import argparse
+import contextlib
 import json
 import os
 import subprocess
@@ -29,6 +30,13 @@ DEFAULT_SCAN_ROOTS = (
     "deploy/profiles",
     "deploy/components",
     "examples/components/profiles",
+)
+
+NON_MANIFEST_YAML_FILES = (
+    "rules.yaml",
+    "rules.yml",
+    "locked_profiles.yaml",
+    "locked_profiles.yml",
 )
 
 
@@ -136,13 +144,16 @@ def find_manifest_files(directory: Path) -> list[Path]:
     if not directory.is_dir():
         return []
     manifests: list[Path] = []
-    try:
-        for item in directory.iterdir():
-            if item.is_file() and item.suffix.lower() in (".yaml", ".yml"):
-                if item.name.lower() not in ("rules.yaml", "rules.yml"):
-                    manifests.append(item)
-    except OSError:
-        pass
+    with contextlib.suppress(OSError):
+        manifests.extend(
+            item
+            for item in directory.iterdir()
+            if (
+                item.is_file()
+                and item.suffix.lower() in (".yaml", ".yml")
+                and item.name.lower() not in NON_MANIFEST_YAML_FILES
+            )
+        )
     return sorted(manifests)
 
 
@@ -177,7 +188,7 @@ def discover_lint_targets(scan_roots: Sequence[Path]) -> list[LintTarget]:
                 or is_profile_with_rules
                 or any(
                     f.lower().endswith((".yaml", ".yml"))
-                    and f.lower() not in ("rules.yaml", "rules.yml")
+                    and f.lower() not in NON_MANIFEST_YAML_FILES
                     for f in filenames
                 )
             )

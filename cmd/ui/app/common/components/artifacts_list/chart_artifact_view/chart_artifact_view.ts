@@ -17,14 +17,22 @@ import { toObservable, toSignal } from '@angular/core/rxjs-interop';
 import { MatButtonModule } from '@angular/material/button';
 import { MatIconModule } from '@angular/material/icon';
 import { MatProgressSpinnerModule } from '@angular/material/progress-spinner';
+import { RouterLink } from '@angular/router';
 import { BehaviorSubject, catchError, combineLatest, of, switchMap, tap } from 'rxjs';
 
-import { ChartArtifactPayload, ChartTypedArtifact } from 'app/common/artifacts/interfaces';
+import {
+  chartStatusName,
+  extractChartExperimentId,
+  hasParallelCoordinatesPlot,
+} from 'app/common/artifacts/artifact_mapper';
+import { ChartTypedArtifact } from 'app/common/artifacts/interfaces';
 import { PlotDataPipe } from 'app/common/components/dashboard/chart_card/chart_card';
 import { PlotCardComponent } from 'app/common/components/dashboard/plot_card/plot_card';
 import { ErrorBannerComponent } from 'app/common/components/error_banner/error_banner';
 import { PlotData, PlotSpec, PlotType } from 'app/service/dashboard_models';
 import { DashboardService } from 'app/service/dashboard_service';
+
+export { chartStatusName };
 
 /**
  * Reports whether a plot spec is a KPI summary box.
@@ -35,32 +43,6 @@ import { DashboardService } from 'app/service/dashboard_service';
  */
 export function isSummaryBoxPlot(plot: PlotSpec): boolean {
   return plot.type === PlotType.SUMMARY_BOX || (plot.type as unknown) === 1;
-}
-
-/** A ChartArtifact provisioning status, as its proto JSON name. */
-type ChartStatus = NonNullable<ChartArtifactPayload['status']>;
-
-/** ChartArtifact.Status JSON names, indexed by the enum tag they are declared with. */
-const CHART_STATUS_BY_TAG: readonly ChartStatus[] = [
-  'STATUS_UNSPECIFIED',
-  'PROVISIONING',
-  'SUCCESS',
-  'FAILED',
-];
-
-/**
- * Normalises a ChartArtifact status to its proto JSON name.
- *
- * Like `PlotSpec.type` above, the status arrives either as the JSON name or as the enum's
- * integer tag depending on the serializer. Comparing only against the names would let a
- * numerically encoded FAILED fall through as though the chart were fine, hiding the very
- * error message that status carries.
- */
-export function chartStatusName(status: unknown): ChartStatus | undefined {
-  if (typeof status === 'number') {
-    return CHART_STATUS_BY_TAG[status];
-  }
-  return typeof status === 'string' ? (status as ChartStatus) : undefined;
 }
 
 /**
@@ -84,6 +66,7 @@ export function chartStatusName(status: unknown): ChartStatus | undefined {
     MatProgressSpinnerModule,
     PlotCardComponent,
     PlotDataPipe,
+    RouterLink,
   ],
 })
 export class ChartArtifactView {
@@ -99,6 +82,13 @@ export class ChartArtifactView {
 
   protected readonly title = computed(() => this.payload().title || 'Chart artifact');
   protected readonly metricNames = computed(() => this.payload().metricNames ?? []);
+  protected readonly isParallelCoordinates = computed(() =>
+    hasParallelCoordinatesPlot(this.payload()),
+  );
+  protected readonly workUnitsLink = computed<readonly string[] | null>(() => {
+    const xid = extractChartExperimentId(this.artifact());
+    return xid ? ['/experiments', xid] : null;
+  });
 
   /** Resource name of the provisioned chart, or '' while the artifact has none. */
   private readonly chartName = computed(() => this.payload().chart?.name ?? '');
@@ -110,17 +100,16 @@ export class ChartArtifactView {
     this.plots().filter((plot) => !isSummaryBoxPlot(plot)),
   );
 
-  /**
-   * Why there is nothing to draw, or null when the chart is renderable.
-   *
-   * A ChartArtifact is provisioned asynchronously, so it spends its first moments naming
-   * metrics it cannot yet plot. Saying which of those states it is in beats a blank panel.
-   */
   protected readonly notice = computed<string | null>(() => {
     const payload = this.payload();
     const status = chartStatusName(payload.status);
     if (status === 'FAILED') {
       return payload.errorMessage || 'The server could not provision a chart for this artifact.';
+    }
+    if (this.isParallelCoordinates()) {
+      return status === 'PROVISIONING'
+        ? 'This parallel coordinates study chart is still being provisioned.'
+        : 'Parallel coordinates study charts are displayed interactively on the Work Units tab.';
     }
     if (!this.chartName()) {
       return status === 'SUCCESS'
@@ -133,14 +122,9 @@ export class ChartArtifactView {
     return null;
   });
 
-  /**
-   * The chart to fetch series for, or '' when there is nothing worth asking about.
-   *
-   * A chart declaring no plots has nowhere to put a response, so fetching one spends a
-   * GetChartData round trip -- and a data engine query per plot on the other end -- to
-   * populate a map the template never reads.
-   */
-  private readonly fetchTarget = computed(() => (this.plots().length ? this.chartName() : ''));
+  private readonly fetchTarget = computed(() =>
+    !this.isParallelCoordinates() && this.plots().length ? this.chartName() : '',
+  );
 
   protected readonly chartData = toSignal(
     combineLatest([toObservable(this.fetchTarget), this.refreshTrigger$]).pipe(

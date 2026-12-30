@@ -13,7 +13,7 @@
 // limitations under the License.
 import { TestbedHarnessEnvironment } from '@angular/cdk/testing/testbed';
 import { Component, signal } from '@angular/core';
-import { TestBed } from '@angular/core/testing';
+import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { NoopAnimationsModule } from '@angular/platform-browser/animations';
 
 import { LoadingBar } from './loading_bar';
@@ -29,7 +29,7 @@ class TestHostComponent {
 }
 
 describe('LoadingBar Component', () => {
-  let fixture: any;
+  let fixture: ComponentFixture<TestHostComponent>;
   let hostInstance: TestHostComponent;
   let loadingBarHarness: LoadingBarHarness;
 
@@ -51,18 +51,18 @@ describe('LoadingBar Component', () => {
   });
 
   it('should not be in refreshing mode by default', async () => {
-    expect(await loadingBarHarness.isRefreshing()).toBeFalse();
+    expect(await loadingBarHarness.isRefreshing()).toBe(false);
   });
 
   it('should not be in refreshing mode when isRefreshing is false', async () => {
     hostInstance.isRefreshing.set(false);
     fixture.detectChanges();
-    expect(await loadingBarHarness.isRefreshing()).toBeFalse();
+    expect(await loadingBarHarness.isRefreshing()).toBe(false);
   });
 
   it('should be in refreshing mode when isRefreshing is true', async () => {
     hostInstance.isRefreshing.set(true);
     fixture.detectChanges();
-    expect(await loadingBarHarness.isRefreshing()).toBeTrue();
+    expect(await loadingBarHarness.isRefreshing()).toBe(true);
   });
 });

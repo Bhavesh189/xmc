@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import datetime
 import json
@@ -29,6 +30,7 @@ from absl import flags
 from tools.nightly_tests.verification import (
     endpoint_resolution,
     ess_session,
+    ui_css_selectors as sel,
     ui_entities_validator,
     verifier_cli,
 )
@@ -62,16 +64,61 @@ GOLDEN_ROUTES: tuple[GoldenRoute, ...] = (
         tab="Work Units",
     ),
     GoldenRoute(
+        id="03b_experiment_artifacts",
+        title="Experiment Artifacts Tab",
+        route="/experiments/{xid}",
+        tab="Artifacts",
+    ),
+    GoldenRoute(
+        id="03c_experiment_status_history",
+        title="Experiment Status History Tab",
+        route="/experiments/{xid}",
+        tab="Status History",
+    ),
+    GoldenRoute(
         id="05_workunit_details",
         title="WorkUnit Details & Status",
-        route="/experiments/{xid}/workUnits/1",
+        route="/experiments/{xid}/workUnits/{wid}",
+    ),
+    GoldenRoute(
+        id="05b_workunit_artifacts",
+        title="WorkUnit Artifacts Tab",
+        route="/experiments/{xid}/workUnits/{wid}",
+        tab="Artifacts",
+    ),
+    GoldenRoute(
+        id="05c_workunit_status_history",
+        title="WorkUnit Status History Tab",
+        route="/experiments/{xid}/workUnits/{wid}",
+        tab="Status History",
     ),
     GoldenRoute(
         id="06_resource_dashboard",
         title="Resource Observability Dashboard (ROD)",
         route="/resources",
     ),
+    GoldenRoute(
+        id="07_dashboards_list",
+        title="Dashboards List",
+        route="/dashboards",
+    ),
+    GoldenRoute(
+        id="08_dashboard_detail",
+        title="Dashboard Detail & Plots",
+        route="/dashboards/{dashboard_id}",
+    ),
+    GoldenRoute(
+        id="09_admin_panel",
+        title="Admin Panel",
+        route="/admin",
+    ),
 )
+
+# ui-contract: experiments_table.ng.html marks expandable status sub-rows with .detail-row.
+_EXPERIMENTS_ROW_SEL = "tbody tr:not(.detail-row)"
+# ui-contract: work_units_status_bar.ng.html renders .no-work-units when an experiment has 0 work units.
+_NO_WORK_UNITS_BADGE_SEL = ".no-work-units"
+_WORKUNIT_LINK_SEL = 'xmc-work-units-table a[href*="/workUnits/"]'
 
 
 def load_gallery_template() -> str:
@@ -82,16 +129,63 @@ def load_gallery_template() -> str:
 
 
 def discover_xid_from_page(page: Any) -> str:
-    """Discovers the first experiment XID from the rendered /experiments page DOM."""
+    """Discovers the first experiment XID with work units from the /experiments page DOM."""
     try:
+        rows = page.locator(_EXPERIMENTS_ROW_SEL)
+        row_count = rows.count()
+        for i in range(row_count):
+            row = rows.nth(i)
+            if row.locator(_NO_WORK_UNITS_BADGE_SEL).count() > 0:
+                continue
+            links = row.locator('a[href*="/experiments/"]')
+            for j in range(links.count()):
+                href = str(links.nth(j).get_attribute("href") or "")
+                if match := re.search(r"/experiments/(\d+)", href):
+                    return match.group(1)
+            if match := re.search(r"\b(\d+)\b", str(row.inner_text() or "")):
+                return match.group(1)
+        if row_count > 0:
+            return ""
         links = page.locator('a[href*="/experiments/"]')
         for i in range(links.count()):
             href = str(links.nth(i).get_attribute("href") or "")
             if match := re.search(r"/experiments/(\d+)", href):
                 return match.group(1)
-        rows = page.locator("tbody tr")
-        if rows.count() > 0:
-            if match := re.search(r"\b(\d+)\b", str(rows.first.inner_text() or "")):
+    except Exception:
+        return ""
+    return ""
+
+
+def discover_wid_from_page(page: Any) -> str:
+    """Discovers the first work unit ID from the rendered Work Units table DOM."""
+    try:
+        links = page.locator(_WORKUNIT_LINK_SEL)
+        if links.count() == 0:
+            links = page.locator('a[href*="/workUnits/"]')
+        for i in range(links.count()):
+            href = str(links.nth(i).get_attribute("href") or "")
+            if match := re.search(r"/workUnits/([^/?#]+)", href):
+                return match.group(1)
+    except Exception:
+        return ""
+    return ""
+
+
+def discover_dashboard_id_from_page(page: Any) -> str:
+    """Discovers the first dashboard ID from the rendered /dashboards list DOM."""
+    with contextlib.suppress(Exception):
+        page.wait_for_selector(
+            f"{sel.DASHBOARD_LINK_SEL}, {sel.DASHBOARD_EMPTY_STATE_SEL}",
+            state="attached",
+            timeout=5000,
+        )
+    try:
+        links = page.locator(sel.DASHBOARD_LINK_SEL)
+        if links.count() == 0:
+            links = page.locator('a[href*="/dashboards/"]')
+        for i in range(links.count()):
+            href = str(links.nth(i).get_attribute("href") or "")
+            if match := re.search(r"/dashboards/([^/?#]+)", href):
                 return match.group(1)
     except Exception:
         return ""
@@ -104,9 +198,11 @@ def capture_single_route(
     xid: str | int,
     output_dir: str,
     timeout_ms: int = 60000,
+    wid: str | int = "",
+    dashboard_id: str = "",
 ) -> dict[str, Any]:
     """Navigates to a single canonical route and saves a full-page screenshot."""
-    resolved_route = route_spec.route.format(xid=xid)
+    resolved_route = route_spec.route.format(xid=xid, wid=wid, dashboard_id=dashboard_id)
     clean_base_url = str(session.ui_base_url or "").strip().rstrip("/")
     clean_route = resolved_route if resolved_route.startswith("/") else f"/{resolved_route}"
     session.ui_base_url = clean_base_url
@@ -137,13 +233,35 @@ def capture_all_routes(
     """Captures all configured canonical routes and returns their manifest records."""
     os.makedirs(os.path.join(output_dir, "screenshots"), exist_ok=True)
     resolved_xid = verifier_cli.parse_xid(str(xid) if xid is not None else "", required=False)
+    resolved_wid = ""
+    resolved_dashboard_id = ""
     captures: list[dict[str, Any]] = []
     for route in routes:
-        if "{xid}" in route.route and not resolved_xid:
+        if (
+            ("{xid}" in route.route and not resolved_xid)
+            or ("{wid}" in route.route and not resolved_wid)
+            or ("{dashboard_id}" in route.route and not resolved_dashboard_id)
+        ):
             continue
-        captures.append(capture_single_route(session, route, resolved_xid, output_dir))
+        captures.append(
+            capture_single_route(
+                session,
+                route,
+                resolved_xid,
+                output_dir,
+                wid=resolved_wid,
+                dashboard_id=resolved_dashboard_id,
+            )
+        )
+        session.assert_no_runtime_errors(f"weekly_visual_snapshot_{route.id}")
         if route.route == "/experiments" and not resolved_xid:
             resolved_xid = discover_xid_from_page(session.page)
+        elif "{xid}" in route.route and "{wid}" not in route.route and not resolved_wid:
+            resolved_wid = discover_wid_from_page(session.page)
+        elif route.route == "/dashboards" and not resolved_dashboard_id:
+            resolved_dashboard_id = discover_dashboard_id_from_page(session.page)
+    if not captures:
+        session.assert_no_runtime_errors("weekly_visual_snapshot")
     return captures
 
 

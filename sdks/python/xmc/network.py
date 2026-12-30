@@ -18,6 +18,7 @@ import contextlib
 import enum
 import http.client
 import json
+import os
 import random
 import threading
 import time
@@ -25,7 +26,8 @@ import urllib.parse
 from collections.abc import Mapping
 from typing import Any
 
-from xmc.dist_harvest import harvest_client_metadata
+from xmc._version import __version__
+from xmc.dist_harvest import harvest_client_metadata, resolve_bearer_token
 
 
 class SendResult(enum.Enum):
@@ -33,6 +35,8 @@ class SendResult(enum.Enum):
 
     SUCCESS = "SUCCESS"
     INVALID_PAYLOAD = "INVALID_PAYLOAD"
+    UNAUTHORIZED = "UNAUTHORIZED"
+    REDIRECT = "REDIRECT"
     TRANSIENT_FAILURE = "TRANSIENT_FAILURE"
 
 
@@ -103,12 +107,18 @@ class HTTPClient:
         self._headers: dict[str, str] = {
             "Connection": "keep-alive",
             "Content-Type": "application/json",
-            "User-Agent": "xmc-python-network/0.1.0",
+            "User-Agent": f"xmc-python-network/{__version__}",
         }
         if self._job_name:
             self._headers["X-Job-Name"] = self._job_name
         if self._replica_id:
             self._headers["X-Replica-ID"] = self._replica_id
+
+        env_dict = env if env is not None else os.environ
+        api_key = resolve_bearer_token(env_dict)
+        if api_key:
+            self._headers["Authorization"] = f"Bearer {api_key}"
+
         if default_headers:
             self._headers.update(default_headers)
 
@@ -257,6 +267,10 @@ class HTTPClient:
         """Maps HTTP status code to SendResult enum."""
         if 200 <= status < 300:
             return SendResult.SUCCESS
+        if 300 <= status < 400:
+            return SendResult.REDIRECT
+        if status in (401, 403):
+            return SendResult.UNAUTHORIZED
         if 400 <= status < 500:
             return SendResult.INVALID_PAYLOAD
         return SendResult.TRANSIENT_FAILURE

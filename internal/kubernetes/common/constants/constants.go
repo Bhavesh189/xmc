@@ -32,6 +32,14 @@ const (
 	// ExperimentIDLabel is the label used to identify the experiment ID.
 	ExperimentIDLabel = "xmc.google.com/experiment-id"
 
+	// MultiKueueClusterProjectLabel, MultiKueueClusterLocationLabel, and
+	// MultiKueueClusterNameLabel identify the GKE cluster behind a MultiKueueCluster.
+	// They are set by the MultiKueue deployment (Helm kueue-dev/multikueue.yaml and
+	// deploy/addons/multikueue).
+	MultiKueueClusterProjectLabel  = "xmc.google.com/project"
+	MultiKueueClusterLocationLabel = "xmc.google.com/location"
+	MultiKueueClusterNameLabel     = "xmc.google.com/cluster-name"
+
 	// JobSetFinalizer is the finalizer used by XManager Cloud to manage JobSet lifecycle.
 	JobSetFinalizer = "jobset.xmanager.cloud/finalizer"
 
@@ -43,6 +51,18 @@ const (
 
 	// XmcLabelValue is the value for ManagedByLabel for XManager Cloud resources.
 	XmcLabelValue = "xmc"
+
+	// MetricsClientLabel is the pod label that admits XManager Cloud workload pods through the
+	// ingestion-gateway NetworkPolicy.
+	MetricsClientLabel = "xmc.google.com/metrics-client"
+
+	// MetricsClientNamespaceLabel is the namespace label that marks queue namespaces authorized to
+	// send metrics to the ingestion-gateway NetworkPolicy.
+	MetricsClientNamespaceLabel = "xmc.google.com/metrics-client-namespace"
+
+	// MetricsClientLabelValue is the enabled value ("true") for MetricsClientLabel and
+	// MetricsClientNamespaceLabel.
+	MetricsClientLabelValue = "true"
 
 	// XmcEnvVarManagedBy is an environment variable set for all XManager Cloud jobs. It is set to
 	// true if the job is managed by XManager Cloud.
@@ -63,6 +83,10 @@ const (
 	// XmcEnvVarExperimentID is an environment variable set for all XManager Cloud jobs. It is set to the
 	// experiment ID of the job.
 	XmcEnvVarExperimentID = "XMC_EXPERIMENT_ID"
+
+	// XmcEnvVarXID is an environment variable set for all XManager Cloud jobs. It mirrors
+	// XMC_EXPERIMENT_ID for the xmc metrics SDK and takes precedence over user-supplied values.
+	XmcEnvVarXID = "XMC_XID"
 
 	// XmcEnvVarWorkUnitID is an environment variable set for all XManager Cloud jobs. It is set to the
 	// work unit ID of the job.
@@ -131,6 +155,20 @@ const (
 	ActuatorWorkerID = "actuator-worker"
 	// ActuatorCleanupWorkerID is the prefix for the ID of the Actuator cleanup worker.
 	ActuatorCleanupWorkerID = "actuator-cleanup"
+	// RedisStudyReconcileStream is the name of the Redis stream carrying study reconcile ticks
+	// from the Experiment State Server to the Study Controller.
+	RedisStudyReconcileStream = "xmc-study-reconcile-stream"
+	// StudyReconcileLockKeyPrefix is the Redis key prefix for per-study reconcile lease locks
+	// shared by the Study Controller and the ESS study liveness sweeper.
+	StudyReconcileLockKeyPrefix = "xmc:study-reconcile-lock:"
+	// RedisStudyControllerGroup is the name of the Redis consumer group for Study Controller workers.
+	RedisStudyControllerGroup = "study-controller-group"
+	// RedisStudyReconcileDLQ is the name of the Redis dead-letter stream for study reconcile ticks.
+	RedisStudyReconcileDLQ = "xmc-study-reconcile-dlq-stream"
+	// StudyControllerWorkerID is the prefix for the ID of the Study Controller worker.
+	StudyControllerWorkerID = "study-controller-worker"
+	// StudyControllerCleanupWorkerID is the prefix for the ID of the Study Controller cleanup worker.
+	StudyControllerCleanupWorkerID = "study-controller-cleanup"
 
 	// RedisMaxRetries is the maximum number of retries for a Redis task.
 	RedisMaxRetries = 5

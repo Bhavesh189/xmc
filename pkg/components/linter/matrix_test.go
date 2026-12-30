@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//revive:disable:file-length-limit -- component linter compatibility matrix tests; TODO: split by check category
+
 package linter_test
 
 import (
@@ -986,7 +988,6 @@ spec:
 	}
 
 	for _, tc := range tests {
-		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			dir := t.TempDir()

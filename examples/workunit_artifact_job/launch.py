@@ -32,9 +32,9 @@ from collections.abc import Sequence
 from typing import Any
 
 import dotenv
+import xm_cloud
 from absl import app, flags
-from xmanager import xm_cloud
-from xmanager.xm_cloud import snapshot_code
+from xm_cloud import snapshot_code
 from xmanager_cloud.experiment_state_server.proto import (
     api_pb2 as ess_api_pb2,
     artifact_pb2,
@@ -48,7 +48,7 @@ logging.getLogger("dotenv.main").setLevel(logging.ERROR)
 dotenv.load_dotenv()
 
 # Bypass remote git repository push check for standalone launch execution.
-snapshot_code.push_repo_state = lambda *args, **kwargs: type("Dummy", (), {"commit_url": None})()
+snapshot_code.push_repo_state = lambda *_args, **_kwargs: type("Dummy", (), {"commit_url": None})()
 
 FLAGS = flags.FLAGS
 flags.DEFINE_string(

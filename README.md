@@ -9,7 +9,7 @@ XManager on Cloud (XMC) serves as a central command platform for both human rese
 | Capability | What XMC provides |
 | :--- | :--- |
 | **Workload execution & agent integration** | Reliable workload launching alongside first-class agent interaction capabilities. |
-| **Persistent experiment storage** | High-performance, persistent storage for experiment metadata and research artifacts. |
+| **Persistent experiment storage** | High-performance, persistent storage for experiment metadata and research artifacts, supporting both **Cloud Spanner** (default) and **Strictly-BYO PostgreSQL 16+** on GKE (Cloud SQL, AlloyDB, or network-reachable managed/self-hosted PostgreSQL). |
 | **Resource visibility & scheduling** | Out-of-the-box visibility into TPU and GPU availability and scheduling states, with full compatibility and configurable support for Kueue. |
 | **Kubernetes-native deployment** | Built on standard Kubernetes primitives (Kueue, JobSet). GKE is the supported, documented target; other Kubernetes environments (other clouds, on-premises) are possible with additional configuration. |
 | **Metrics & profiling (optional)** | Training metric streaming with charts and dashboards, and Managed XProf hardware profiles attached to work units. Both are off by default. |
@@ -44,12 +44,12 @@ The [Architecture Overview](docs/architecture/overview.md) and [Execution Model]
 You can deploy XMC to GKE or evaluate it locally on KinD in three steps:
 
 1. **Stand up an XMC environment**
-   - For GKE deployments, provision a stack with Cluster Toolkit v2 or Terraform and Helm using the [Installation & Deployment Guide](INSTALL.md).
-   - For local evaluation, boot a KinD control plane with `python3 tools/dev_env/dev_env.py up` (requires a GCP project for Cloud Spanner, `gcloud`, and `bazel`; see [Local & Hybrid Development](tools/dev_env/README.md)).
+   - For GKE deployments, provision a stack with Cluster Toolkit v2 or Terraform and Helm using the [Installation & Deployment Guide](INSTALL.md) (supports **Cloud Spanner** by default or **Strictly-BYO PostgreSQL 16+**).
+   - For local evaluation, boot a KinD control plane with `python3 tools/dev_env/dev_env.py up` (currently uses Cloud Spanner dev databases and requires a GCP project, `gcloud`, and `bazel`; direct Helm deployments also support BYO PostgreSQL — see [Local & Hybrid Development](tools/dev_env/README.md) and [`deploy/helm/README.md`](deploy/helm/README.md#postgresql-credentials-rollouts--pool-sizing)).
 2. **Install the XManager launcher and sign in**
    The launcher and `xmanager` CLI come from [google-deepmind/xmanager](https://github.com/google-deepmind/xmanager), published on PyPI:
    ```bash
-   pip install 'xmanager>=0.8.5.post1'
+   pip install 'xmanager>=0.8.5.post1,<0.9.0'
    export XMC_DOMAIN=<your-xmc-domain>
    xmanager login
    ```
@@ -70,11 +70,13 @@ Metrics streaming and Managed XProf are optional and off by default. Enable metr
 - [XManager launcher (`google-deepmind/xmanager`)](https://github.com/google-deepmind/xmanager): Python launch API and `xmanager` CLI that define and submit experiments to XMC.
 - [Installation & Deployment Guide](INSTALL.md): Cluster Toolkit v2 blueprints, Terraform and Helm setup, DNS and TLS configuration, and upgrades.
 - [Authentication & Experiment Access](docs/authentication.md): interactive `xmanager login`, CI service accounts, and experiment ACL sharing.
-- [Python Metrics SDK (`xmc`)](sdks/python/xmc/README.md) and [Dashboard SDK (`xdash`)](sdks/python/xdash/README.md): in-job metric logging and dashboard definitions.
+- [Managed XProf User Guide](docs/managed_xprof.md): enabling GKE Managed ML Diagnostics, attaching `ManagedXprof` work-unit artifacts, capturing programmatic and on-demand XProf profiles, and viewing profiles in XMC and Google Cloud Console.
+- [Python Metrics SDK (`xmc-metrics`, imported as `xmc`)](sdks/python/xmc/README.md) and [Dashboard SDK (`xdash`)](sdks/python/xdash/README.md): in-job metric logging and dashboard definitions.
+- [`xmanager-cloud` Python package](sdks/python/xmanager-cloud/README.md): installable XMC Python SDK (`xm_cloud` experiment launcher, `xm_cloud.artifact`, `xm_cloud.dashboard`, `xm_cloud.executor`, `xm_cloud.packaging`, `xm_cloud.snapshot_code`, `xm_cloud.study`, `experiment_state_server` gRPC client & protos, bundled `xdash` SDK, and the `xmc` CLI).
 
 ### Architecture
 - [Architecture Overview](docs/architecture/overview.md): control, execution, telemetry, and component planes, followed by [Component Reference](docs/architecture/components.md), [Execution Model](docs/architecture/execution_model.md), and [Use Cases](docs/architecture/use_cases.md).
-- [Main Flows](docs/flows/README.md): sequence walkthroughs for [experiment lifecycle](docs/flows/experiment_lifecycle.md), [work unit actuation](docs/flows/work_unit_lifecycle.md), [reconciliation](docs/flows/reconciliation.md), and [metrics & observability](docs/flows/metrics_and_observability.md).
+- [Main Flows](docs/flows/README.md): sequence walkthroughs for [experiment lifecycle](docs/flows/experiment_lifecycle.md), [study lifecycle](docs/flows/study_lifecycle.md), [work unit actuation](docs/flows/work_unit_lifecycle.md), [reconciliation](docs/flows/reconciliation.md), and [metrics & observability](docs/flows/metrics_and_observability.md).
 - [Deployment Topologies](docs/design/topologies.md) and [Gateway Routing Design](docs/design/gateway.md): Cluster Toolkit Blueprint v1 vs v2 layouts, Kubernetes Gateway API routing, OAuth2 session handling, and identity mappings.
 
 ### Contributing

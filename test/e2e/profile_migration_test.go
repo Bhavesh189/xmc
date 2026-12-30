@@ -69,7 +69,7 @@ var profileCatalogComponents = []string{"redpanda", clickhouseComponent, gateway
 var enabledProfileComponents = []string{clickhouseComponent, gatewayComponent}
 
 // TestProfileMigrationE2E upgrades the Component CRs of the real stable-2026a profile to a test-only
-// stable-2026b overlay on KinD, with an in-process bridge whose real Helm manager actuates the 1P
+// stable-2099z overlay on KinD, with an in-process bridge whose real Helm manager actuates the 1P
 // ingestion-gateway through a public-image stand-in chart (parameters.chartPath). During the
 // migration a continuous HTTP probe (about 5 requests/s, a new connection per request) hits the
 // gateway Service and must record zero failed requests. A continuous ClickHouse INSERT/SELECT stream
@@ -155,7 +155,7 @@ func gatewayImage(tag string) string {
 
 func loadProfileOverlay(t *testing.T) profileOverlay {
 	t.Helper()
-	raw, err := os.ReadFile(locateRepoPath(t, profileMigrationTestdata+"/stable-2026b-overlay.yaml"))
+	raw, err := os.ReadFile(locateRepoPath(t, profileMigrationTestdata+"/stable-2099z-overlay.yaml"))
 	if err != nil {
 		t.Fatalf("failed to read profile overlay fixture: %v", err)
 	}
@@ -511,20 +511,14 @@ func waitForUpgradedComponents(ctx context.Context, t *testing.T, h *kindCluster
 }
 
 // assertUpgradedStatus verifies the sync-back of an upgraded Component: overlay spec applied over the
-// baseline version, CMS ENABLED at the CR generation, status.componentGeneration equal to the CMS
-// generation, Ready=True (ComponentHealthy) without Stalled.
+// baseline version, CMS ENABLED and Ready=true at the CR generation, status.componentGeneration equal
+// to the CR generation, and Ready=True (ComponentHealthy) without Stalled.
 func assertUpgradedStatus(ctx context.Context, t *testing.T, h *kindClusterHarness, base, u *unstructured.Unstructured, overlay profileOverlay) {
 	t.Helper()
 	assertOverlaySpec(t, base, u, overlay)
-	rec, err := h.cmsServer.Store().GetComponent(ctx, u.GetName())
-	if err != nil {
-		t.Fatalf("CMS GetComponent(%s) failed: %v", u.GetName(), err)
-	}
-	if rec == nil {
-		t.Fatalf("CMS GetComponent(%s) returned a nil record", u.GetName())
-	}
-	if rec.State != componentspb.ComponentState_COMPONENT_STATE_ENABLED || rec.Generation != u.GetGeneration() || componentGeneration(u) != rec.Generation {
-		t.Errorf("%s CMS state = %v, generation = %d; CR generation = %d, status.componentGeneration = %d; want ENABLED with all generations equal", u.GetName(), rec.State, rec.Generation, u.GetGeneration(), componentGeneration(u))
+	assertCMSComponent(ctx, t, h, u, componentspb.ComponentState_COMPONENT_STATE_ENABLED)
+	if got, want := componentGeneration(u), u.GetGeneration(); got != want {
+		t.Errorf("%s status.componentGeneration = %d, want CR generation %d", u.GetName(), got, want)
 	}
 	assertCondition(t, u, bridge.ConditionTypeReady, bridge.ConditionStatusTrue, bridge.ReasonComponentHealthy)
 	if got := conditionField(u, bridge.ConditionTypeStalled, "status"); got == bridge.ConditionStatusTrue {

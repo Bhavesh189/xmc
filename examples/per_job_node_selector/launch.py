@@ -28,9 +28,9 @@ import os
 from collections.abc import Sequence
 
 import dotenv
+import xm_cloud
 from absl import app
-from xmanager import xm_cloud
-from xmanager.xm_cloud import snapshot_code
+from xm_cloud import snapshot_code
 from xmanager_cloud.experiment_state_server.proto import (
     api_pb2 as ess_api_pb2,
     priority_pb2,
@@ -42,7 +42,7 @@ logging.getLogger("dotenv.main").setLevel(logging.ERROR)
 dotenv.load_dotenv()
 
 # Skip git push snapshot during local test launch so SSH passphrase is not prompted
-snapshot_code.push_repo_state = lambda *args, **kwargs: type("Dummy", (), {"commit_url": None})()
+snapshot_code.push_repo_state = lambda *_args, **_kwargs: type("Dummy", (), {"commit_url": None})()
 
 
 def main(argv: Sequence[str]) -> None:

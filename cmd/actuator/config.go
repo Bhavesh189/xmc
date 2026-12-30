@@ -23,6 +23,7 @@ import (
 	"time"
 
 	k8sclient "xmanager_cloud/cmd/actuator/k8s_client"
+	"xmanager_cloud/internal/auth"
 	"xmanager_cloud/internal/configutil"
 	"xmanager_cloud/internal/featureflags"
 	"xmanager_cloud/internal/kubernetes/common/constants"
@@ -65,6 +66,7 @@ var (
 	metricsEnabled              bool
 	allowPrivilegedContainers   bool
 	allowHostNetwork            bool
+	componentsNamespace         string
 	featureFlags                featureflags.Flags
 )
 
@@ -88,6 +90,7 @@ func init() {
 	flag.BoolVar(&allowHostNetwork, "allow_host_network", false, "Whether to allow pods to run with host networking when requested.")
 	flag.StringVar(&jwksURL, "jwks_url", "", "The JWKS endpoint URL for verifying OIDC tokens.")
 	flag.StringVar(&oidcIssuerURL, "oidc_issuer_url", "", "The OIDC issuer URL.")
+	flag.StringVar(&componentsNamespace, "components_namespace", "", "Kubernetes namespace containing cluster-level Component CRs. Defaults to components_namespace/COMPONENTS_NAMESPACE env var or xmc.")
 	registerConfigs()
 }
 
@@ -98,6 +101,7 @@ func registerConfigs() {
 	configutil.StringEnv(&audience, "audience", "")
 	configutil.StringEnv(&jwksURL, "jwks_url", "")
 	configutil.StringEnv(&oidcIssuerURL, "oidc_issuer_url", "")
+	configutil.StringEnv(&componentsNamespace, "components_namespace", "")
 	configutil.StringEnv(&redisAddr, "redis_addr", "")
 	configutil.IntEnv(&redisMaxRetries, "redis_max_retries", constants.RedisMaxRetries)
 	configutil.DurationEnv(&redisProcessTimeout, "redis_process_timeout", constants.RedisProcessTimeout)
@@ -119,6 +123,16 @@ func validate() error {
 	return nil
 }
 
+func resolveComponentsNamespace(configured string) string {
+	if ns := strings.TrimSpace(configured); ns != "" {
+		return ns
+	}
+	if ns := strings.TrimSpace(os.Getenv("COMPONENTS_NAMESPACE")); ns != "" {
+		return ns
+	}
+	return constants.DefaultComponentsNamespace
+}
+
 // Load returns a Config struct populated with the values from ConfigMaps and parsed flags.
 func Load() Config {
 	ctx := context.Background()
@@ -133,13 +147,7 @@ func Load() Config {
 	}
 
 	resolvedJWKSURL := jwksURL
-	resolvedIssuer := oidcIssuerURL
-	if resolvedIssuer == "" {
-		resolvedIssuer = os.Getenv("IAP_EXPECTED_ISSUER")
-	}
-	if resolvedIssuer == "" {
-		resolvedIssuer = os.Getenv("OIDC_ISSUER_URL")
-	}
+	resolvedIssuer := auth.ResolveConfiguredIssuer(oidcIssuerURL)
 	if resolvedJWKSURL == "" && resolvedIssuer != "" {
 		resolvedJWKSURL = fmt.Sprintf("%s/keys", strings.TrimSuffix(resolvedIssuer, "/"))
 	}
@@ -152,6 +160,7 @@ func Load() Config {
 			MetricsEnabled:              metricsEnabled,
 			AllowPrivilegedContainers:   allowPrivilegedContainers,
 			AllowHostNetwork:            allowHostNetwork,
+			ComponentsNamespace:         resolveComponentsNamespace(componentsNamespace),
 		},
 		Audience:               aud,
 		XManagerServiceAccount: xmanagerServiceAccount,

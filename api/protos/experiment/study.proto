@@ -16,14 +16,17 @@ syntax = "proto3";
 package cloud.xmanager.v1;
 
 import "google/api/field_behavior.proto";
+import "google/api/resource.proto";
+import "xmanager_cloud/experiment_state_server/proto/priority.proto";
+import "xmanager_cloud/experiment_state_server/proto/work_unit.proto";
 
 option go_package = "xmanager_cloud/api/protos/experiment";
 option java_multiple_files = true;
 
 // The definition of a hyperparameter optimization study: the search space, the
-// objective, and the execution limits. The parameter and metric types mirror the
-// StudySpec of OSS Vizier (https://github.com/google/vizier) without depending
-// on its protos.
+// objective, the execution limits, and the trial workload template. The
+// parameter and metric types mirror the StudySpec of OSS Vizier
+// (https://github.com/google/vizier) without depending on its protos.
 message StudyConfig {
   // The parameters to tune: between 1 and 100, with unique parameter IDs. The
   // search space is flat; conditional parameters are not supported.
@@ -37,16 +40,37 @@ message StudyConfig {
   // stored and a WARNING status message is recorded.
   int32 max_trial_budget = 3 [(google.api.field_behavior) = REQUIRED];
   // The search algorithm, named as in the OSS Vizier StudySpec. Supported
-  // values: "RANDOM_SEARCH", "QUASI_RANDOM_SEARCH" and "GRID_SEARCH". The
-  // DEFAULT algorithm is not supported yet.
+  // values: "DEFAULT" (Bayesian search), "RANDOM_SEARCH",
+  // "QUASI_RANDOM_SEARCH" and "GRID_SEARCH". "GAUSSIAN_PROCESS_BANDIT",
+  // "ALGORITHM_UNSPECIFIED" and empty string are rejected.
   string algorithm = 4 [(google.api.field_behavior) = REQUIRED];
 
   // Field 5 is reserved for a future automated stopping configuration.
 
   // The maximum number of trials that run at the same time. Must be positive.
-  // It may exceed max_trial_budget: the effective parallelism never exceeds
-  // the remaining budget.
+  // It may be capped by the operator's hpo component limit; the effective value
+  // is stored and a WARNING status message is recorded. It may exceed
+  // max_trial_budget: the effective parallelism never exceeds the remaining
+  // budget.
   int32 max_parallel_trials = 6 [(google.api.field_behavior) = REQUIRED];
+  // The workload template instantiated for each trial. In a single-job template
+  // with no `${trial.<parameter_id>}` placeholders, trial parameters are
+  // appended as `--<parameter_id>=<value>` to the primary container's
+  // arguments; when `${trial.<parameter_id>}` placeholders are used in
+  // container `args_list` entries (required for multi-job templates), every
+  // declared parameter must be referenced at least once.
+  TrialTemplate trial_template = 7 [(google.api.field_behavior) = REQUIRED];
+}
+
+// The workload template instantiated for each trial of a study.
+message TrialTemplate {
+  // The workload executable for each trial, including its scheduling
+  // constraints and JobSet definition. `${trial.<parameter_id>}` placeholders
+  // may appear only in container `args_list` entries (`spec`, `sidecars`, or
+  // `init_containers`); `${input.*}` placeholders are reserved and rejected.
+  Executable executable = 1 [(google.api.field_behavior) = REQUIRED];
+  // Optional priority for trial work units.
+  Priority priority = 2 [(google.api.field_behavior) = OPTIONAL];
 }
 
 // An objective metric of a study.
@@ -61,8 +85,9 @@ message MetricSpec {
     MINIMIZE = 2;
   }
 
-  // The name of the metric that trials report. At most 256 bytes, not blank,
-  // without leading or trailing whitespace or non-printable characters.
+  // The name of the metric that trials report. Must match
+  // `^[a-zA-Z0-9_.\-/]{1,255}$` (1 to 255 ASCII bytes: letters, digits, `_`,
+  // `.`, `-`, `/`), matching metrics ingestion validation.
   string metric_id = 1 [(google.api.field_behavior) = REQUIRED];
   // The optimization goal of the metric.
   GoalType goal = 2 [(google.api.field_behavior) = REQUIRED];
@@ -84,9 +109,11 @@ message ParameterSpec {
     REVERSE_LOG = 3;
   }
 
-  // The name of the parameter. Trials receive it as a command-line flag
-  // `--<parameter_id>=<value>`, so it must match `^[A-Za-z_][A-Za-z0-9_.-]*$`
-  // and be at most 128 characters long.
+  // The name of the parameter. Trials receive it either as an appended
+  // command-line flag `--<parameter_id>=<value>` (single-job templates without
+  // placeholders) or via `${trial.<parameter_id>}` substitution in container
+  // `args_list` entries, so it must match `^[A-Za-z_][A-Za-z0-9_.-]*$` and be
+  // at most 128 characters long.
   string parameter_id = 1 [(google.api.field_behavior) = REQUIRED];
   // The feasible values of the parameter. Exactly one must be set.
   oneof parameter_value_spec {
@@ -124,7 +151,9 @@ message IntegerValueSpec {
 
 // A set of unordered string values.
 message CategoricalValueSpec {
-  // The feasible values: between 1 and 1000, non-empty and unique.
+  // The feasible values: between 1 and 1000, non-empty and unique. When the
+  // parameter is referenced by a `${trial.<parameter_id>}` placeholder, every
+  // value must also match `^[A-Za-z0-9_.:/=+-]+$`.
   repeated string values = 1 [(google.api.field_behavior) = REQUIRED];
 }
 
@@ -133,4 +162,29 @@ message DiscreteValueSpec {
   // The feasible values: between 1 and 1000, finite and unique. Their order
   // does not matter.
   repeated double values = 1 [(google.api.field_behavior) = REQUIRED];
+}
+
+// The final outcome of a hyperparameter optimization study.
+message StudyResult {
+  // Outcome of selecting a winning trial for the study.
+  enum Outcome {
+    OUTCOME_UNSPECIFIED = 0;
+    BEST_TRIAL_FOUND = 1;
+    NO_ELIGIBLE_TRIAL = 2;
+  }
+
+  // Winning trial of a study. Read parameters from the referenced WorkUnit.
+  message BestTrial {
+    // Format: experiments/{xid}/workUnits/{wid}
+    string work_unit = 1 [(google.api.resource_reference) = {
+      type: "cloud.xmanager.googleapis.com/WorkUnit"
+    }];
+    string trial_id = 2;
+    double objective_value = 3;
+    int64 step = 4;
+  }
+
+  Outcome outcome = 1;
+  // Set if and only if outcome is BEST_TRIAL_FOUND.
+  BestTrial best_trial = 2;
 }

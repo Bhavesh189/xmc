@@ -24,12 +24,22 @@ import subprocess
 import sys
 import tempfile
 import traceback
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NoReturn, TextIO
 
+from tools.versioning.semver import parse_semver
+
 DEFAULT_BACKEND = "spanner"
+_LOGGER = logging.getLogger(__name__)
+
+# Component profiles under deploy/profiles that dev_env can install as the xmc-profile release.
+COMPONENT_PROFILES = ("stable-2026a", "stable-2026b")
+DEFAULT_COMPONENT_PROFILE = "stable-2026a"
+# Release statuses a profile.yaml may declare; a profile without a status field is stable.
+PROFILE_STATUS_PREVIEW = "preview"
+PROFILE_STATUS_STABLE = "stable"
 
 
 @dataclass(kw_only=True)
@@ -44,9 +54,12 @@ class DeploymentConfig:
     image_tag: str
     namespace: str = "xmc"
     domain_name: str | None = None
-    log_monitor_deployment_enabled: bool = True
     database_backend: str = DEFAULT_BACKEND
     profile_values: str | None = None
+    # None keeps the installed xmc-profile release's profile (DEFAULT_COMPONENT_PROFILE on a fresh install).
+    component_profile: str | None = None
+    # Allows installing or switching to a profile whose profile.yaml declares status: preview.
+    allow_preview_profile: bool = False
 
     @property
     def gke_cluster(self) -> str:
@@ -99,7 +112,7 @@ def ensure_venv(venv_dir: Path | None = None) -> None:
         try:
             _bootstrap_venv(resolved_venv)
         except Exception:
-            logging.exception("Failed to bootstrap virtual environment")
+            _LOGGER.exception("Failed to bootstrap virtual environment")
             return
         venv_python = resolved_venv / "bin" / "python3"
         if not venv_python.exists():
@@ -136,14 +149,16 @@ class HandledError(Exception):
     details optionally carries structured data that run_tool adds to the error JSON.
     """
 
-    def __init__(self, message, instruction, details: Mapping[str, Any] | None = None):
+    def __init__(
+        self, message: str, instruction: str, details: Mapping[str, Any] | None = None
+    ) -> None:
         super().__init__(message)
         self.message = message
         self.instruction = instruction
         self.details = details
 
 
-def run_tool(parser: argparse.ArgumentParser, main_fn):
+def run_tool(parser: argparse.ArgumentParser, main_fn: Callable[[argparse.Namespace], Any]) -> None:
     """Standard runner for tools.
 
     - Handles `--help` automatically via argparse.
@@ -202,7 +217,7 @@ CONFIG_VALIDATION_SCHEMAS = {
     "environment": r"^[a-zA-Z0-9_-]+$",
     "region": r"^[a-z0-9-]+$",
     "domain_name": r"^[a-zA-Z0-9.-]+$",
-    "image_registry": r"^[a-zA-Z0-9./:-]+$",
+    "image_registry": r"^[a-z0-9-]+-docker\.pkg\.dev/[^/]+/[^/]+(/.*)?$",
     "image_tag": r"^[a-zA-Z0-9_.-]+$",
 }
 
@@ -217,7 +232,6 @@ ENV_VAR_MAPPING = {
     "IMAGE_REGISTRY": "image_registry",  # Primary, processed second (wins)
     "BUILD_TAG": "image_tag",
     "XMC_BASE_DOMAIN": "domain_name",
-    "LOG_MONITOR_DEPLOYMENT_ENABLED": "log_monitor_deployment_enabled",
     "DB_BACKEND": "database_backend",
 }
 
@@ -246,9 +260,70 @@ DISABLED_COMPONENTS_FLAG_ERROR = (
 )
 
 
+_TRUTHY_STRINGS: frozenset[str] = frozenset({"true", "1", "yes", "y", "t", "on"})
+_FALSY_STRINGS: frozenset[str] = frozenset({"false", "0", "no", "n", "f", "off"})
+
+
 def parse_bool_flag(val: Any) -> bool:
     """Parses a boolean configuration flag from a boolean or string."""
     return val.strip().lower() in ("true", "1", "yes") if isinstance(val, str) else bool(val)
+
+
+def parse_optional_bool(val: Any) -> bool | None:
+    """Parses a boolean value; returns True/False if recognized, else None."""
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(val)
+    if isinstance(val, str):
+        normalized = val.strip().lower()
+        if normalized in _TRUTHY_STRINGS:
+            return True
+        if normalized in _FALSY_STRINGS:
+            return False
+    return None
+
+
+def clean_str(val: Any) -> str | None:
+    """Returns stripped string if val is non-empty, else None."""
+    if val is None:
+        return None
+    stripped = str(val).strip()
+    return stripped or None
+
+
+def resolve_bool_option(*values: Any, default: bool = False) -> bool:
+    """Resolves the first recognized boolean value in precedence order, or default."""
+    for val in values:
+        parsed = parse_optional_bool(val)
+        if parsed is not None:
+            return parsed
+    return default
+
+
+def resolve_str_option(*values: Any, default: str = "") -> str:
+    """Resolves the first non-empty string value in precedence order, or default."""
+    for val in values:
+        cleaned = clean_str(val)
+        if cleaned is not None:
+            return cleaned
+    return default
+
+
+def kube_context_for_cluster(cluster_name: str) -> str:
+    """Returns the standard kubectl context name for a KinD cluster."""
+    return f"kind-{cluster_name}"
+
+
+def captured_text(stream: str | bytes | None) -> str:
+    """Returns captured subprocess output as UTF-8 text.
+
+    ``subprocess.TimeoutExpired`` carries bytes even for text-mode commands, and output
+    that was not captured is None.
+    """
+    if isinstance(stream, bytes):
+        return stream.decode("utf-8", errors="replace")
+    return stream or ""
 
 
 # Deployment YAML keys retired in XMC 1.0.0. The Cluster Toolkit blueprint no longer maps them, and
@@ -314,6 +389,25 @@ def positive_int_arg(value: str) -> int:
     return parsed
 
 
+def schema_version_label(db_type: str) -> str:
+    """Returns the canonical OCI image label key recording expected DB schema version."""
+    if db_type not in ("ess", "xid"):
+        raise ValueError(f"Unsupported schema database type {db_type!r}; expected 'ess' or 'xid'.")
+    return f"xmc.google.com/{db_type}-schema-version"
+
+
+def extract_migration_version(migration_files: Sequence[str | Path] | None) -> int:
+    """Extracts the highest numeric migration version prefix from SQL file paths."""
+    if not migration_files:
+        return 0
+    versions = (
+        int(prefix)
+        for path in migration_files
+        if (prefix := Path(path).name.partition("_")[0]).isdigit()
+    )
+    return max(versions, default=0)
+
+
 def _parse_yaml_vars_line_fallback(content: str) -> dict[str, Any]:
     """Parses key-value scalar entries under 'vars:' section in YAML content."""
     vars_dict: dict[str, Any] = {}
@@ -357,8 +451,8 @@ def parse_yaml_vars(config_path: Path) -> dict[str, Any]:
         if isinstance(data, dict):
             vars_data = data.get("vars") or {}
             return {k: v for k, v in vars_data.items() if isinstance(v, (str, int, float, bool))}
-    except Exception:  # pylint: disable=broad-except
-        pass
+    except Exception as e:  # pylint: disable=broad-except
+        _LOGGER.debug("PyYAML unavailable or YAML parse fell back for %s: %s", config_path, e)
 
     return _parse_yaml_vars_line_fallback(content)
 
@@ -416,9 +510,6 @@ def load_and_validate_config(
         image_tag=config["image_tag"],
         domain_name=config.get("domain_name"),
         namespace=config.get("namespace", "xmc"),
-        log_monitor_deployment_enabled=parse_bool_flag(
-            config.get("log_monitor_deployment_enabled", True)
-        ),
         database_backend=_resolve_database_backend(config.get("database_backend", DEFAULT_BACKEND)),
     )
 
@@ -426,6 +517,7 @@ def load_and_validate_config(
 # Color constants for terminal logging
 BLUE = "\033[0;34m"
 GREEN = "\033[0;32m"
+YELLOW = "\033[0;33m"
 RED = "\033[0;31m"
 NC = "\033[0m"  # No Color
 
@@ -433,6 +525,11 @@ NC = "\033[0m"  # No Color
 def log_info(msg: str, stream: TextIO | None = None) -> None:
     """Logs informational messages in blue text to stream (default: stdout)."""
     print(f"\n{BLUE}[INFO] {msg}{NC}", file=stream)
+
+
+def log_warning(msg: str) -> None:
+    """Logs warning messages in yellow text to stderr."""
+    print(f"\n{YELLOW}[WARN] {msg}{NC}", file=sys.stderr)
 
 
 def log_success(msg: str) -> None:
@@ -529,7 +626,7 @@ def _command_error(cmd: list[str], error: Exception, instruction: str) -> Handle
     if isinstance(error, subprocess.TimeoutExpired):
         return HandledError(f"Command timed out after {error.timeout}s: {command}", instruction)
     if isinstance(error, subprocess.CalledProcessError):
-        stderr = error.stderr.strip() if isinstance(error.stderr, str) else ""
+        stderr = captured_text(error.stderr).strip()
         message = f"Command failed with exit code {error.returncode}: {command}"
         return HandledError(f"{message}\n{stderr}" if stderr else message, instruction)
     return HandledError(f"Cannot run {cmd[0]}: {error}", instruction)
@@ -552,6 +649,47 @@ def configure_docker_auth(config: DeploymentConfig) -> None:
         run_command(["gcloud", "auth", "configure-docker", registry_host, "--quiet"])
     else:
         log_info(f"Non-GCP registry detected ({registry_host}). Skipping gcloud credential helper.")
+
+
+@dataclass(frozen=True)
+class ServiceImageSpec:
+    """Metadata for an XMC container image, push target, deployment, and DB schemas."""
+
+    name: str
+    push_target: str
+    image_name: str
+    deployment_name: str | None = None
+    schema_dbs: tuple[str, ...] = ()
+
+
+def _cmd_image_spec(
+    name: str, schema_dbs: tuple[str, ...] = (), deployment: str | None = ""
+) -> ServiceImageSpec:
+    img = name.replace("_", "-")
+    deploy_name = img if deployment == "" else deployment
+    return ServiceImageSpec(name, f"//cmd/{name}:{name}_image_push", img, deploy_name, schema_dbs)
+
+
+# Shared service/image registry driving image pushes, rolling restarts, and schema parity checks.
+XMC_SERVICE_IMAGES: tuple[ServiceImageSpec, ...] = (
+    _cmd_image_spec("xmc_bridge"),
+    _cmd_image_spec("actuator", ("ess",)),
+    _cmd_image_spec("dashboard_service", ("ess",)),
+    _cmd_image_spec("experiment_state_server", ("ess",)),
+    _cmd_image_spec("health_service", ("ess", "xid")),
+    _cmd_image_spec("ingestion_gateway"),
+    _cmd_image_spec("log_monitor", ("ess",)),
+    _cmd_image_spec("reconciler", ("ess",)),
+    _cmd_image_spec("rod_data_provider", ("ess",)),
+    _cmd_image_spec("ui"),
+    _cmd_image_spec("xid_service", ("xid",)),
+    _cmd_image_spec("study_controller", deployment="xmc-study-controller"),
+    ServiceImageSpec(
+        "postgres_migrator",
+        "//internal/storage/postgres/migrations:postgres_migrator_image_push",
+        "postgres-migrator",
+    ),
+)
 
 
 def build_and_push_images(config: DeploymentConfig) -> None:
@@ -578,53 +716,14 @@ def build_and_push_images(config: DeploymentConfig) -> None:
         "BUILD_TAG": image_tag,
     }
 
-    targets = [
-        ("actuator", "//cmd/actuator:actuator_image_push"),
-        (
-            "experiment_state_server",
-            "//cmd/experiment_state_server:experiment_state_server_image_push",
-        ),
-        ("log_monitor", "//cmd/log_monitor:log_monitor_image_push"),
-        ("reconciler", "//cmd/reconciler:reconciler_image_push"),
-        ("ui", "//cmd/ui:ui_image_push"),
-        ("xid_service", "//cmd/xid_service:xid_service_image_push"),
-        ("health_service", "//cmd/health_service:health_service_image_push"),
-        ("dashboard_service", "//cmd/dashboard_service:dashboard_service_image_push"),
-        ("ingestion_gateway", "//cmd/ingestion_gateway:ingestion_gateway_image_push"),
-        ("study_controller", "//cmd/study_controller:study_controller_image_push"),
-        ("xmc_bridge", "//cmd/xmc_bridge:xmc_bridge_image_push"),
-        ("rod_data_provider", "//cmd/rod_data_provider:rod_data_provider_image_push"),
-    ]
-
-    for name, target in targets:
-        log_info(f"Pushing {name} image...")
-        run_command(["bazel", "run", target], env=env)
+    for spec in XMC_SERVICE_IMAGES:
+        log_info(f"Pushing {spec.name} image...")
+        run_command(["bazel", "run", spec.push_target], env=env)
 
     log_success("All XMC service container images compiled and pushed from current branch state.")
 
 
 MIN_HELM_VERSION = "3.14.0"
-
-
-def parse_semver_prefix(raw: str) -> tuple[int, int, int]:
-    """Extracts a (major, minor, patch) integer tuple from a version string.
-
-    Args:
-        raw: Version string to parse (e.g. 'v3.14.2+g0a1b2c' or 'v3.14').
-
-    Returns:
-        Tuple of (major, minor, patch) integers, zero-padded if fewer than 3 parts.
-
-    Raises:
-        ValueError: If raw contains no numeric version segments.
-    """
-    version_part = raw.split("+")[0].split("-")[0]
-    parts = [int(p) for p in re.findall(r"\d+", version_part)[:3]]
-    if not parts:
-        raise ValueError(f"Could not parse semantic version from '{raw}'.")
-    while len(parts) < 3:
-        parts.append(0)
-    return parts[0], parts[1], parts[2]
 
 
 def verify_helm_min_version(min_version: str = MIN_HELM_VERSION) -> str:
@@ -646,7 +745,9 @@ def verify_helm_min_version(min_version: str = MIN_HELM_VERSION) -> str:
         log_cmd=False,
         log_on_error=False,
     ).stdout.strip()
-    if parse_semver_prefix(out) < parse_semver_prefix(min_version):
+    if parse_semver(out, allow_partial=True, default=None) < parse_semver(
+        min_version, allow_partial=True, default=None
+    ):
         raise RuntimeError(f"Helm version must be >= {min_version} (found: {out}).")
     return out
 
@@ -683,30 +784,65 @@ def _list_cluster_components(namespace: str) -> list[Mapping[str, Any]]:
     return [item for item in items if isinstance(item, Mapping)]
 
 
-def _retired_disabled_component_name(
+def _retired_owned_component(
     item: Mapping[str, Any], release_name: str, catalog_names: set[str]
-) -> str:
-    """Returns CR name when item is a disabled, deletion-protected CR removed from catalog_names."""
+) -> tuple[str, Mapping[str, Any]]:
+    """Returns (name, spec) when item is a release_name CR removed from catalog_names, else ("", {})."""
     meta: Mapping[str, Any] = raw_m if isinstance(raw_m := item.get("metadata"), Mapping) else {}
     ann: Mapping[str, Any] = raw_a if isinstance(raw_a := meta.get("annotations"), Mapping) else {}
     raw_name = meta.get("name")
     name = raw_name if isinstance(raw_name, str) and _DNS1123_RE.match(raw_name) else ""
     if not name or name in catalog_names or ann.get("meta.helm.sh/release-name") != release_name:
-        return ""
+        return "", {}
     spec: Mapping[str, Any] = raw_s if isinstance(raw_s := item.get("spec"), Mapping) else {}
+    return name, spec
+
+
+def _retired_disabled_component_name(
+    item: Mapping[str, Any], release_name: str, catalog_names: set[str]
+) -> str:
+    """Returns CR name when item is a disabled, deletion-protected CR removed from catalog_names."""
+    name, spec = _retired_owned_component(item, release_name, catalog_names)
     is_retired_disabled = not parse_bool_flag(spec.get("enabled", True)) and parse_bool_flag(
         spec.get("deletionProtection", True)
     )
-    return name if is_retired_disabled else ""
+    return name if name and is_retired_disabled else ""
+
+
+def _enabled_retired_components(
+    items: list[Mapping[str, Any]],
+    stored_values: Mapping[str, Any] | None,
+    catalog_names: set[str],
+    release_name: str = "xmc-profile",
+) -> list[str]:
+    """Returns the sorted components removed from catalog_names that a CR or stored value enables."""
+    names: set[str] = set()
+    for item in items:
+        name, spec = _retired_owned_component(item, release_name, catalog_names)
+        if name and parse_bool_flag(spec.get("enabled", True)):
+            names.add(name)
+    raw_comps = stored_values.get("components") if stored_values else None
+    comps: Mapping[str, Any] = raw_comps if isinstance(raw_comps, Mapping) else {}
+    for name, value in comps.items():
+        if (
+            name not in catalog_names
+            and isinstance(value, Mapping)
+            and parse_bool_flag(value.get("enabled", False))
+        ):
+            names.add(name)
+    return sorted(names)
 
 
 def _unprotect_retired_profile_components(
-    namespace: str, catalog_names: set[str], release_name: str = "xmc-profile"
+    namespace: str,
+    catalog_names: set[str],
+    items: list[Mapping[str, Any]],
+    release_name: str = "xmc-profile",
 ) -> None:
-    """Disables deletionProtection on disabled xmc-profile CRs removed from catalog_names."""
+    """Disables deletionProtection on disabled xmc-profile CRs in items removed from catalog_names."""
     if not catalog_names:
         return
-    for item in _list_cluster_components(namespace):
+    for item in items:
         if name := _retired_disabled_component_name(item, release_name, catalog_names):
             log_info(f"Clearing deletionProtection on retired disabled Component '{name}'...")
             run_command(
@@ -725,12 +861,10 @@ def _unprotect_retired_profile_components(
             )
 
 
-def _load_sanitized_profile_values(
-    namespace: str, catalog_names: set[str], release_name: str = "xmc-profile"
-) -> dict[str, Any] | None:
-    """Returns stored Helm values with retired disabled component keys stripped, or None."""
-    if not catalog_names:
-        return None
+def _load_profile_release_values(
+    namespace: str, release_name: str = "xmc-profile"
+) -> Mapping[str, Any] | None:
+    """Returns the user-supplied Helm values of release_name, or None when absent or unreadable."""
     try:
         res = run_command(
             ["helm", "get", "values", release_name, "-n", namespace, "-o", "json"],
@@ -747,8 +881,15 @@ def _load_sanitized_profile_values(
         data = json.loads(res.stdout)
     except json.JSONDecodeError:
         return None
-    comps = data.get("components") if isinstance(data, Mapping) else None
-    if not isinstance(data, Mapping) or not isinstance(comps, Mapping):
+    return data if isinstance(data, Mapping) else None
+
+
+def _sanitize_profile_values(
+    stored_values: Mapping[str, Any] | None, catalog_names: set[str]
+) -> dict[str, Any] | None:
+    """Returns stored_values with retired disabled component keys stripped, or None if unchanged."""
+    comps = stored_values.get("components") if stored_values else None
+    if not catalog_names or not stored_values or not isinstance(comps, Mapping):
         return None
     kept = {
         k: v
@@ -756,36 +897,230 @@ def _load_sanitized_profile_values(
         if k in catalog_names
         or (isinstance(v, Mapping) and parse_bool_flag(v.get("enabled", False)))
     }
-    return {**data, "components": kept} if len(kept) != len(comps) else None
+    return {**stored_values, "components": kept} if len(kept) != len(comps) else None
 
 
-def _resolve_default_profile_chart() -> Path:
-    """Resolves deploy/profiles/stable-2026a from runfiles first, then workspace symlink target."""
+def _resolve_profile_chart(profile: str) -> Path:
+    """Resolves deploy/profiles/<profile> from runfiles first, then workspace symlink target."""
     for base in (Path(__file__).absolute().parents[2], Path(__file__).resolve().parents[2]):
-        candidate = base / "deploy" / "profiles" / "stable-2026a"
+        candidate = base / "deploy" / "profiles" / profile
         if candidate.is_dir():
             return candidate
-    return Path(__file__).resolve().parents[2] / "deploy" / "profiles" / "stable-2026a"
+    return Path(__file__).resolve().parents[2] / "deploy" / "profiles" / profile
+
+
+def _validate_component_profile_config(config: DeploymentConfig) -> None:
+    """Raises if config selects an unknown component profile or a missing values file."""
+    if config.component_profile is not None and config.component_profile not in COMPONENT_PROFILES:
+        raise ValueError(
+            f"Unknown component profile '{config.component_profile}'; "
+            f"expected one of {', '.join(COMPONENT_PROFILES)}."
+        )
+    if config.profile_values and not Path(config.profile_values).is_file():
+        raise FileNotFoundError(
+            f"Profile values file '{config.profile_values}' does not exist or is not a file."
+        )
+
+
+_PROFILE_CHART_RE = re.compile(r"^xmc-profile-(?P<profile>.+)-(?P<version>\d+\.\d+\.\d+\S*)\Z")
+
+
+def _installed_component_profile(namespace: str, release_name: str = "xmc-profile") -> str | None:
+    """Returns the profile of the installed release_name, read from its chart name, or None if absent.
+
+    Raises:
+        RuntimeError: If the release cannot be listed or its chart names no known profile.
+    """
+    res = run_command(
+        ["helm", "list", "-n", namespace, "-f", f"^{release_name}$", "-o", "json"],
+        check=False,
+        capture_output=True,
+        log_cmd=False,
+        log_on_error=False,
+    )
+    if res.returncode != 0:
+        raise RuntimeError(f"Failed to list Helm release '{release_name}': {res.stderr}")
+    try:
+        releases = json.loads(res.stdout or "[]")
+    except json.JSONDecodeError as e:
+        raise RuntimeError(f"Failed to parse 'helm list' output for '{release_name}': {e}") from e
+    charts = [
+        r.get("chart") for r in releases if isinstance(r, Mapping) and r.get("name") == release_name
+    ]
+    if not charts:
+        return None
+    match = _PROFILE_CHART_RE.match(str(charts[0]))
+    if not match or match["profile"] not in COMPONENT_PROFILES:
+        raise RuntimeError(
+            f"Cannot determine the component profile of release '{release_name}' from chart "
+            f"'{charts[0]}'; pass --profile explicitly."
+        )
+    return match["profile"]
+
+
+_PROFILE_STATUS_RE = re.compile(r"^status:[ \t]*(?P<value>[^#\n]*?)[ \t]*(?:#.*)?$", re.MULTILINE)
+
+
+def read_profile_release_status(profile_yaml: Path | str) -> str:
+    """Reads the top-level release status declared in ``profile_yaml``, or stable when omitted.
+
+    Args:
+        profile_yaml: Path to a component profile's ``profile.yaml`` manifest.
+
+    Returns:
+        ``PROFILE_STATUS_PREVIEW`` or ``PROFILE_STATUS_STABLE``.
+
+    Raises:
+        OSError: If ``profile_yaml`` cannot be read.
+        ValueError: If the top-level status field is repeated or not preview or stable.
+    """
+    path = Path(profile_yaml)
+    values = [v.strip("\"'") for v in _PROFILE_STATUS_RE.findall(path.read_text(encoding="utf-8"))]
+    if not values:
+        return PROFILE_STATUS_STABLE
+    if len(values) == 1 and values[0] in (PROFILE_STATUS_PREVIEW, PROFILE_STATUS_STABLE):
+        return values[0]
+    raise ValueError(
+        f"{path}: status must be '{PROFILE_STATUS_PREVIEW}' or '{PROFILE_STATUS_STABLE}' "
+        f"(or omitted for {PROFILE_STATUS_STABLE}), found {values}."
+    )
+
+
+def component_profile_status(profile: str) -> str:
+    """Returns the release status that profile's profile.yaml declares, stable when omitted.
+
+    Raises:
+        OSError: If the profile.yaml of profile cannot be read.
+        ValueError: If the top-level status field is repeated or not preview or stable.
+    """
+    return read_profile_release_status(_resolve_profile_chart(profile) / "profile.yaml")
+
+
+def check_component_profile_status(
+    profile: str, installed: str | None, *, allow_preview: bool
+) -> None:
+    """Rejects installing or switching to a preview profile unless allow_preview is set.
+
+    Keeping an installed preview profile (profile == installed) only logs a warning.
+
+    Args:
+        profile: Component profile about to be deployed as the xmc-profile release.
+        installed: Profile of the installed xmc-profile release, or None on a fresh install.
+        allow_preview: Whether --allow-preview-profile was passed.
+
+    Raises:
+        ValueError: If profile is a preview profile that is not installed and allow_preview is
+            False, or its profile.yaml status is malformed.
+    """
+    if component_profile_status(profile) != PROFILE_STATUS_PREVIEW:
+        return
+    caveat = "it is not released and may change incompatibly before release"
+    if profile == installed:
+        log_warning(
+            f"Keeping the installed preview component profile ({profile}); {caveat}. "
+            "Pass --profile to switch."
+        )
+        return
+    if not allow_preview:
+        action = f"switch from {installed} to" if installed else "install"
+        raise ValueError(
+            f"Refusing to {action} the preview component profile {profile}: {caveat}. "
+            f"Pass --allow-preview-profile with --profile {profile} to proceed."
+        )
+    log_warning(f"Deploying the preview component profile ({profile}); {caveat}.")
+
+
+def add_allow_preview_profile_flag(parser: argparse.ArgumentParser) -> None:
+    """Adds --allow-preview-profile to a parser that already takes --profile."""
+    parser.add_argument(
+        "--allow-preview-profile",
+        action="store_true",
+        help=(
+            "Allow installing or switching to a preview component profile (profile.yaml "
+            "status: preview), which is not released and may change incompatibly."
+        ),
+    )
+
+
+def select_component_profile(config: DeploymentConfig, namespace: str) -> str:
+    """Returns the profile to deploy after checking that its release status allows it.
+
+    The profile is config.component_profile, else the installed profile, else the default
+    profile. Only reads the cluster, so callers can run it before changing anything.
+
+    Raises:
+        ValueError: If the selected profile is unknown, or a preview profile that
+            check_component_profile_status rejects.
+        RuntimeError: If the installed profile cannot be determined.
+    """
+    _validate_component_profile_config(config)
+    explicit = config.component_profile
+    needs_installed = not explicit or component_profile_status(explicit) == PROFILE_STATUS_PREVIEW
+    installed = _installed_component_profile(namespace) if needs_installed else None
+    profile = explicit or installed or DEFAULT_COMPONENT_PROFILE
+    if installed and not explicit:
+        _log_kept_profile(installed)
+    check_component_profile_status(profile, installed, allow_preview=config.allow_preview_profile)
+    return profile
+
+
+def _log_kept_profile(installed: str) -> None:
+    """Logs that the installed profile is kept, at WARN when it is not the default profile.
+
+    A kept preview profile is reported by check_component_profile_status instead, so a run
+    logs a single warning for it.
+    """
+    msg = f"Keeping the installed component profile ({installed}); pass --profile to switch."
+    if installed == DEFAULT_COMPONENT_PROFILE:
+        log_info(msg)
+    elif component_profile_status(installed) != PROFILE_STATUS_PREVIEW:
+        log_warning(f"{msg} It is not the default profile ({DEFAULT_COMPONENT_PROFILE}).")
+
+
+def _prepare_profile_switch(
+    namespace: str, profile: str, catalog_names: set[str]
+) -> dict[str, Any] | None:
+    """Unprotects retired disabled CRs and returns sanitized stored values for the profile upgrade.
+
+    Raises:
+        RuntimeError: Before changing anything, if a component that profile does not ship is enabled.
+    """
+    if not catalog_names:
+        return None
+    items = _list_cluster_components(namespace)
+    stored_values = _load_profile_release_values(namespace)
+    if enabled := _enabled_retired_components(items, stored_values, catalog_names):
+        raise RuntimeError(
+            f"Components {', '.join(enabled)} are enabled but the {profile} profile does not ship "
+            "them; set components.<name>.enabled=false and upgrade first."
+        )
+    _unprotect_retired_profile_components(namespace, catalog_names, items)
+    return _sanitize_profile_values(stored_values, catalog_names)
 
 
 def deploy_component_profile(config: DeploymentConfig) -> None:
-    """Deploys default XMC component profile (stable-2026a).
+    """Deploys an XMC component profile as the xmc-profile release.
+
+    The profile is config.component_profile when set, otherwise the installed profile, and
+    stable-2026a only on a fresh install. Installing or switching to a preview profile needs
+    config.allow_preview_profile. Switching profiles upgrades the same release to the
+    other profile chart: disabled Components the new profile no longer ships are unprotected
+    and their stored values stripped first, so Helm can prune them.
 
     Args:
         config: Loaded DeploymentConfig instance.
 
     Raises:
+        ValueError: If config.component_profile is not one of COMPONENT_PROFILES, or selects
+            a preview profile without config.allow_preview_profile.
         FileNotFoundError: If config.profile_values is specified and missing.
+        RuntimeError: If the installed profile cannot be determined, or a component the
+            profile does not ship is still enabled.
     """
-    if config.profile_values and not Path(config.profile_values).is_file():
-        raise FileNotFoundError(
-            f"Profile values file '{config.profile_values}' does not exist or is not a file."
-        )
     ns = config.namespace or "xmc"
-    chart_dir = _resolve_default_profile_chart()
-    catalog_names = _profile_catalog_names(chart_dir)
-    _unprotect_retired_profile_components(ns, catalog_names)
-    sanitized = _load_sanitized_profile_values(ns, catalog_names)
+    profile = select_component_profile(config, ns)
+    chart_dir = _resolve_profile_chart(profile)
+    sanitized = _prepare_profile_switch(ns, profile, _profile_catalog_names(chart_dir))
     with tempfile.TemporaryDirectory() as tmp_dir:
         mode = "--reset-then-reuse-values"
         extra_files: list[str] = []
@@ -796,6 +1131,9 @@ def deploy_component_profile(config: DeploymentConfig) -> None:
             extra_files.extend(["-f", str(prev_path)])
         if config.profile_values:
             extra_files.extend(["-f", config.profile_values])
+        # Profile charts render only Component CRs (reconciled asynchronously by xmc-bridge,
+        # and verified post-restart by verify_xmc.py). Passing --wait breaks under Helm v4's
+        # kstatus watcher on disabled CRs, pre-restart upgrades, and pre-addon 3P wrappers.
         cmd = [
             "helm",
             "upgrade",
@@ -806,8 +1144,7 @@ def deploy_component_profile(config: DeploymentConfig) -> None:
             *extra_files,
             "-n",
             ns,
-            "--wait",
         ]
-        log_info(f"Deploying default component profile (stable-2026a) into namespace '{ns}'...")
+        log_info(f"Deploying component profile ({profile}) into namespace '{ns}'...")
         run_command(cmd)
-    log_success("Default component profile (stable-2026a) deployed.")
+    log_success(f"Component profile ({profile}) deployed.")

@@ -21,7 +21,9 @@ import (
 
 	"google.golang.org/protobuf/proto"
 	timestamppb "google.golang.org/protobuf/types/known/timestamppb"
+	dpb "xmanager_cloud/api/protos/dashboard"
 	essmsgpb "xmanager_cloud/api/protos/experiment"
+	"xmanager_cloud/internal/grpcerr"
 	"xmanager_cloud/internal/logging"
 	"xmanager_cloud/internal/storage"
 	"xmanager_cloud/internal/validator"
@@ -30,11 +32,12 @@ import (
 
 // CreateExperiment orchestrates the creation of a new experiment using the provided transaction runner.
 // In the same transaction, it checks the components that the experiment requires, caps a study's
-// trial budget at the limit of the resolved hpo component, inserts the experiment, and pins the
-// components to it. It returns an error wrapping ErrComponentRequirementNotMet when a required
-// component is missing or not ready, and otherwise the created experiment proto with initial commit
-// timestamps populated.
-func CreateExperiment(ctx context.Context, txRunner storage.TransactionRunner, exp *essmsgpb.Experiment) (*essmsgpb.Experiment, error) {
+// trial budget and parallel trials at the limits of the resolved hpo component, inserts the
+// experiment, pins the components to it, and — when WithStudyChartArtifactID is passed for a STUDY
+// — inserts the study's parallel-coordinates chart and its SUCCESS ChartArtifact atomically. It
+// returns an error wrapping ErrComponentRequirementNotMet when a required component is missing or
+// not ready, and otherwise the created experiment proto with initial commit timestamps populated.
+func CreateExperiment(ctx context.Context, txRunner storage.TransactionRunner, exp *essmsgpb.Experiment, opts ...CreateOption) (*essmsgpb.Experiment, error) {
 	if exp == nil {
 		return nil, fmt.Errorf("experiment must not be nil")
 	}
@@ -43,6 +46,11 @@ func CreateExperiment(ctx context.Context, txRunner storage.TransactionRunner, e
 
 	// 1. Validate the experiment name and extract the XID.
 	xid, err := validator.ValidateExperimentName(exp.GetName())
+	if err != nil {
+		return nil, err
+	}
+
+	studyChart, studyArtifact, err := resolveStudyChartRows(exp, xid, opts, time.Now())
 	if err != nil {
 		return nil, err
 	}
@@ -59,7 +67,7 @@ func CreateExperiment(ctx context.Context, txRunner storage.TransactionRunner, e
 	err = runCreateTransaction(ctx, txRunner, len(reqs) > 0, func(ctx context.Context, tx *storage.Transaction) error {
 		exp.Status = proto.Clone(requestedStatus).(*essmsgpb.ExperimentStatus)
 		setStudyConfig(exp, proto.Clone(requestedStudyConfig).(*essmsgpb.StudyConfig))
-		return insertExperiment(ctx, tx, xid, exp, reqs)
+		return insertExperiment(ctx, tx, xid, exp, reqs, studyChart, studyArtifact)
 	})
 	if err != nil {
 		// Leave the caller's status and study config as requested, not as the failed attempt changed
@@ -69,24 +77,25 @@ func CreateExperiment(ctx context.Context, txRunner storage.TransactionRunner, e
 		logging.Error(ctx, "failed to create experiment", "error", err)
 		return nil, err
 	}
-	logStudyTrialBudgetClamp(ctx, requestedStudyConfig, exp.GetStudyConfig())
+	logStudyLimitClamps(ctx, requestedStudyConfig, exp.GetStudyConfig())
 
 	logging.Info(ctx, "Written experiment to storage")
 	return exp, nil
 }
 
-// insertExperiment resolves reqs, applies the study trial budget limit, inserts exp, pins the
-// resolved components, and records the initial status message history, all through tx. The
-// components are pinned after the experiment row that their snapshots reference.
-func insertExperiment(ctx context.Context, tx *storage.Transaction, xid int64, exp *essmsgpb.Experiment, reqs []Requirement) error {
+// insertExperiment resolves reqs, applies the study limits, inserts exp, pins the resolved
+// components, records the initial status message history, and — when studyChart and studyArtifact
+// are non-nil — inserts the study chart and artifact, all through tx. Components and artifacts are
+// written after the experiment row they reference.
+func insertExperiment(ctx context.Context, tx *storage.Transaction, xid int64, exp *essmsgpb.Experiment, reqs []Requirement, studyChart *dpb.Chart, studyArtifact *essmsgpb.Artifact) error {
 	recs, err := ResolveComponentRequirements(ctx, tx.Components, reqs)
 	if err != nil {
 		return err
 	}
 	initCreationTimestamps(exp)
-	clampStudyTrialBudget(ctx, exp, recs)
+	clampStudyLimits(ctx, exp, recs)
 	if err := tx.Experiments.InsertExperiment(ctx, exp); err != nil {
-		logging.Error(ctx, "failed to insert experiment", "experiment", exp, "error", err)
+		logging.Error(ctx, "failed to insert experiment", "experiment_name", exp.GetName(), "error", err)
 		return err
 	}
 	if err := PinComponentRecords(ctx, tx.Components, xid, recs); err != nil {
@@ -94,6 +103,24 @@ func insertExperiment(ctx context.Context, tx *storage.Transaction, xid int64, e
 	}
 	if err := workunit.RecordStatusMessageHistory(ctx, tx.StatusMessages, xid, nil, nil, nil, exp.GetStatus().GetStructuredStatusMessage()); err != nil {
 		return fmt.Errorf("failed to save status message history for experiment: %w", err)
+	}
+	if studyChart != nil && studyArtifact != nil {
+		if err := insertStudyChartAndArtifact(ctx, tx, studyChart, studyArtifact); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func insertStudyChartAndArtifact(ctx context.Context, tx *storage.Transaction, chart *dpb.Chart, artifact *essmsgpb.Artifact) error {
+	if tx.Charts == nil || tx.Artifacts == nil {
+		return fmt.Errorf("transaction chart and artifact repositories must not be nil: %w", grpcerr.ErrFailedPrecondition)
+	}
+	if err := tx.Charts.InsertChart(ctx, chart); err != nil {
+		return fmt.Errorf("failed to insert study chart %s: %w", chart.GetName(), err)
+	}
+	if err := tx.Artifacts.InsertArtifact(ctx, artifact); err != nil {
+		return fmt.Errorf("failed to insert study chart artifact %s: %w", artifact.GetName(), err)
 	}
 	return nil
 }

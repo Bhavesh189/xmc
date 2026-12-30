@@ -16,6 +16,7 @@ package bridge
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
@@ -36,9 +37,11 @@ type mockCMS struct {
 	componentID             int64
 	lastSetReq              *componentspb.SetComponentIntentRequest
 	lastObsReq              *componentspb.UpdateObservedGenerationRequest
+	obsResp                 *componentspb.UpdateObservedGenerationResponse
 	lastDelReq              *componentspb.ExecuteDeletionRequest
 	lastDeclareReq          *componentspb.DeclareClusterEpochRequest
 	setCalls                int
+	obsCalls                int
 	delCalls                int
 	prepareCalls            int
 	completeCalls           int
@@ -70,7 +73,11 @@ func (m *mockCMS) SetComponentIntent(ctx context.Context, in *componentspb.SetCo
 }
 
 func (m *mockCMS) UpdateObservedGeneration(ctx context.Context, in *componentspb.UpdateObservedGenerationRequest, opts ...grpc.CallOption) (*componentspb.UpdateObservedGenerationResponse, error) {
+	m.obsCalls++
 	m.lastObsReq = in
+	if m.obsResp != nil {
+		return m.obsResp, m.obsErr
+	}
 	return &componentspb.UpdateObservedGenerationResponse{}, m.obsErr
 }
 
@@ -108,6 +115,16 @@ type mockProber struct {
 	probeErr    error
 	probeRes    *healthprobe.HealthProbeResult
 	hasProbeRes bool
+	// lastTarget records the target of the most recent Probe call; read it via LastTarget.
+	mu         sync.Mutex
+	lastTarget string
+}
+
+// LastTarget returns the target of the most recent Probe call.
+func (m *mockProber) LastTarget() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.lastTarget
 }
 
 func (m *mockProber) DetectStatus(ctx context.Context, ref statusdetector.WrapperRef) (*statusdetector.ResourceStatus, error) {
@@ -130,6 +147,9 @@ func (m *mockProber) Probe(ctx context.Context, target string, timeout time.Dura
 	if m == nil {
 		return &healthprobe.HealthProbeResult{Healthy: true}, nil
 	}
+	m.mu.Lock()
+	m.lastTarget = target
+	m.mu.Unlock()
 	if m.probeErr != nil {
 		return nil, m.probeErr
 	}
@@ -165,6 +185,10 @@ type mockHelm struct {
 	unhealthyReason string
 	// repairNeeded makes NeedsRepair report true for the actuated generation.
 	repairNeeded bool
+	// chartDrifted makes ChartDrifted report true until Ensure1PComponent succeeds.
+	chartDrifted       bool
+	actuatedProfile    string
+	hasActuatedProfile bool
 }
 
 func (m *mockHelm) Ensure1PComponent(ctx context.Context, ref helm.ComponentRef, opts helm.HelmComponentOptions) error {
@@ -176,6 +200,9 @@ func (m *mockHelm) Ensure1PComponent(ctx context.Context, ref helm.ComponentRef,
 	m.lastOpts = opts
 	if m.ensureErr == nil {
 		m.active = true
+		m.actuatedProfile = opts.Profile
+		m.hasActuatedProfile = true
+		m.chartDrifted = false
 		if m.repairNeeded {
 			m.repairNeeded = false
 			m.unhealthyReason = ""
@@ -237,6 +264,16 @@ func (m *mockHelm) IsComponentActuated(ref helm.ComponentRef, generation int64) 
 
 func (m *mockHelm) NeedsRepair(ref helm.ComponentRef, generation int64) bool {
 	return m != nil && m.repairNeeded && m.IsComponentActuated(ref, generation)
+}
+
+// ProfileDrifted reports whether profile differs from the profile of the last successful Ensure1PComponent call.
+func (m *mockHelm) ProfileDrifted(_ context.Context, _ helm.ComponentRef, profile string) bool {
+	return m != nil && m.hasActuatedProfile && m.actuatedProfile != profile
+}
+
+// ChartDrifted reports whether chartDrifted is set on the mock double.
+func (m *mockHelm) ChartDrifted(_ context.Context, _ helm.ComponentRef, _ string) bool {
+	return m != nil && m.chartDrifted
 }
 
 func (m *mockHelm) RecordActuation(ref helm.ComponentRef, generation int64) {

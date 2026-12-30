@@ -14,8 +14,11 @@
 
 """YAML boolean parsing and key flattening utilities."""
 
+import logging
 import re
 from typing import Any
+
+_LOGGER = logging.getLogger(__name__)
 
 
 def _flatten_yaml_dict(data: dict[str, Any], prefix: str = "") -> dict[str, bool]:
@@ -26,8 +29,7 @@ def _flatten_yaml_dict(data: dict[str, Any], prefix: str = "") -> dict[str, bool
         if isinstance(v, dict):
             flat.update(_flatten_yaml_dict(v, key))
         elif isinstance(v, bool):
-            if key.startswith("vars."):
-                key = key[5:]
+            key = key.removeprefix("vars.")
             flat[key] = v
     return flat
 
@@ -49,8 +51,7 @@ def _scan_yaml_lines(yaml_content: str) -> dict[str, bool]:
             while stack and stack[-1][0] >= indent:
                 stack.pop()
             full_key = ".".join([p[1] for p in stack] + [key])
-            if full_key.startswith("vars."):
-                full_key = full_key[5:]
+            full_key = full_key.removeprefix("vars.")
             flags[full_key] = val
         else:
             parent_match = re.match(r"^([a-zA-Z0-9_.-]+):\s*(?:[|>]|#.*)?$", trimmed)
@@ -74,7 +75,7 @@ def parse_yaml_booleans(yaml_content: str) -> dict[str, bool]:
         data = yaml.safe_load(yaml_content)
         if isinstance(data, dict):
             return _flatten_yaml_dict(data)
-    except Exception:
-        pass
+    except Exception as e:
+        _LOGGER.debug("PyYAML unavailable or YAML parse fell back to line scan: %s", e)
 
     return _scan_yaml_lines(yaml_content)

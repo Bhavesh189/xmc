@@ -62,15 +62,17 @@ The orchestrator tags every failure with the lifecycle phase that raised it ([`l
 | `kind-create` | `KindClusterManager.setup()` | Infra |
 | `image-load` | `KindClusterManager.load_images()` | Infra |
 | `spanner-setup` | `SpannerManager.setup()` | Infra |
+| `postgres-setup` | `KindClusterManager.wait_for_postgres()` | Infra |
 | `helm-deploy` | `HelmDeployer.deploy()`, including the JobSet and Kueue controller installation and the wait for workload readiness | Product |
-| `tests` | `PlaywrightTestExecutor.execute()`: virtualenv setup, the Dex token fetch, and the Playwright scenarios | Product |
+| `hpo-deploy` | `HpoDeployer.deploy()` (opt-in `--hpo` mode): ClickHouse with the [`schema.sql`](../../deploy/clickhouse/schema.sql) metrics tables, dev-only Vizier fixture, `study-controller-oidc` Secret, and `stable-2026b` profile | Product |
+| `tests` | `PlaywrightTestExecutor.execute()`: virtualenv setup, the Dex token fetch, and the selected E2E scenario suite | Product |
 
 `runner.py` exits with the outcome of its last attempt (`Outcome` in [`lib/outcome.py`](lib/outcome.py)):
 
 | Exit code | Outcome | Meaning |
 | :--- | :--- | :--- |
 | `0` | Pass | Every phase passed. |
-| `1` | Product failure | The `image-build`, `helm-deploy`, or `tests` phase failed. |
+| `1` | Product failure | The `image-build`, `helm-deploy`, `hpo-deploy`, or `tests` phase failed. |
 | `3` | Infra failure | An infra phase failed, or the [harness deadline](#harness-deadline) expired. |
 | `4` | Harness error | An unexpected error outside the lifecycle phases, for example when no `kind` binary can be found. |
 
@@ -156,16 +158,37 @@ In CI and developer containers where Playwright browser binaries are pre-install
 
 ### Basic Invocations
 
-Run the complete E2E flow:
+Run the complete E2E flow (uses `--db-backend spanner` by default, which provisions real GCP Spanner databases):
 ```bash
 python3 test/e2e/runner.py
 ```
 
+Run self-contained locally with in-KinD PostgreSQL (no GCP Spanner credentials required):
+```bash
+python3 test/e2e/runner.py --db-backend postgres
+```
+
+### Opt-In HPO KinD E2E Suite (`test_hpo_e2e.py`)
+
+Run the walking-skeleton HPO scenarios (S1.1, S1.2, and S1.3) on the preview [`stable-2026b`](../../deploy/profiles/stable-2026b/README.md) profile with in-KinD PostgreSQL, lightweight ClickHouse, and the dev-only Vizier fixture ([`testdata/vizier/vizier.yaml`](testdata/vizier/vizier.yaml)):
+
+```bash
+python3 test/e2e/runner.py --hpo --allow-preview-profile --db-backend postgres
+```
+
+- `--hpo` requires `--allow-preview-profile` because `stable-2026b` is a preview profile (`status: preview` in `profile.yaml`); running `--hpo` without `--allow-preview-profile` exits before mutating cluster state.
+- `--hpo` automatically selects `--tier workload`, defaults `--test-script` to [`test_hpo_e2e.py`](test_hpo_e2e.py) (unless `--test-script` is explicitly set), and builds the additional `study_controller_image:latest` and `xmc-vizier:0.1.24` images.
+- **Build prerequisite:** omit `--skip-build` on your first run (or whenever images change). `--skip-build` skips Bazel and Docker builds completely and does **not** build missing images (`study_controller_image:latest`, `xmc-vizier:0.1.24`, or core service images); it assumes all required tags are already loaded in the local Docker daemon.
+- `--db-backend postgres` is fully self-contained locally; `--db-backend spanner` (the default) uses a real GCP Spanner instance rather than the local emulator.
+
 ### Useful CLI Flags
 
+- `--db-backend <spanner|postgres>`: Selects the database backend (`postgres` is self-contained in KinD; `spanner` targets real GCP Spanner).
+- `--hpo`: Enables opt-in HPO KinD scenario mode (`stable-2026b` + ClickHouse + Vizier fixture + `study-controller`). Requires `--allow-preview-profile`.
+- `--allow-preview-profile`: Explicit opt-in required to deploy a preview component profile such as `stable-2026b`.
 - `--keep-cluster`: Prevents cluster teardown on exit for interactive debugging with `kubectl`. Also disables the [infra retry](#infra-retry).
-- `--skip-build`: Skips Bazel compilation and reuses existing container images.
-- `--custom-kind-node-image <image>`: Overrides the KinD node image (e.g. to test custom Kubernetes versions).
+- `--skip-build`: Skips Bazel and Docker image builds and reuses existing container images already present in Docker (does not build missing images).
+- `--kind-node-image <image>`: Overrides the KinD node image (e.g. to test custom Kubernetes versions).
 - `--spanner-instance <instance>`: Target specific Spanner instance for testing.
 
 ---
@@ -220,7 +243,7 @@ bazel test //test/e2e:components_lifecycle_test \
 `TestProfileMigrationE2E` upgrades the `Component` CRs of a profile while workloads keep running. It is the only KinD suite that enables the harness `helmActuation` option, which wires a real in-process `helm.K8sHelmManager` (`pkg/components/bridge/helm`). With it, the bridge installs and upgrades 1P Helm releases through the Helm Go SDK; the other suites keep a nil Helm manager. Unlike `cmd/xmc_bridge` with `--chart-path`, the harness sets no chart base path, so the absolute `parameters.chartPath` override is accepted without the base-directory containment check. The suite therefore does not prove the production `chartPath` resolution.
 
 - **Baseline**: Renders the real [stable-2026a](../../deploy/profiles/stable-2026a/README.md) profile with `helm template`, using the admin values in [stable-2026a-values.yaml](testdata/profile_migration/stable-2026a-values.yaml) plus per-run values. ClickHouse (3P, operator-less) points at an in-cluster ClickHouse server. `ingestion-gateway` (1P) uses `parameters.chartPath` to install the test-only [rolling-gateway](testdata/profile_migration/rolling-gateway/Chart.yaml) chart. That chart runs the public `registry.k8s.io/e2e-test-images/agnhost` image as 2 non-root replicas with `maxSurge: 1` and `maxUnavailable: 0`.
-- **Candidate**: [stable-2026b-overlay.yaml](testdata/profile_migration/stable-2026b-overlay.yaml) is a **test-only fixture, not a product profile**. The suite re-renders stable-2026a with the overlay's `global.imageTag`. It then rewrites each CR's `xmc.dev/profile` label, `spec.chartVersion`, and `spec.version`, because the profile catalog fixes those fields. The bridge ignores `spec.chartVersion`. The workload rolls because of the image tag bump: the profile renders `global.imageTag` as `spec.imageTag`, which the bridge uses as the image tag in preference to `spec.version`.
+- **Candidate**: [stable-2099z-overlay.yaml](testdata/profile_migration/stable-2099z-overlay.yaml) is a **test-only fixture, not a product profile**. The suite re-renders stable-2026a with the overlay's `global.imageTag`. It then rewrites each CR's `xmc.dev/profile` label, `spec.chartVersion`, and `spec.version`, because the profile catalog fixes those fields. The bridge ignores `spec.chartVersion`, and treats the unknown `stable-2099z` label as `stable-2026a`. The workload rolls because of the image tag bump: the profile renders `global.imageTag` as `spec.imageTag`, which the bridge uses as the image tag in preference to `spec.version`.
 - **Assertions**:
   - A continuous in-cluster HTTP probe against the gateway Service (about 5 requests/s, a new connection per request) records zero failed requests from the start of the upgrade. After the last old gateway Pod exits, it makes 75 more successful requests, and at least one of them is served by a new-ReplicaSet Pod.
   - A continuous ClickHouse `INSERT`/`SELECT` stream, which reads `.status.access.envVars`, records zero failed iterations. ClickHouse itself is not rolled: this shows that the bridge re-reconciling the bumped 3P spec does not disrupt the endpoint. `.status.access.envVars` stays unchanged across the upgrade.

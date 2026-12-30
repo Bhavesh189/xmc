@@ -45,6 +45,7 @@ from tools.benchmark.resolve_test_scope import (
     resolve_local_scope,
     resolve_test_scope,
     touches_helm_suite,
+    touches_proto_breaking,
     write_github_output,
 )
 from tools.common.changed_files import ChangedFilesError
@@ -64,15 +65,32 @@ class TestResolveTestScope(unittest.TestCase):
     def test_is_non_code_file(self):
         self.assertTrue(is_non_code_file("README.md"))
         self.assertTrue(is_non_code_file("docs/architecture.md"))
+        self.assertTrue(is_non_code_file("OWNERS"))
+        self.assertTrue(is_non_code_file("CODEOWNERS"))
         self.assertTrue(is_non_code_file("deploy/helm/templates/ui.yaml"))
+        self.assertTrue(is_non_code_file("deploy/profiles/README.md"))
         self.assertTrue(is_non_code_file(".githooks/pre-commit"))
         self.assertFalse(is_non_code_file("pkg/auth/oauth2/handlers.go"))
         self.assertFalse(is_non_code_file("cmd/ui/src/app/app.component.ts"))
         self.assertFalse(is_non_code_file("services/billing/v1/billing.go"))
         self.assertFalse(is_non_code_file("deploy/ctk_v2/verify_xmc.py"))
         self.assertFalse(is_non_code_file("deploy/ctk_v2/BUILD.bazel"))
+        self.assertFalse(is_non_code_file("deploy/profiles/locked_profiles.yaml"))
+        self.assertFalse(is_non_code_file("deploy/profiles/stable-2026a/Chart.yaml"))
         self.assertFalse(is_non_code_file("deploy/clickhouse/schema.sql"))
         self.assertFalse(is_non_code_file("deploy/deploy_dev_env.sh"))
+        self.assertTrue(is_non_code_file("test/packaging/xmc_metrics_install_test.py"))
+        self.assertFalse(is_non_code_file("test/e2e/lib/config.py"))
+        self.assertTrue(is_non_code_file(".github/workflows/nightly-examples-e2e.yml"))
+        self.assertTrue(is_non_code_file(".github/workflows/e2e-tests.yml"))
+        self.assertTrue(is_non_code_file(".github/workflows/lint.yml"))
+        self.assertTrue(is_non_code_file(".github/workflows/custom.yaml"))
+        self.assertFalse(is_non_code_file(".github/workflows/unit-tests.yml"))
+        self.assertFalse(is_non_code_file("./.github/workflows/unit-tests.yml"))
+        self.assertFalse(is_non_code_file(".github/workflows/nested/custom.yml"))
+        self.assertFalse(is_non_code_file(".github/workflows/helper.py"))
+        self.assertFalse(is_non_code_file(".github/actions/run-backend-tests/action.yml"))
+        self.assertFalse(is_non_code_file(".github/actions/run-backend-tests/extra.yml"))
 
     def test_classify_modified_files_inverted_default_safety(self):
         # Brand new unknown backend folder MUST trigger backend code flag!
@@ -145,7 +163,7 @@ class TestResolveTestScope(unittest.TestCase):
         self.assertEqual(scope["backend_mode"], "all")
 
     def test_full_backend_suite_excludes_only_npm_ui_tests(self):
-        # Every full-suite path selects the //cmd/ui py_tests but not the npm/Karma wrapper.
+        # Every full-suite path selects the //cmd/ui py_tests but not the npm/Vitest wrapper.
         scopes = {
             "main push": resolve_test_scope([], event_name="push", ref="refs/heads/main"),
             "no files": resolve_test_scope([""]),
@@ -158,17 +176,21 @@ class TestResolveTestScope(unittest.TestCase):
                 patterns = str(scope["bazel_targets"]).split()
                 self.assertEqual(patterns, ["//...", "-//cmd/ui:ui_unit_tests"])
 
-    def test_resolve_test_scope_main_branch_push(self):
-        scope = resolve_test_scope(
-            ["cmd/ui/src/app/app.component.ts"],
-            event_name="push",
-            ref="refs/heads/main",
-            use_rdeps=False,
-        )
-        self.assertTrue(scope["run_backend"])
-        self.assertTrue(scope["run_ui"])
-        self.assertEqual(scope["backend_mode"], "all")
-        self.assertTrue(scope["run_helm"])
+    def test_resolve_test_scope_main_branch_events_run_full_regression(self):
+        # Post-submit (push), the nightly uncached run (schedule), and manual runs on main
+        # (workflow_dispatch) all select the full suite regardless of modified files.
+        for event_name in ("push", "schedule", "workflow_dispatch"):
+            with self.subTest(event_name):
+                scope = resolve_test_scope(
+                    ["cmd/ui/src/app/app.component.ts"],
+                    event_name=event_name,
+                    ref="refs/heads/main",
+                    use_rdeps=False,
+                )
+                self.assertTrue(scope["run_backend"])
+                self.assertTrue(scope["run_ui"])
+                self.assertEqual(scope["backend_mode"], "all")
+                self.assertTrue(scope["run_helm"])
 
     @patch("tools.benchmark.resolve_test_scope.discover_bazel_rdeps_targets")
     def test_resolve_test_scope_rdeps_success(self, mock_rdeps):
@@ -287,6 +309,7 @@ class TestResolveTestScope(unittest.TestCase):
                 "bazel_targets": "//pkg/auth/oauth2:oauth2_test",
                 "reason": "discovered 1 affected target",
                 "run_helm": True,
+                "run_proto_breaking": False,
             }
             write_github_output(tmp_path, sample_result)
 
@@ -294,6 +317,7 @@ class TestResolveTestScope(unittest.TestCase):
             self.assertIn("run_backend=true\n", content)
             self.assertIn("run_ui=false\n", content)
             self.assertIn("run_helm=true\n", content)
+            self.assertIn("run_proto_breaking=false\n", content)
             self.assertIn("backend_mode=rdeps\n", content)
             self.assertIn("bazel_targets=//pkg/auth/oauth2:oauth2_test\n", content)
         finally:
@@ -638,179 +662,161 @@ class TestResolveTestScope(unittest.TestCase):
             "sha_m1",
         )
 
+    @staticmethod
+    def _git_in_repo(repo: Path, *args: str) -> str:
+        res = subprocess.run(
+            ["git", "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false", *args],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return res.stdout.strip()
+
+    def _commit_in_repo(self, repo: Path, rel_path: str, content: str, msg: str) -> str:
+        full = repo / rel_path
+        full.parent.mkdir(parents=True, exist_ok=True)
+        full.write_text(content, encoding="utf-8")
+        self._git_in_repo(repo, "add", rel_path)
+        self._git_in_repo(repo, "commit", "-m", msg)
+        return self._git_in_repo(repo, "rev-parse", "HEAD")
+
+    def _verify_rebase_shenanigans(self, repo: Path, m1: str, m2: str, a1: str, b1: str) -> None:
+        # Shenanigan 1: Synthetic merge commit (refs/pull/<num>/merge) vs PR_HEAD_SHA
+        self._git_in_repo(repo, "checkout", "-B", "pr-merge-sim", b1)
+        self._git_in_repo(repo, "merge", "--no-ff", "-m", "Merge b1 into main", m2)
+        files_pr_head = get_git_modified_files(base_ref=a1, head_ref=b1, base_branch="feat/layer-1")
+        self.assertEqual(files_pr_head, ["pkg/api/svc.go"])
+        scope_s1 = resolve_test_scope(files_pr_head, use_rdeps=False)
+        self.assertTrue(scope_s1["run_backend"])
+        self.assertFalse(scope_s1["run_ui"])
+
+        # Shenanigan 2a: gh stack sync / rebase onto M2 where webhook PR_BASE_SHA is stale (A1)
+        self._git_in_repo(repo, "checkout", "-B", "feat/layer-1", m2)
+        a1_rebased = self._commit_in_repo(
+            repo, "cmd/ui/src/btn.ts", "export const v = 1;\n", "feat(ui): add button"
+        )
+        self._git_in_repo(repo, "checkout", "-B", "feat/layer-2", a1_rebased)
+        b1_rebased = self._commit_in_repo(
+            repo, "pkg/api/svc.go", "package api\n", "feat(api): add service"
+        )
+        self._git_in_repo(repo, "update-ref", "refs/remotes/origin/feat/layer-1", a1_rebased)
+        self.assertEqual(
+            get_git_modified_files(base_ref=a1, head_ref=b1_rebased, base_branch="feat/layer-1"),
+            ["pkg/api/svc.go"],
+        )
+
+        # Shenanigan 2b: Parent amended with renamed title before child rebases
+        self._git_in_repo(repo, "checkout", "-B", "feat/layer-1-amended", m1)
+        a1_renamed = self._commit_in_repo(
+            repo,
+            "cmd/ui/src/btn.ts",
+            "export const v = 2;\n",
+            "feat(ui): completely different parent title",
+        )
+        self._git_in_repo(repo, "update-ref", "refs/remotes/origin/feat/layer-1", a1_renamed)
+        self.assertEqual(
+            get_git_modified_files(base_ref=a1, head_ref=b1, base_branch="feat/layer-1"),
+            ["pkg/api/svc.go"],
+        )
+
+        # Shenanigan 3: Non-atomic gh stack submit / parent amended before origin updates
+        self._git_in_repo(repo, "update-ref", "refs/remotes/origin/feat/layer-1", a1)
+        files_s3 = get_git_modified_files(
+            base_ref=a1, head_ref=b1_rebased, base_branch="feat/layer-1"
+        )
+        self.assertEqual(files_s3, ["pkg/api/svc.go"])
+        scope_s3 = resolve_test_scope(files_s3, use_rdeps=False)
+        self.assertTrue(scope_s3["run_backend"])
+        self.assertFalse(scope_s3["run_ui"])
+
+    def _verify_squash_and_move_shenanigans(self, repo: Path, m1: str, a1: str) -> None:
+        # Shenanigan 4a: 2-commit parent squash-merged into main, child retargeted to main
+        self._git_in_repo(repo, "checkout", "-B", "feat/layer-1-multi", a1)
+        a2_ui = self._commit_in_repo(
+            repo, "cmd/ui/src/icon.ts", "export const icon = 'x';\n", "feat(ui): add icon"
+        )
+        self._git_in_repo(repo, "checkout", "-B", "feat/layer-2-multi", a2_ui)
+        b_multi = self._commit_in_repo(
+            repo, "pkg/api/svc.go", "package api\n", "feat(api): add service"
+        )
+
+        self._git_in_repo(repo, "checkout", "main")
+        (repo / "cmd/ui/src").mkdir(parents=True, exist_ok=True)
+        (repo / "cmd/ui/src/btn.ts").write_text("export const v = 1;\n", encoding="utf-8")
+        (repo / "cmd/ui/src/icon.ts").write_text("export const icon = 'x';\n", encoding="utf-8")
+        self._git_in_repo(repo, "add", "cmd/ui/src/btn.ts", "cmd/ui/src/icon.ts")
+        self._git_in_repo(repo, "commit", "-m", "feat(ui): add button and icon (#990)")
+        m3_squash = self._git_in_repo(repo, "rev-parse", "HEAD")
+        self._git_in_repo(repo, "update-ref", "refs/remotes/origin/main", m3_squash)
+        self.assertEqual(
+            get_git_modified_files(base_ref=m3_squash, head_ref=b_multi, base_branch="main"),
+            ["pkg/api/svc.go"],
+        )
+
+        # Shenanigan 4b: Subject collision on unrelated commit keeps patch-id isolation intact
+        self._git_in_repo(repo, "checkout", "-B", "feat/standard-pr", m1)
+        c1_colliding = self._commit_in_repo(
+            repo, "cmd/ui/src/colliding.ts", "export const c = 1;\n", "feat(core): unrelated main"
+        )
+        c2_standard = self._commit_in_repo(
+            repo, "pkg/api/standard.go", "package api\n", "feat(api): standard endpoint"
+        )
+        files_s4b = get_git_modified_files(
+            base_ref=m3_squash, head_ref=c2_standard, base_branch="main"
+        )
+        self.assertEqual(sorted(files_s4b), ["cmd/ui/src/colliding.ts", "pkg/api/standard.go"])
+        self.assertNotEqual(c1_colliding, c2_standard)
+
+        # Shenanigan 5: Commit moved/rewound from parent layer down into child layer
+        self._git_in_repo(repo, "checkout", "-B", "feat/layer-1-ext", a1)
+        a2 = self._commit_in_repo(
+            repo, "pkg/moved/moved.go", "package moved\n", "feat(moved): move to layer 2"
+        )
+        self._git_in_repo(repo, "checkout", "-B", "feat/layer-2-ext", a2)
+        b_ext = self._commit_in_repo(
+            repo, "pkg/api/svc.go", "package api\n", "feat(api): add service"
+        )
+        self._git_in_repo(repo, "update-ref", "refs/remotes/origin/feat/layer-1", a1)
+        self.assertEqual(
+            sorted(get_git_modified_files(base_ref=a2, head_ref=b_ext, base_branch="feat/layer-1")),
+            ["pkg/api/svc.go", "pkg/moved/moved.go"],
+        )
+
     @patch.dict(os.environ, HERMETIC_GIT_ENV)
     def test_gh_stack_shenanigans_real_git_repo(self):
         """Verifies all gh-stack topologies and review edge cases in a real Git repository."""
         with tempfile.TemporaryDirectory() as tmpdir:
             repo = Path(tmpdir)
+            self._git_in_repo(repo, "init", "-b", "main")
+            self._git_in_repo(repo, "config", "user.email", "test@example.com")
+            self._git_in_repo(repo, "config", "user.name", "Test User")
 
-            def git(*args: str) -> str:
-                res = subprocess.run(
-                    ["git", "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false", *args],
-                    cwd=repo,
-                    capture_output=True,
-                    text=True,
-                    check=True,
-                )
-                return res.stdout.strip()
+            m1 = self._commit_in_repo(repo, "README.md", "# XMC\n", "chore: initial commit")
+            self._git_in_repo(repo, "update-ref", "refs/remotes/origin/main", m1)
 
-            def commit_file(rel_path: str, content: str, msg: str) -> str:
-                full = repo / rel_path
-                full.parent.mkdir(parents=True, exist_ok=True)
-                full.write_text(content, encoding="utf-8")
-                git("add", rel_path)
-                git("commit", "-m", msg)
-                return git("rev-parse", "HEAD")
+            self._git_in_repo(repo, "checkout", "-b", "feat/layer-1", m1)
+            a1 = self._commit_in_repo(
+                repo, "cmd/ui/src/btn.ts", "export const v = 1;\n", "feat(ui): add button"
+            )
+            self._git_in_repo(repo, "update-ref", "refs/remotes/origin/feat/layer-1", a1)
 
-            git("init", "-b", "main")
-            git("config", "user.email", "test@example.com")
-            git("config", "user.name", "Test User")
+            self._git_in_repo(repo, "checkout", "-b", "feat/layer-2", a1)
+            b1 = self._commit_in_repo(
+                repo, "pkg/api/svc.go", "package api\n", "feat(api): add service"
+            )
 
-            # Base commit M1 on main
-            m1 = commit_file("README.md", "# XMC\n", "chore: initial commit")
-            git("update-ref", "refs/remotes/origin/main", m1)
-
-            # Layer 1 (UI change): feat/layer-1 -> A1
-            git("checkout", "-b", "feat/layer-1", m1)
-            a1 = commit_file("cmd/ui/src/btn.ts", "export const v = 1;\n", "feat(ui): add button")
-            git("update-ref", "refs/remotes/origin/feat/layer-1", a1)
-
-            # Layer 2 (Backend change): feat/layer-2 -> B1 (stacked on A1)
-            git("checkout", "-b", "feat/layer-2", a1)
-            b1 = commit_file("pkg/api/svc.go", "package api\n", "feat(api): add service")
-
-            # Advance origin/main with an unrelated backend change M2
-            git("checkout", "main")
-            m2 = commit_file("pkg/core/other.go", "package core\n", "feat(core): unrelated main")
-            git("update-ref", "refs/remotes/origin/main", m2)
+            self._git_in_repo(repo, "checkout", "main")
+            m2 = self._commit_in_repo(
+                repo, "pkg/core/other.go", "package core\n", "feat(core): unrelated main"
+            )
+            self._git_in_repo(repo, "update-ref", "refs/remotes/origin/main", m2)
 
             old_cwd = os.getcwd()
             os.chdir(repo)
             try:
-                # Shenanigan 1: Synthetic merge commit (refs/pull/<num>/merge) vs PR_HEAD_SHA
-                git("checkout", "-B", "pr-merge-sim", b1)
-                git("merge", "--no-ff", "-m", "Merge b1 into main", m2)
-                files_pr_head = get_git_modified_files(
-                    base_ref=a1,
-                    head_ref=b1,
-                    base_branch="feat/layer-1",
-                )
-                self.assertEqual(files_pr_head, ["pkg/api/svc.go"])
-                scope_s1 = resolve_test_scope(files_pr_head, use_rdeps=False)
-                self.assertTrue(scope_s1["run_backend"])
-                self.assertFalse(scope_s1["run_ui"])
-
-                # Shenanigan 2a: gh stack sync / rebase onto M2 where webhook PR_BASE_SHA is stale (A1)
-                git("checkout", "-B", "feat/layer-1", m2)
-                a1_rebased = commit_file(
-                    "cmd/ui/src/btn.ts", "export const v = 1;\n", "feat(ui): add button"
-                )
-                git("checkout", "-B", "feat/layer-2", a1_rebased)
-                b1_rebased = commit_file(
-                    "pkg/api/svc.go", "package api\n", "feat(api): add service"
-                )
-                git("update-ref", "refs/remotes/origin/feat/layer-1", a1_rebased)
-                files_s2a = get_git_modified_files(
-                    base_ref=a1,
-                    head_ref=b1_rebased,
-                    base_branch="feat/layer-1",
-                )
-                self.assertEqual(files_s2a, ["pkg/api/svc.go"])
-
-                # Shenanigan 2b (Comment #4132468885): Parent branch amended with a renamed title
-                # BEFORE child branch (still at B1 on A1) is rebased.
-                # mb_base (A1) is preserved and chosen over mb_branch (M1)!
-                git("checkout", "-B", "feat/layer-1-amended", m1)
-                a1_renamed = commit_file(
-                    "cmd/ui/src/btn.ts",
-                    "export const v = 2;\n",
-                    "feat(ui): completely different parent title",
-                )
-                git("update-ref", "refs/remotes/origin/feat/layer-1", a1_renamed)
-                files_s2b = get_git_modified_files(
-                    base_ref=a1,
-                    head_ref=b1,
-                    base_branch="feat/layer-1",
-                )
-                self.assertEqual(files_s2b, ["pkg/api/svc.go"])
-
-                # Shenanigan 3: Non-atomic gh stack submit / parent amended before origin/feat/layer-1 updates
-                git("update-ref", "refs/remotes/origin/feat/layer-1", a1)
-                files_s3 = get_git_modified_files(
-                    base_ref=a1,
-                    head_ref=b1_rebased,
-                    base_branch="feat/layer-1",
-                )
-                self.assertEqual(files_s3, ["pkg/api/svc.go"])
-                scope_s3 = resolve_test_scope(files_s3, use_rdeps=False)
-                self.assertTrue(scope_s3["run_backend"])
-                self.assertFalse(scope_s3["run_ui"])
-
-                # Shenanigan 4a: 2-commit parent PR (A1 -> A2_ui) squash-merged into main as a single
-                # commit M3_squash, and child PR (M1 -> A1 -> A2_ui -> B_multi) retargeted to main
-                # before child rebase! Cumulative prefix patch-id correlates M1..A2_ui with M3_squash.
-                git("checkout", "-B", "feat/layer-1-multi", a1)
-                a2_ui = commit_file(
-                    "cmd/ui/src/icon.ts", "export const icon = 'x';\n", "feat(ui): add icon"
-                )
-                git("checkout", "-B", "feat/layer-2-multi", a2_ui)
-                b_multi = commit_file("pkg/api/svc.go", "package api\n", "feat(api): add service")
-
-                git("checkout", "main")
-                (repo / "cmd/ui/src").mkdir(parents=True, exist_ok=True)
-                (repo / "cmd/ui/src/btn.ts").write_text("export const v = 1;\n", encoding="utf-8")
-                (repo / "cmd/ui/src/icon.ts").write_text(
-                    "export const icon = 'x';\n", encoding="utf-8"
-                )
-                git("add", "cmd/ui/src/btn.ts", "cmd/ui/src/icon.ts")
-                git("commit", "-m", "feat(ui): add button and icon (#990)")
-                m3_squash = git("rev-parse", "HEAD")
-                git("update-ref", "refs/remotes/origin/main", m3_squash)
-
-                files_s4a = get_git_modified_files(
-                    base_ref=m3_squash,
-                    head_ref=b_multi,
-                    base_branch="main",
-                )
-                self.assertEqual(files_s4a, ["pkg/api/svc.go"])
-
-                # Shenanigan 4b (Comment #4132468872): Standard multi-commit PR targeting main where
-                # commit 1 happens to have the exact same subject as M2 on main ("feat(core): unrelated main")
-                # MUST NOT drop commit 1's files because patch-id differs and allow_subject_fallback=False!
-                git("checkout", "-B", "feat/standard-pr", m1)
-                c1_colliding = commit_file(
-                    "cmd/ui/src/colliding.ts",
-                    "export const c = 1;\n",
-                    "feat(core): unrelated main",
-                )
-                c2_standard = commit_file(
-                    "pkg/api/standard.go", "package api\n", "feat(api): standard endpoint"
-                )
-                files_s4b = get_git_modified_files(
-                    base_ref=m3_squash,
-                    head_ref=c2_standard,
-                    base_branch="main",
-                )
-                self.assertEqual(
-                    sorted(files_s4b),
-                    ["cmd/ui/src/colliding.ts", "pkg/api/standard.go"],
-                )
-                self.assertNotEqual(c1_colliding, c2_standard)
-
-                # Shenanigan 5: Commit moved/rewound from parent layer down into child layer
-                git("checkout", "-B", "feat/layer-1-ext", a1)
-                a2 = commit_file(
-                    "pkg/moved/moved.go", "package moved\n", "feat(moved): move to layer 2"
-                )
-                git("checkout", "-B", "feat/layer-2-ext", a2)
-                b_ext = commit_file("pkg/api/svc.go", "package api\n", "feat(api): add service")
-                git("update-ref", "refs/remotes/origin/feat/layer-1", a1)
-                files_s5 = get_git_modified_files(
-                    base_ref=a2,
-                    head_ref=b_ext,
-                    base_branch="feat/layer-1",
-                )
-                self.assertEqual(sorted(files_s5), ["pkg/api/svc.go", "pkg/moved/moved.go"])
+                self._verify_rebase_shenanigans(repo, m1, m2, a1, b1)
+                self._verify_squash_and_move_shenanigans(repo, m1, a1)
             finally:
                 os.chdir(old_cwd)
 
@@ -865,6 +871,70 @@ class TestResolveTestScope(unittest.TestCase):
         self.assertTrue(unit_wf["has_core_infra"])
         self.assertTrue(unit_wf["has_ui"])
         self.assertTrue(unit_wf["has_backend"])
+
+    def test_non_core_workflows_skip_backend_full_suite_fallback(self):
+        for wf_path in (
+            ".github/workflows/nightly-examples-e2e.yml",
+            ".github/workflows/e2e-tests.yml",
+            ".github/workflows/lint.yml",
+            ".github/workflows/custom.yaml",
+        ):
+            with self.subTest(wf_path=wf_path):
+                scope = resolve_test_scope([wf_path], use_rdeps=True)
+                self.assertEqual(
+                    (
+                        scope["run_backend"],
+                        scope["run_ui"],
+                        scope["backend_mode"],
+                        scope["bazel_targets"],
+                        scope["run_helm"],
+                        scope["run_proto_breaking"],
+                    ),
+                    (False, False, "none", "", False, False),
+                )
+
+    @patch("tools.benchmark.resolve_test_scope.subprocess.run")
+    def test_non_core_workflow_with_backend_package_uses_rdeps_not_all(self, mock_run):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            (base / "BUILD.bazel").touch()
+            pkg_auth = base / "pkg" / "auth"
+            pkg_auth.mkdir(parents=True)
+            (pkg_auth / "BUILD.bazel").touch()
+
+            mock_run.return_value = unittest.mock.Mock(
+                returncode=0,
+                stdout="//pkg/auth:auth_test\n",
+            )
+            stderr = io.StringIO()
+            with redirect_stderr(stderr):
+                scope = resolve_test_scope(
+                    [".github/workflows/nightly-examples-e2e.yml", "pkg/auth/handlers.go"],
+                    use_rdeps=True,
+                    cwd=base,
+                )
+            self.assertEqual(scope["backend_mode"], "rdeps")
+            self.assertEqual(scope["bazel_targets"], "//pkg/auth:auth_test")
+            self.assertEqual(stderr.getvalue(), "")
+            query_str = mock_run.call_args[0][0][-1]
+            self.assertIn("//pkg/auth:all", query_str)
+            self.assertNotIn("//:all", query_str)
+
+    def test_core_workflow_and_backend_action_still_trigger_full_backend_suite(self):
+        for path in (
+            ".github/workflows/unit-tests.yml",
+            ".github/actions/run-backend-tests/action.yml",
+            ".github/actions/run-backend-tests/extra.yml",
+        ):
+            with self.subTest(path=path):
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    base = Path(tmpdir)
+                    (base / "BUILD.bazel").touch()
+                    stderr = io.StringIO()
+                    with redirect_stderr(stderr):
+                        scope = resolve_test_scope([path], use_rdeps=True, cwd=base)
+                    self.assertTrue(scope["run_backend"])
+                    self.assertEqual(scope["backend_mode"], "all")
 
     def test_classify_backend_ci_entrypoint_as_core_infra(self):
         """Verifies the backend CI entrypoint and its shared modules trigger full-suite runs."""
@@ -1038,7 +1108,11 @@ class TestHelmSuiteScope(unittest.TestCase):
         for path in (
             "deploy/helm/values.yaml",
             "deploy/helm/templates/reconciler/deployment.yaml",
+            "deploy/profiles/stable-2026b/components/hpo/templates/serviceaccount.yaml",
+            "deploy/profiles/stable-2026b/components/hpo/values.yaml",
+            "deploy/ctk_v2/kueue-values.yaml",
             "deploy/ctk_v2/xmanager-cloud.yaml",
+            "deploy/ctk_v2/xmc-deployment-template.yaml",
             "test/helm/session_ttl_test.py",
             ".github/workflows/unit-tests.yml",
             ".github/actions/run-chart-tests/action.yml",
@@ -1047,6 +1121,7 @@ class TestHelmSuiteScope(unittest.TestCase):
             self.assertTrue(touches_helm_suite(["README.md", path]), path)
         for path in (
             "deploy/helmfile.yaml",
+            "deploy/profiles/stable-2026b/components/ess/values.yaml",
             "deploy/ctk_v2/verify_xmc.py",
             ".github/actions/run-ui-tests/action.yml",
             "cmd/ui/src/app/app.component.ts",
@@ -1225,6 +1300,7 @@ class TestLocalScope(unittest.TestCase):
                 "bazel_targets": "",
                 "reason": "no files changed since the merge base with origin/feature",
                 "run_helm": False,
+                "run_proto_breaking": False,
                 "changed_files": [],
             },
         )
@@ -1317,6 +1393,145 @@ class TestCiScope(unittest.TestCase):
             ["pkg/auth/auth.go"], cwd=None, repository_cache="/cache/bazel-repo"
         )
         self.assertEqual(scope["backend_mode"], "rdeps")
+
+    @patch("tools.benchmark.resolve_test_scope.get_git_modified_files")
+    def test_git_discovery_failure_falls_back_to_full_suite_with_proto_breaking(
+        self, mock_get_files
+    ):
+        for exc in (
+            subprocess.CalledProcessError(128, ["git", "status"]),
+            ValueError("unexpected git output"),
+        ):
+            with self.subTest(exc=type(exc).__name__):
+                mock_get_files.side_effect = exc
+                args = build_parser().parse_args(["--no-rdeps"])
+                stderr = io.StringIO()
+                with redirect_stderr(stderr):
+                    scope = resolve_ci_scope(
+                        args, {"GITHUB_EVENT_NAME": "pull_request", "GITHUB_SHA": "s"}
+                    )
+                self.assertIn("git changed-files discovery failed", stderr.getvalue())
+                self.assertEqual(
+                    (
+                        scope["run_backend"],
+                        scope["run_ui"],
+                        scope["run_helm"],
+                        scope["run_proto_breaking"],
+                        scope["backend_mode"],
+                    ),
+                    (True, True, True, True, "all"),
+                )
+
+
+class TestProtoBreakingScope(unittest.TestCase):
+    def test_touches_proto_breaking_matches_api_and_core_infra_only(self):
+        for path in (
+            "api/v1/experiment.proto",
+            "api/components/v1alpha1/study.proto",
+            "api/BUILD.bazel",
+            "api/buf.yaml",
+            "MODULE.bazel",
+            "go.mod",
+            ".github/actions/run-backend-tests/action.yml",
+            "tools/benchmark/resolve_test_scope.py",
+        ):
+            self.assertTrue(touches_proto_breaking(["README.md", path]), path)
+        for path in (
+            "pkg/auth/oauth2/handlers.go",
+            "services/billing/v1/billing.go",
+            "apis/v1/other.proto",
+            "api_docs/overview.md",
+            "cmd/ui/src/app/app.component.ts",
+            "deploy/helm/values.yaml",
+            "README.md",
+        ):
+            self.assertFalse(touches_proto_breaking([path]), path)
+
+    @patch("tools.benchmark.resolve_test_scope.discover_bazel_rdeps_targets")
+    def test_api_proto_and_build_changes_enable_proto_breaking(self, mock_rdeps):
+        mock_rdeps.return_value = ["//api:protos_breaking_test"]
+        for event_name in ("pull_request", "merge_group"):
+            for path in ("api/v1/experiment.proto", "api/BUILD.bazel"):
+                with self.subTest(event_name=event_name, path=path):
+                    no_rdeps = resolve_test_scope([path], event_name=event_name, use_rdeps=False)
+                    self.assertTrue(no_rdeps["run_backend"])
+                    self.assertTrue(no_rdeps["run_proto_breaking"])
+
+                    rdeps = resolve_test_scope([path], event_name=event_name, use_rdeps=True)
+                    self.assertTrue(rdeps["run_backend"])
+                    self.assertTrue(rdeps["run_proto_breaking"])
+
+    @patch("tools.benchmark.resolve_test_scope.discover_bazel_rdeps_targets")
+    def test_non_api_scoped_changes_skip_proto_breaking(self, mock_rdeps):
+        mock_rdeps.return_value = ["//pkg/auth/oauth2:oauth2_test"]
+        for event_name in ("pull_request", "merge_group"):
+            with self.subTest(event_name=event_name):
+                backend_no_rdeps = resolve_test_scope(
+                    ["pkg/auth/oauth2/handlers.go"], event_name=event_name, use_rdeps=False
+                )
+                self.assertEqual(
+                    (backend_no_rdeps["run_backend"], backend_no_rdeps["run_proto_breaking"]),
+                    (True, False),
+                )
+
+                backend_rdeps = resolve_test_scope(
+                    ["pkg/auth/oauth2/handlers.go"], event_name=event_name, use_rdeps=True
+                )
+                self.assertEqual(
+                    (backend_rdeps["run_backend"], backend_rdeps["run_proto_breaking"]),
+                    (True, False),
+                )
+
+                ui_only = resolve_test_scope(
+                    ["cmd/ui/src/app/app.component.ts"], event_name=event_name, use_rdeps=False
+                )
+                self.assertEqual(
+                    (ui_only["run_backend"], ui_only["run_proto_breaking"]),
+                    (False, False),
+                )
+
+                doc_only = resolve_test_scope(
+                    ["docs/ci_runner_infrastructure.md"], event_name=event_name, use_rdeps=False
+                )
+                self.assertEqual(
+                    (doc_only["run_backend"], doc_only["run_proto_breaking"]),
+                    (False, False),
+                )
+
+    def test_api_markdown_keeps_run_backend_false(self):
+        scope = resolve_test_scope(["api/README.md"], event_name="pull_request", use_rdeps=False)
+        self.assertEqual((scope["run_backend"], scope["run_proto_breaking"]), (False, True))
+
+    def test_core_infra_changes_enable_proto_breaking(self):
+        for path in (
+            "MODULE.bazel",
+            "BUILD.bazel",
+            ".github/actions/run-backend-tests/action.yml",
+            "tools/benchmark/resolve_test_scope.py",
+        ):
+            with self.subTest(path=path):
+                scope = resolve_test_scope([path], event_name="merge_group", use_rdeps=False)
+                self.assertEqual(
+                    (scope["run_backend"], scope["run_proto_breaking"]),
+                    (True, True),
+                )
+
+    def test_unscoped_and_empty_fallback_events_enable_proto_breaking(self):
+        cases = [
+            (["pkg/auth/auth.go"], "push", "refs/heads/main"),
+            (["pkg/auth/auth.go"], "workflow_dispatch", "refs/heads/main"),
+            (["pkg/auth/auth.go"], "workflow_dispatch", "refs/heads/feat/branch"),
+            (["pkg/auth/auth.go"], "schedule", "refs/heads/main"),
+            ([], "pull_request", ""),
+            (["   "], "merge_group", "refs/heads/gh-readonly-queue/main/pr-1-abc"),
+        ]
+        for files, event_name, ref in cases:
+            with self.subTest(files=files, event_name=event_name, ref=ref):
+                scope = resolve_test_scope(files, event_name=event_name, ref=ref, use_rdeps=False)
+                self.assertEqual(
+                    (scope["run_backend"], scope["run_proto_breaking"], scope["backend_mode"]),
+                    (True, True, "all"),
+                )
 
 
 if __name__ == "__main__":

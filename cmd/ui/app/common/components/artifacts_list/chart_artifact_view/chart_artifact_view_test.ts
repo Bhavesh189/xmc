@@ -11,12 +11,13 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-
 import { TestbedHarnessEnvironment } from '@angular/cdk/testing/testbed';
 import { Component, signal } from '@angular/core';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { NoopAnimationsModule } from '@angular/platform-browser/animations';
+import { provideRouter } from '@angular/router';
 import { of, throwError } from 'rxjs';
+import type { MockedObject } from 'vitest';
 
 import {
   ChartArtifactPayload,
@@ -104,7 +105,7 @@ describe('ChartArtifactView', () => {
   let fixture: ComponentFixture<TestHostComponent>;
   let host: TestHostComponent;
   let harness: ChartArtifactViewHarness;
-  let dashboardServiceSpy: jasmine.SpyObj<DashboardService>;
+  let dashboardServiceSpy: Pick<MockedObject<DashboardService>, 'getChartData'>;
 
   async function setUp(): Promise<void> {
     fixture = TestBed.createComponent(TestHostComponent);
@@ -114,12 +115,14 @@ describe('ChartArtifactView', () => {
   }
 
   beforeEach(async () => {
-    dashboardServiceSpy = jasmine.createSpyObj('DashboardService', ['getChartData']);
-    dashboardServiceSpy.getChartData.and.returnValue(of(MOCK_CHART_DATA));
+    dashboardServiceSpy = {
+      getChartData: vi.fn().mockName('DashboardService.getChartData'),
+    };
+    dashboardServiceSpy.getChartData.mockReturnValue(of(MOCK_CHART_DATA));
 
     await TestBed.configureTestingModule({
       imports: [TestHostComponent, NoopAnimationsModule],
-      providers: [{ provide: DashboardService, useValue: dashboardServiceSpy }],
+      providers: [provideRouter([]), { provide: DashboardService, useValue: dashboardServiceSpy }],
     }).compileComponents();
   });
 
@@ -153,7 +156,7 @@ describe('ChartArtifactView', () => {
         status: 'PROVISIONING',
       }),
     );
-    dashboardServiceSpy.getChartData.calls.reset();
+    dashboardServiceSpy.getChartData.mockClear();
     fixture.detectChanges();
 
     expect(await harness.getNotice()).toContain('still being provisioned');
@@ -217,7 +220,7 @@ describe('ChartArtifactView', () => {
         chart: { name: 'experiments/9001/workUnits/1/charts/empty', xid: 9001, wid: 1, plots: [] },
       }),
     );
-    dashboardServiceSpy.getChartData.calls.reset();
+    dashboardServiceSpy.getChartData.mockClear();
     fixture.detectChanges();
 
     // Nothing would display the response, so the round trip -- and a data engine query per
@@ -237,7 +240,7 @@ describe('ChartArtifactView', () => {
   // against the fallback would pass whether or not the error is ever read. The banner is only
   // reached once loading has finished, so finding it also covers the loading flag clearing.
   it('reports a failed data fetch in an error banner', async () => {
-    dashboardServiceSpy.getChartData.and.returnValue(
+    dashboardServiceSpy.getChartData.mockReturnValue(
       throwError(() => new Error('chart data service is unavailable')),
     );
     await setUp();
@@ -248,7 +251,7 @@ describe('ChartArtifactView', () => {
   });
 
   it('falls back to a generic message when the failure carries none', async () => {
-    dashboardServiceSpy.getChartData.and.returnValue(throwError(() => new Error()));
+    dashboardServiceSpy.getChartData.mockReturnValue(throwError(() => new Error()));
     await setUp();
 
     const banner = await harness.getErrorBanner();
@@ -256,11 +259,11 @@ describe('ChartArtifactView', () => {
   });
 
   it('re-fetches and clears the banner when the retry is taken', async () => {
-    dashboardServiceSpy.getChartData.and.returnValue(throwError(() => new Error('unavailable')));
+    dashboardServiceSpy.getChartData.mockReturnValue(throwError(() => new Error('unavailable')));
     await setUp();
     const banner = await harness.getErrorBanner();
 
-    dashboardServiceSpy.getChartData.and.returnValue(of(MOCK_CHART_DATA));
+    dashboardServiceSpy.getChartData.mockReturnValue(of(MOCK_CHART_DATA));
     await banner!.clickRetry();
 
     expect(dashboardServiceSpy.getChartData).toHaveBeenCalledTimes(2);
@@ -280,9 +283,54 @@ describe('ChartArtifactView', () => {
 
   it('recognises summary boxes by proto JSON name and by enum tag', () => {
     // The numeric tag is what a serializer that did not apply the proto JSON mapping emits.
-    expect(isSummaryBoxPlot({ plotId: 'a', type: PlotType.SUMMARY_BOX })).toBeTrue();
-    expect(isSummaryBoxPlot({ plotId: 'b', type: 1 })).toBeTrue();
-    expect(isSummaryBoxPlot({ plotId: 'c', type: PlotType.SCATTER })).toBeFalse();
-    expect(isSummaryBoxPlot({ plotId: 'd' })).toBeFalse();
+    expect(isSummaryBoxPlot({ plotId: 'a', type: PlotType.SUMMARY_BOX })).toBe(true);
+    expect(isSummaryBoxPlot({ plotId: 'b', type: 1 })).toBe(true);
+    expect(isSummaryBoxPlot({ plotId: 'c', type: PlotType.SCATTER })).toBe(false);
+    expect(isSummaryBoxPlot({ plotId: 'd' })).toBe(false);
+  });
+
+  it('skips GetChartData and links to Work Units for PARALLEL_COORDINATES (string & tag 5)', async () => {
+    await setUp();
+    dashboardServiceSpy.getChartData.mockClear();
+    const setPc = (
+      type: PlotType,
+      status: ChartArtifactPayload['status'],
+      extra: { parent?: string; errorMessage?: string; chartName: string },
+    ) => {
+      host.artifact.set({
+        type: PayloadType.CHART,
+        artifact: { name: 'artifacts/55', parent: extra.parent },
+        payload: {
+          title: 'Parallel Coordinates',
+          status,
+          errorMessage: extra.errorMessage,
+          chart: { name: extra.chartName, plots: [{ plotId: 'pc', type }] },
+        },
+      });
+      fixture.detectChanges();
+    };
+
+    setPc(PlotType.PARALLEL_COORDINATES, 'SUCCESS', {
+      parent: 'experiments/7001/workUnits/2',
+      chartName: 'experiments/7001/charts/study-7001-parallel-coordinates',
+    });
+    expect(dashboardServiceSpy.getChartData).not.toHaveBeenCalled();
+    expect(await harness.getPlotCardCount()).toBe(0);
+    expect(await harness.hasRefreshButton()).toBe(false);
+    expect(await harness.getNotice()).toContain('Work Units tab');
+    expect(await harness.getViewInWorkUnitsHref()).toBe('/experiments/7001?tab=work-units');
+
+    setPc(5, 'FAILED', {
+      errorMessage: 'metrics store unavailable',
+      chartName: 'experiments/7002/charts/study-7002-parallel-coordinates',
+    });
+    expect(await harness.getNotice()).toContain('metrics store unavailable');
+    expect(await harness.getViewInWorkUnitsHref()).toBe('/experiments/7002?tab=work-units');
+
+    setPc(5, 1 as unknown as ChartArtifactPayload['status'], {
+      chartName: 'experiments/7002/charts/study-7002-parallel-coordinates',
+    });
+    expect(await harness.getNotice()).toContain('still being provisioned');
+    expect(dashboardServiceSpy.getChartData).not.toHaveBeenCalled();
   });
 });

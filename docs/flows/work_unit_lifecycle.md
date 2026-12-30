@@ -81,6 +81,12 @@ and combined with the work unit's own priority to resolve the Kueue `WorkloadPri
 (see [Execution Model §6](../architecture/execution_model.md#6-scheduling-and-priority)).
 Priority is therefore captured when the task is enqueued, not when the JobSet is built.
 
+`CreateWorkUnit` returns `FAILED_PRECONDITION` for a `STUDY` experiment. Its work units are trials,
+created only by the study controller, so the trial count always equals the number of stored work
+units (see [STUDY Experiments](../../cmd/experiment_state_server/README.md#study-experiments)). The
+check is the first read in step 4's transaction, before a work unit ID is assigned, so nothing is
+written.
+
 ### What the Actuator builds
 
 Step 10 is where a protobuf `WorkUnit` becomes a Kubernetes object. `cmd/actuator/k8s_client`
@@ -110,6 +116,49 @@ The response returns after step 8, typically in milliseconds and before any pod 
 what makes launching an experiment with hundreds of work units practical, and it is why
 `CreateWorkUnit` succeeding does not mean the work started — only that the intent is durably
 recorded and queued.
+
+### Batch create for studies
+
+The study controller creates the trials of a `STUDY` experiment with `BatchCreateWorkUnits`, which
+writes up to 500 work units in one transaction and returns them synchronously instead of an
+`Operation` (contract and errors in
+[STUDY Experiments](../../cmd/experiment_state_server/README.md#creating-trials-batchcreateworkunits)).
+
+```mermaid
+sequenceDiagram
+    participant SC as Study Controller
+    participant ESS as ESS (Exp State Server)
+    participant DB as Spanner/Postgres (Storage)
+    participant Redis
+    participant Actuator
+
+    SC->>ESS: 1. BatchCreateWorkUnits(parent, N requests)
+    ESS->>DB: 2. Read hpo component (studyControllerServiceAccount)
+    ESS->>DB: 3. FetchExperiment (STUDY, study_config, priority)
+    ESS->>ESS: 4. Validate parameters and trial_id, and assemble each work unit
+    ESS->>DB: 5. One transaction: re-check caller, next WID, insert N work units, update experiment once
+    ESS->>DB: 6. AddWorkUnitOperation per work unit
+    ESS->>Redis: 7. Pipelined XADD of N signed payloads
+    ESS-->>SC: 8. N WorkUnits in request order
+    Redis-->>Actuator: 9. HandleWorkUnitTask per work unit (Async)
+```
+
+Step 2 runs right after authentication and the parent name check, before the experiment is read
+or the payload is validated, so callers other than the study controller get `PERMISSION_DENIED`
+and learn nothing else. Unlike step 6 of `CreateWorkUnit`, the experiment priority comes from the
+read in step 3, and the experiment is not read again. Step 5 revalidates on the locked/serializable
+`Experiments` row that `launch_state == LAUNCHING` (`FAILED_PRECONDITION`) and that
+`total_trials + len(requests) <= max_trial_budget` and
+`active_trials + len(requests) <= max_parallel_trials` (`RESOURCE_EXHAUSTED`), assigns the IDs
+`next .. next+N-1` from a single next-ID read, and inserts the work units subject to the
+`WorkUnitsByExperimentAndTrialId` unique index (`ALREADY_EXISTS` on duplicate `(experiment, trial_id)`
+retries or stale concurrent holders). If step 6 or 7 fails for some work units, they get a `FATAL`
+status message, written for all of them in one transaction (and any recorded operation from step 6 is
+marked `Done` with `INTERNAL`), and the RPC returns `INTERNAL` naming them; the remaining work units
+are still scheduled. This cleanup runs even if the caller cancels the RPC. Because the trials are
+already persisted and `(experiment, trial_id)` uniqueness is enforced at the database layer,
+re-submitting the same trial IDs fails atomically with `ALREADY_EXISTS` without duplicating trials
+or inflating counts.
 
 ---
 
@@ -141,19 +190,26 @@ sequenceDiagram
     Actuator->>Spanner: 12. UpdateOperation(Done=true)
 ```
 
-Stopping is implemented as JobSet **deletion**, not suspension. The work unit enters `STOPPING`
-immediately (step 7) so the UI reflects the user's intent without waiting for the cluster, and
-reaches `STOPPED` once the Reconciler observes the deletion. (If the work unit is currently in
-`SCHEDULING_PAUSED`, step 7 transitions it directly to `STOPPED`, because its task is buffered in
-Spanner and no JobSet exists in the cluster to emit a deletion watch event.)
+Stopping is implemented as JobSet **deletion**, not suspension. Work units already in `COMPLETED` or
+`STOPPED` (or with no current execution) are skipped before steps 5–7: `StopWorkUnit` (and
+`BatchStopWorkUnits` when no matched work unit is stoppable) returns an unnamed `Operation` with
+`done = true` without persisting a `STOP` operation or enqueuing a `Delete` task. `FAILED` and
+`STOPPING` work units are still enqueued for deletion so live Kueue-admitted JobSets from startup
+failures (such as `ImagePullBackOff`) are cleaned up and lost or out-of-order `Delete` tasks can be
+retried (`ShouldUpdateWorkUnitExecutionState` preserves `FAILED` in Spanner). Otherwise, the work
+unit enters `STOPPING` immediately (step 7) so the UI reflects the user's intent without waiting for
+the cluster, and reaches `STOPPED` once the Reconciler observes the deletion. (If the work unit is
+currently in `SCHEDULING_PAUSED`, step 7 transitions it directly to `STOPPED`, because its task is
+buffered in Spanner and no JobSet exists in the cluster to emit a deletion watch event.)
 
 The XMC finalizer (`jobset.xmanager.cloud/finalizer`) is what makes that observation reliable: the
 JobSet cannot vanish before the Reconciler has recorded its terminal state and removed the
 finalizer. See [Reconciliation §2](reconciliation.md#2-jobset-reconciler).
 
-`BatchStopWorkUnits` runs the same flow per work unit, enqueuing one task each. Because the RPC
-returns after enqueuing rather than after deletion, stopping a large experiment is a fast call
-followed by gradual convergence.
+`BatchStopWorkUnits` filters out `COMPLETED` and `STOPPED` work units and runs the same flow per
+remaining work unit, enqueuing one task each (or returning an unnamed `done = true` `Operation` if
+none remain). Because the RPC returns after enqueuing rather than after deletion, stopping a large
+experiment is a fast call followed by gradual convergence.
 
 ---
 
@@ -198,7 +254,9 @@ succeeded.
 This is the *only* mechanism in XMC that re-runs work, and it is reachable only by explicit user
 action — which is exactly the property the contract requires.
 
-`BatchRestartWorkUnits` applies the same flow across many work units.
+`BatchRestartWorkUnits` applies the same flow across many work units. Both `RestartWorkUnit` and
+`BatchRestartWorkUnits` reject `STUDY` experiments with `FAILED_PRECONDITION` (early in the handler
+and inside the restart transaction), so manual restarts apply only to `STANDARD` work units.
 
 ---
 
@@ -327,9 +385,13 @@ sequenceDiagram
 
 | Failure | Effect | Recovery |
 | :--- | :--- | :--- |
-| ESS crashes after committing but before enqueuing | Operation exists with no task; work unit stays in its pre-actuation state. | Client retries the RPC; the idempotency key prevents duplicate cluster mutations if a task did land. |
+| ESS crashes after committing but before enqueuing | Operation exists with no task; work unit stays in its pre-actuation state (`INITIALIZING` for create, which is counted as active, not terminal). | For `CreateWorkUnit` / `BatchCreateWorkUnits`, the work unit is already committed, so retrying create would create a different work unit (or fail with `AlreadyExists` if an explicit ID was given). The payload `idempotency_key` is unique per enqueue and nothing reads it, so it does not prevent duplicate cluster mutations; duplicate `JobSet` creation is instead guarded by Kubernetes `AlreadyExists` plus an execution-ID check (`verifyDuplicateJobSet`). `STANDARD` work units can be restarted; `STUDY` trials remain active in `INITIALIZING` until recovered. For restart and stop, the client retries the RPC. |
+| ESS fails to enqueue the task (definite pre-enqueue failure or ambiguous Redis write error) | ESS closes any recorded operation as done with the error (`INTERNAL` when the error carries no gRPC status) and the RPC fails. For `CreateWorkUnit` (`STANDARD`) and `BatchCreateWorkUnits` (`STUDY`), a definite failure before any Redis write (missing operation, experiment fetch failure, no Redis client, signing/token/marshal error wrapping `task_queue.ErrNotEnqueued`) transitions the execution to `FAILED` (setting `complete_time`, updating experiment `child_state_counts`, and freeing `STUDY` parallel slots) and records a `FATAL` status message (`STANDARD` suggests restarting; `STUDY` does not). An ambiguous Redis write error records the `FATAL` status message and leaves the execution in `INITIALIZING` (counted as active, not terminal) because the task may have landed in Redis. Restart records a `FATAL` status message; stop records an `ERROR` one. `UpdateWorkUnit` has no operation and writes no status message; its metadata change stays committed. | For `CreateWorkUnit` (`STANDARD` experiments), the work unit is already committed, so restart the unscheduled work unit instead of retrying create. For `BatchCreateWorkUnits` (`STUDY` experiments), trials cannot be manually restarted (`RestartWorkUnit` / `BatchRestartWorkUnits` reject `STUDY` with `FAILED_PRECONDITION`): trials transitioned to `FAILED` on a definite scheduling failure are terminal and release their parallel slots for the study controller to report infeasible and continue scheduling remaining budget, whereas trials left in `INITIALIZING` after an ambiguous Redis write error remain counted as active (not terminal) and hold parallel slots until recovered. For restart and stop, the client retries the RPC. For `UpdateWorkUnit`, retrying with the same `priority` is a no-op and does not enqueue a task (`shouldEnqueueWorkUnitTask` only enqueues when `priority` changes); update `priority` to a different value (or change and restore it) to trigger cluster propagation. |
 | Actuator crashes mid-task | Message is unacknowledged in the Redis stream. | Reclaimed after the 5-minute abandoned-message timeout and redelivered to another consumer. |
 | Task fails repeatedly | Retried up to 5 times with a 2-minute processing timeout each. | After exhaustion, moved to `xmc-dlq-stream` for operator inspection. |
+| Task message has no `data` field | Cannot be handled, now or on a retry. | Moved to `xmc-dlq-stream` at once with reason `missing_data`, and acknowledged. |
+| Actuator shuts down while a task runs | The handler's context is cancelled, so the task may fail only because of the shutdown. | A failure seen during shutdown is treated as retryable: re-added to the stream unless its retries are exhausted. A success is still acknowledged. Tasks of the batch not yet started stay pending and are reclaimed later. |
+| Redis loses the consumer group (`NOGROUP`) | Redis restarted without persistence, or was unreachable when the Actuator started. | The Actuator re-creates the stream and group (log: `Consumer group is missing; re-creating it`) and resumes; messages pending in the lost group are gone. |
 | Kubernetes rejects the JobSet | Actuator records the failure on the operation. | Surfaced to the user as a status message; requires a corrected resubmission. |
 | Kueue never admits the workload | Work unit sits in `SCHEDULING`. | The Workload reconciler surfaces the `Inadmissible` reason as a status message rather than leaving it silent. |
 | Pods fail to start | Work unit sits in `STARTING`. | The JobSet reconciler inspects the pods after a delay and reports image pull or scheduling errors. |

@@ -52,7 +52,7 @@ This document defines standards and policy rules for AI agents acting as **Code 
   - **Vertical Slices over Horizontal Layers**: Always decompose work into vertical end-to-end user flow slices (schema + backend + handler + tests) rather than horizontal architectural tiers (all models in PR 1, all handlers in PR 2).
   - **Dead Code & Reachability Invariant**:
     - **Production Caller Required**: Every intermediate or standalone PR merged to `main` MUST have an active production call site. Submitting uncalled helpers, orphaned utilities, or unused structs (even with 100% unit tests in a planned `gh-stack`) is prohibited because stacks can stall or change, leaving dead code in `main`.
-    - **Functional Thin Slices over Layer Splits**: Decompose oversized features by functional depth (e.g. Slice 1: minimal happy-path caller + basic helper; Slice 2: advanced options, caching, and error recovery) rather than by structural layer.
+    - **Functional Thin Slices over Layer Splits**: Decompose oversized features by functional depth using the skill's [Step Ladder](../skills/xmc_pr_split_verification/SKILL.md#pillar-2-dead-code--test-reachability-invariant).
     - **Standalone Entrypoint Exception**: Self-contained executable entrypoints (e.g. scaffolding a new CLI binary in `cmd/`, a new service binary, or a standalone script in `tools/`) are permitted without external callers because they are directly runnable on their own.
   - **Stacked PR Workflow (`gh-stack`)**: When splittable, format and manage the multi-branch chain using `gh-stack`; restack and sync per [Branch Sync & Restacking](#7-branch-sync--restacking).
   - **Exception Justification**: Monolithic PRs exceeding thresholds are permitted only for atomic automated migrations, large code deletions, or single-document design specs, and require explicit user confirmation.
@@ -65,6 +65,7 @@ This document defines standards and policy rules for AI agents acting as **Code 
   - **Disclosure Entry Format**: Record one bullet per assumption as `<assumption> — <why it was assumed> — <impact if wrong>`. The impact clause is mandatory: it tells the reviewer which assumptions are cheap to accept and which must be verified before merge.
   - **Verify Before Assuming**: Assumptions are a last resort, not a shortcut. If an assumption is cheaply checkable by reading the code, running a test, or asking the user, resolve it instead of listing it. Reserve the section for what genuinely could not be settled during the task.
   - **Halt on Load-Bearing Assumptions**: If proceeding under an unverified assumption would silently break a public API, protobuf schema, CLI flag, security boundary, or any core system contract, agents MUST NOT resolve it unilaterally—seek explicit user confirmation per **System Contract & API Changes** in [Core Engineering Standards](core_engineering.md#5-strict-testing-coverage--pr-granularity) before implementing.
+- **Screenshots for UI Changes**: A PR that changes production UI files MUST show the affected pages in a `## Screenshots` section, or state `None — <reason>` when nothing visible changes. Test-only PRs are exempt. CI enforces this with [`check_pr_screenshots.py`](../../tools/pr_review/check_pr_screenshots.py); see [XMC Create PR Skill](../skills/xmc_create_pr/SKILL.md#3-pull-request-creation--pr-body-population) (Step 6) for how to capture and host images.
 - **Mandatory PR Description Update Tool Policy**: When updating an existing PR description, ALWAYS use `tools/pr_review/update_pr_description.py` via the procedure detailed in [XMC Create PR Skill](../skills/xmc_create_pr/SKILL.md#4-pr-description-updates-via-helper-tool). Do NOT use `gh pr edit` or raw inline shell commands, as GraphQL classic projects deprecation breaks `gh pr edit`.
 - **Prohibition of Raw Log Dumps vs. Allowed Agent Artifacts**:
   - **Forbidden Raw Noise**: NEVER copy-paste un-formatted `git log` output, raw commit history, or indiscriminate wall-of-text commit listings into the PR description or PR comments.
@@ -80,6 +81,9 @@ This document defines standards and policy rules for AI agents acting as **Code 
   ## Key Changes
   - <Bulleted highlight of structural code adjustments>
   - <Targeted package, binary, or deployment modifications>
+
+  ## Screenshots
+  <Only when production UI files change; otherwise delete this section.>
 
   ## Assumptions
   - <Assumption made during development> — <why it was assumed> — <impact if wrong>
@@ -132,7 +136,7 @@ Whenever creating, modifying, or reviewing GitHub Actions workflow files under `
      ```yaml
      on:
        # zizmor: ignore[pull-request-target]
-       # Required to grant PR write permissions for auto-approving ABSENCE.md updates on fork PRs.
+       # Required to grant PR write permissions on fork PRs.
        pull_request_target:
      ```
 

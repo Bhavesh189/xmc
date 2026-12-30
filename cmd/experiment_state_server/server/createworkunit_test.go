@@ -20,8 +20,12 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
+	lropb "cloud.google.com/go/longrunning/autogen/longrunningpb"
 	"github.com/google/go-cmp/cmp"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/testing/protocmp"
@@ -31,13 +35,18 @@ import (
 	xidmsgpb "xmanager_cloud/api/protos/xid"
 	"xmanager_cloud/cmd/experiment_state_server/config"
 	"xmanager_cloud/internal/auth"
+	"xmanager_cloud/internal/experiment/experimenttest"
+	"xmanager_cloud/internal/featureflags"
 	"xmanager_cloud/internal/grpcerr"
+	"xmanager_cloud/internal/kubernetes/common/hibernaut"
+	"xmanager_cloud/internal/prototest"
 	"xmanager_cloud/internal/security/securitytest"
 	"xmanager_cloud/internal/storage"
 	tq "xmanager_cloud/internal/task_queue"
 	"xmanager_cloud/internal/task_queue_redis/redisclient"
 	"xmanager_cloud/internal/toollibs/execution_environments"
 	"xmanager_cloud/internal/validator"
+	"xmanager_cloud/internal/workunit"
 )
 
 func TestCreateWorkUnit_HappyPath(t *testing.T) {
@@ -458,38 +467,404 @@ func TestCreateWorkUnit_DependencyFailures(t *testing.T) {
 	}
 }
 
+// createdWorkUnitStorage returns storage holding experiment 123 and its created work unit 1, whose
+// creation operation is recorded.
+func createdWorkUnitStorage() *storage.MockStorage {
+	return &storage.MockStorage{
+		Experiment: &msgpb.Experiment{Name: "experiments/123", Status: &msgpb.ExperimentStatus{}},
+		WorkUnit: &msgpb.WorkUnit{
+			Name: validator.ConstructWorkUnitName(123, 1),
+			CurrentWorkUnitExecution: &msgpb.WorkUnitExecution{
+				Name:   validator.ConstructWorkUnitExecutionName(123, 1, 1),
+				Status: &msgpb.WorkUnitStatus{State: msgpb.WorkUnitStatus_INITIALIZING},
+			},
+		},
+		LROOp: &lropb.Operation{Name: validator.ConstructOperationName(123, 1, "00000001-0000-0000-0000-000000000000")},
+	}
+}
+
+// fatalSystemMessage returns the system message recorded on the execution of work unit wid in st.
+func fatalSystemMessage(st *storage.MockStorage, wid int64) *msgpb.StructuredMessage {
+	return st.UpdatedWorkUnitExecutions[wid].GetStatus().GetSystemMessage()
+}
+
+// wantUnschedulable is the FATAL system message of created work unit 1 that could not be
+// scheduled, without its creation time.
+var wantUnschedulable = &msgpb.StructuredMessage{
+	UserFacingText: standardUnschedulableText,
+	Severity:       msgpb.StructuredMessage_FATAL,
+	Source:         msgpb.StructuredMessage_XMANAGER_BACKEND,
+	Parent:         "experiments/123/workUnits/1",
+}
+
+func checkWorkUnitCompensation(t *testing.T, st *storage.MockStorage, wid int64, wantState msgpb.WorkUnitStatus_WorkUnitState, wantCompleteTime bool) {
+	t.Helper()
+	ignoreTime := protocmp.IgnoreFields(&msgpb.StructuredMessage{}, "create_time")
+	if diff := cmp.Diff(wantUnschedulable, fatalSystemMessage(st, wid), protocmp.Transform(), ignoreTime); diff != "" {
+		t.Errorf("recorded system message mismatch (-want +got):\n%s", diff)
+	}
+	exec := st.UpdatedWorkUnitExecutions[wid]
+	if got := exec.GetStatus().GetState(); got != wantState {
+		t.Errorf("updated execution state = %v, want %v", got, wantState)
+	}
+	if got := exec.GetCompleteTime() != nil; got != wantCompleteTime {
+		t.Errorf("updated execution complete_time set = %t, want %t", got, wantCompleteTime)
+	}
+}
+
 func TestCreateWorkUnit_TaskEnqueueFails(t *testing.T) {
 	ctx := context.Background()
 	cfg := &config.Config{DefaultExecutionEnvironment: "gke"}
-
-	goodWorkUnit := &msgpb.WorkUnit{
-		WorkUnitType: msgpb.WorkUnit_STANDARD,
-		Executable:   testExecutable,
-	}
 	goodReq := &msgpb.CreateWorkUnitRequest{
 		Parent:     "experiments/123",
 		WorkUnitId: 1,
-		WorkUnit:   goodWorkUnit,
+		WorkUnit:   &msgpb.WorkUnit{WorkUnitType: msgpb.WorkUnit_STANDARD, Executable: testExecutable},
 	}
-
 	xidClient := &mockXidClient{
 		checkUserAuthorizationResp: &xidmsgpb.CheckUserAuthorizationResponse{Authorized: proto.Bool(true)},
 	}
-	taskQueueClient := &tq.FakeClient{
-		EnqueueErr: fmt.Errorf("Task enqueue failed"),
-	}
+	ambiguousErr := errors.New("redis write failed")
+	definiteErr := fmt.Errorf("%w: token provider failed", tq.ErrNotEnqueued)
 
+	t.Run("ambiguous enqueue error records FATAL and keeps INITIALIZING", func(t *testing.T) {
+		st := createdWorkUnitStorage()
+		server := newTestServer(t, withConfig(cfg), withXidClient(xidClient), withStorage(st), withWorkUnitActuator(&tq.FakeClient{EnqueueErr: ambiguousErr}))
+
+		_, err := server.CreateWorkUnit(ctx, proto.Clone(goodReq).(*msgpb.CreateWorkUnitRequest))
+
+		if !errors.Is(err, grpcerr.ErrInternal) || !strings.Contains(err.Error(), "failed to enqueue work unit for scheduling") || !strings.Contains(err.Error(), ambiguousErr.Error()) {
+			t.Errorf("CreateWorkUnit() = %v, want Internal naming the enqueue error", err)
+		}
+		checkWorkUnitCompensation(t, st, 1, msgpb.WorkUnitStatus_INITIALIZING, false)
+		got := st.GotOperationUpdate
+		if got == nil || got.WID != 1 || !got.Operation.GetDone() || got.Operation.GetError().GetCode() != int32(codes.Internal) {
+			t.Errorf("operation update = %+v, want work unit 1 done with an Internal error", got)
+		}
+	})
+
+	t.Run("definite enqueue error moves work unit to FAILED with complete time", func(t *testing.T) {
+		st := createdWorkUnitStorage()
+		server := newTestServer(t, withConfig(cfg), withXidClient(xidClient), withStorage(st), withWorkUnitActuator(&tq.FakeClient{EnqueueErr: definiteErr}))
+
+		_, err := server.CreateWorkUnit(ctx, proto.Clone(goodReq).(*msgpb.CreateWorkUnitRequest))
+
+		if !errors.Is(err, grpcerr.ErrInternal) || !strings.Contains(err.Error(), "failed to enqueue work unit for scheduling") || !strings.Contains(err.Error(), definiteErr.Error()) {
+			t.Errorf("CreateWorkUnit() = %v, want Internal naming the enqueue error", err)
+		}
+		checkWorkUnitCompensation(t, st, 1, msgpb.WorkUnitStatus_FAILED, true)
+		got := st.GotOperationUpdate
+		if got == nil || got.WID != 1 || !got.Operation.GetDone() || got.Operation.GetError().GetCode() != int32(codes.Internal) {
+			t.Errorf("operation update = %+v, want work unit 1 done with an Internal error", got)
+		}
+	})
+
+	t.Run("definite enqueue error moves work unit to FAILED even when caller cancels", func(t *testing.T) {
+		base := createdWorkUnitStorage()
+		var deadlines []time.Time
+		st := ctxHonoringStorage{MockStorage: base, operationUpdateDeadlines: &deadlines}
+		rpcCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		actuator := &tq.FakeClient{EnqueueFunc: func(context.Context, string, *msgpb.WorkUnit, *tpb.Action, string) error {
+			cancel()
+			return fmt.Errorf("%w: %w", tq.ErrNotEnqueued, context.Canceled)
+		}}
+		server := newTestServer(t, withConfig(cfg), withXidClient(xidClient), withStorage(st), withWorkUnitActuator(actuator))
+
+		_, err := server.CreateWorkUnit(rpcCtx, proto.Clone(goodReq).(*msgpb.CreateWorkUnitRequest))
+
+		if !errors.Is(err, grpcerr.ErrInternal) {
+			t.Errorf("CreateWorkUnit() = %v, want Internal", err)
+		}
+		checkWorkUnitCompensation(t, base, 1, msgpb.WorkUnitStatus_FAILED, true)
+		got := base.GotOperationUpdate
+		if got == nil || got.WID != 1 || !got.Operation.GetDone() || got.Operation.GetError().GetCode() != int32(codes.Internal) {
+			t.Errorf("operation update = %+v, want work unit 1 done with an Internal error", got)
+		}
+	})
+
+	t.Run("missing operation moves work unit to FAILED with complete time", func(t *testing.T) {
+		st := createdWorkUnitStorage()
+		server := newTestServer(t, withConfig(cfg), withXidClient(xidClient), withStorage(st), withWorkUnitActuator(&tq.FakeClient{}))
+
+		err := server.WorkUnitHandler.enqueueWorkUnitOnCreation(ctx, 123, 1, st.WorkUnit, "test@example.com", nil)
+
+		if !errors.Is(err, grpcerr.ErrInternal) || !strings.Contains(err.Error(), "invalid operation") {
+			t.Errorf("enqueueWorkUnitOnCreation(nil op) = %v, want Internal invalid operation", err)
+		}
+		checkWorkUnitCompensation(t, st, 1, msgpb.WorkUnitStatus_FAILED, true)
+	})
+
+	t.Run("experiment fetch error moves work unit to FAILED even when caller cancels", func(t *testing.T) {
+		base := createdWorkUnitStorage()
+		base.FetchExperimentErr = context.Canceled
+		var deadlines []time.Time
+		st := ctxHonoringStorage{MockStorage: base, operationUpdateDeadlines: &deadlines}
+		canceledCtx, cancel := context.WithCancel(ctx)
+		cancel()
+		server := newTestServer(t, withConfig(cfg), withXidClient(xidClient), withStorage(st), withWorkUnitActuator(&tq.FakeClient{}))
+
+		err := server.WorkUnitHandler.enqueueWorkUnitOnCreation(canceledCtx, 123, 1, base.WorkUnit, "test@example.com", base.LROOp)
+
+		if !errors.Is(err, grpcerr.ErrInternal) || !strings.Contains(err.Error(), "failed to fetch experiment") {
+			t.Errorf("enqueueWorkUnitOnCreation(fetch err) = %v, want Internal failed to fetch experiment", err)
+		}
+		checkWorkUnitCompensation(t, base, 1, msgpb.WorkUnitStatus_FAILED, true)
+	})
+
+	t.Run("missing experiment moves work unit to FAILED with complete time", func(t *testing.T) {
+		st := createdWorkUnitStorage()
+		st.Experiment = nil
+		server := newTestServer(t, withConfig(cfg), withXidClient(xidClient), withStorage(st), withWorkUnitActuator(&tq.FakeClient{}))
+
+		err := server.WorkUnitHandler.enqueueWorkUnitOnCreation(ctx, 123, 1, st.WorkUnit, "test@example.com", st.LROOp)
+
+		if !errors.Is(err, grpcerr.ErrInternal) || !strings.Contains(err.Error(), "experiment 123 not found") {
+			t.Errorf("enqueueWorkUnitOnCreation(nil exp) = %v, want Internal not found", err)
+		}
+		checkWorkUnitCompensation(t, st, 1, msgpb.WorkUnitStatus_FAILED, true)
+	})
+
+	t.Run("invalid execution name keeps the enqueue error", func(t *testing.T) {
+		st := createdWorkUnitStorage()
+		server := newTestServer(t, withConfig(cfg), withXidClient(xidClient), withStorage(st), withWorkUnitActuator(&tq.FakeClient{EnqueueErr: ambiguousErr}))
+		wu := &msgpb.WorkUnit{
+			Name:                     validator.ConstructWorkUnitName(123, 1),
+			CurrentWorkUnitExecution: &msgpb.WorkUnitExecution{Name: "invalid"},
+		}
+
+		err := server.WorkUnitHandler.enqueueWorkUnitOnCreation(ctx, 123, 1, wu, "test@example.com", st.LROOp)
+
+		if !errors.Is(err, grpcerr.ErrInternal) || !strings.Contains(err.Error(), ambiguousErr.Error()) {
+			t.Errorf("enqueueWorkUnitOnCreation() = %v, want Internal naming the enqueue error", err)
+		}
+		if len(st.UpdatedWorkUnitExecutions) != 0 {
+			t.Errorf("updated executions = %v, want none for an invalid execution name", st.UpdatedWorkUnitExecutions)
+		}
+	})
+}
+
+func TestMarkWorkUnitUnschedulable(t *testing.T) {
+	tests := []struct {
+		name             string
+		execName         string
+		markFailed       bool
+		want             *msgpb.StructuredMessage
+		wantState        msgpb.WorkUnitStatus_WorkUnitState
+		wantCompleteTime bool
+		wantErr          error
+	}{
+		{
+			name:       "ambiguous keeps INITIALIZING",
+			execName:   validator.ConstructWorkUnitExecutionName(123, 1, 1),
+			markFailed: false,
+			want:       wantUnschedulable,
+			wantState:  msgpb.WorkUnitStatus_INITIALIZING,
+		},
+		{
+			name:             "definite transitions to FAILED with complete time",
+			execName:         validator.ConstructWorkUnitExecutionName(123, 1, 1),
+			markFailed:       true,
+			want:             wantUnschedulable,
+			wantState:        msgpb.WorkUnitStatus_FAILED,
+			wantCompleteTime: true,
+		},
+		{name: "invalid execution name", execName: "invalid", markFailed: true, wantErr: grpcerr.ErrInternal},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			st := createdWorkUnitStorage()
+			server := newTestServer(t, withStorage(st))
+			wu := &msgpb.WorkUnit{
+				Name:                     validator.ConstructWorkUnitName(123, 1),
+				CurrentWorkUnitExecution: &msgpb.WorkUnitExecution{Name: tt.execName},
+			}
+
+			err := server.WorkUnitHandler.markWorkUnitUnschedulable(context.Background(), 123, 1, wu, tt.markFailed)
+
+			if !errors.Is(err, tt.wantErr) {
+				t.Errorf("markWorkUnitUnschedulable() = %v, want %v", err, tt.wantErr)
+			}
+			ignoreTime := protocmp.IgnoreFields(&msgpb.StructuredMessage{}, "create_time")
+			if diff := cmp.Diff(tt.want, fatalSystemMessage(st, 1), protocmp.Transform(), ignoreTime); diff != "" {
+				t.Errorf("recorded system message mismatch (-want +got):\n%s", diff)
+			}
+			if tt.wantErr == nil {
+				checkWorkUnitCompensation(t, st, 1, tt.wantState, tt.wantCompleteTime)
+			}
+		})
+	}
+}
+
+func TestCreateWorkUnit_StudyExperimentRejected(t *testing.T) {
+	ctx := context.Background()
+	st := &storage.MockStorage{
+		Experiment:              &msgpb.Experiment{Name: "experiments/123", ExperimentType: msgpb.Experiment_STUDY},
+		AddWorkUnitOperationErr: errors.New("AddWorkUnitOperation must not be called"),
+	}
+	taskQueueClient := &tq.FakeClient{}
 	server := newTestServer(t,
-		withConfig(cfg),
-		withXidClient(xidClient),
-		withStorage(&storage.MockStorage{
-			Experiment: &msgpb.Experiment{Name: "experiments/123"},
+		withConfig(&config.Config{DefaultExecutionEnvironment: "gke"}),
+		withXidClient(&mockXidClient{
+			checkUserAuthorizationResp: &xidmsgpb.CheckUserAuthorizationResponse{Authorized: proto.Bool(true)},
 		}),
+		withStorage(st),
 		withWorkUnitActuator(taskQueueClient),
 	)
+	req := &msgpb.CreateWorkUnitRequest{
+		Parent:   "experiments/123",
+		WorkUnit: &msgpb.WorkUnit{WorkUnitType: msgpb.WorkUnit_STANDARD, Executable: testExecutable},
+	}
 
-	_, err := server.CreateWorkUnit(ctx, proto.Clone(goodReq).(*msgpb.CreateWorkUnitRequest))
-	if !errors.Is(err, grpcerr.ErrInternal) {
-		t.Errorf("CreateWorkUnit() = error %v, want %v", err, grpcerr.ErrInternal)
+	_, err := server.CreateWorkUnit(ctx, req)
+
+	if got := status.Code(err); got != codes.FailedPrecondition || !errors.Is(err, workunit.ErrStudyWorkUnitCreation) {
+		t.Errorf("CreateWorkUnit() on a study = error %v (code %v), want %v wrapping ErrStudyWorkUnitCreation", err, got, codes.FailedPrecondition)
+	}
+	if st.UpdatedExperiment != nil {
+		t.Errorf("CreateWorkUnit() on a study updated the experiment: %v", st.UpdatedExperiment)
+	}
+	if taskQueueClient.LastEnqueuedAction != nil {
+		t.Errorf("CreateWorkUnit() on a study enqueued a task: %v", taskQueueClient.LastEnqueuedAction)
+	}
+}
+
+func TestCreateWorkUnit_RejectsStudyTrialFields(t *testing.T) {
+	tests := []struct {
+		name string
+		wu   *msgpb.WorkUnit
+	}{
+		{name: "parameters", wu: &msgpb.WorkUnit{WorkUnitType: msgpb.WorkUnit_STANDARD, Executable: testExecutable, Parameters: experimenttest.TrialParameters()}},
+		{name: "trial_id", wu: &msgpb.WorkUnit{WorkUnitType: msgpb.WorkUnit_STANDARD, Executable: testExecutable, TrialId: "trial-1"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			st := &storage.MockStorage{Experiment: &msgpb.Experiment{Name: "experiments/123"}}
+			server := newTestServer(t,
+				withConfig(&config.Config{DefaultExecutionEnvironment: "gke"}),
+				withXidClient(&mockXidClient{
+					checkUserAuthorizationResp: &xidmsgpb.CheckUserAuthorizationResponse{Authorized: proto.Bool(true)},
+				}),
+				withStorage(st),
+			)
+
+			_, err := server.CreateWorkUnit(context.Background(), &msgpb.CreateWorkUnitRequest{Parent: "experiments/123", WorkUnit: tt.wu})
+
+			if status.Code(err) != codes.InvalidArgument || st.InsertedWorkUnit != nil {
+				t.Errorf("CreateWorkUnit(%s) = %v, inserted %v; want InvalidArgument and no insert", tt.name, err, st.InsertedWorkUnit)
+			}
+		})
+	}
+}
+
+// protectedExecutable returns testExecutable with its job requesting preemption protection on gpus
+// A100s. The job is eligible when gpus is between 1 and 8, and stays CPU-only when gpus is 0.
+func protectedExecutable(gpus int64) *msgpb.Executable {
+	return prototest.Modify(testExecutable, func(e *msgpb.Executable) {
+		job := e.GetJobset().GetJobs()[0]
+		job.PreemptionProtection = proto.Bool(true)
+		if gpus > 0 {
+			job.Spec.Resources = &msgpb.ResourceSet{Resources: &msgpb.ResourceSet_GpuResources{GpuResources: &msgpb.GpuResources{Type: "A100", Count: gpus}}}
+		}
+	})
+}
+
+// preemptionProtectionConfig returns a server config whose preemption protection flag is enabled.
+func preemptionProtectionConfig(enabled bool) *config.Config {
+	return &config.Config{DefaultExecutionEnvironment: "gke", FeatureFlags: featureflags.Flags{PreemptionProtectionEnabled: enabled}}
+}
+
+func TestCreateWorkUnit_PreemptionProtection(t *testing.T) {
+	labelled := prototest.Modify(testExecutable, func(e *msgpb.Executable) {
+		e.GetJobset().GetJobs()[0].Labels = map[string]string{hibernaut.LabelEnabled: "true"}
+	})
+	tests := []struct {
+		name        string
+		flagEnabled bool
+		executable  *msgpb.Executable
+		wantCode    codes.Code
+		wantErrSub  string
+	}{
+		{name: "flag off rejects a request for protection", executable: protectedExecutable(1), wantCode: codes.FailedPrecondition, wantErrSub: "preemption_protection is disabled on this cluster; ask your cluster administrator to enable it"},
+		{name: "flag off leaves the raw label alone", executable: labelled, wantCode: codes.OK},
+		{name: "flag on rejects an ineligible spec", flagEnabled: true, executable: protectedExecutable(0), wantCode: codes.InvalidArgument, wantErrSub: `primary container "test-job" must request at least 1 NVIDIA GPU`},
+		{name: "flag on rejects the raw label", flagEnabled: true, executable: labelled, wantCode: codes.InvalidArgument, wantErrSub: `do not set label "hibernaut.gke.io/enabled" directly`},
+		{name: "flag on accepts an eligible spec", flagEnabled: true, executable: protectedExecutable(1), wantCode: codes.OK},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			st := createdWorkUnitStorage()
+			server := newTestServer(t,
+				withConfig(preemptionProtectionConfig(tt.flagEnabled)),
+				withXidClient(&mockXidClient{
+					checkUserAuthorizationResp: &xidmsgpb.CheckUserAuthorizationResponse{Authorized: proto.Bool(true)},
+				}),
+				withStorage(st),
+			)
+			req := &msgpb.CreateWorkUnitRequest{
+				Parent:     "experiments/123",
+				WorkUnitId: 1,
+				WorkUnit:   &msgpb.WorkUnit{WorkUnitType: msgpb.WorkUnit_STANDARD, Executable: tt.executable},
+			}
+
+			_, err := server.CreateWorkUnit(context.Background(), req)
+
+			if status.Code(err) != tt.wantCode || !strings.Contains(fmt.Sprint(err), tt.wantErrSub) {
+				t.Fatalf("CreateWorkUnit() = %v, want code %v with a message containing %q", err, tt.wantCode, tt.wantErrSub)
+			}
+			if tt.wantCode != codes.OK {
+				if st.InsertedWorkUnit != nil {
+					t.Errorf("rejected CreateWorkUnit() inserted %v, want no insert", st.InsertedWorkUnit)
+				}
+				return
+			}
+			if diff := cmp.Diff(tt.executable, st.InsertedWorkUnit.GetExecutable(), protocmp.Transform()); diff != "" {
+				t.Errorf("inserted executable mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+type forbidStandaloneOpStorage struct {
+	*storage.MockStorage
+	txOpsCalled int
+}
+
+type recordingCreateOpTx struct {
+	storage.OperationTxRepository
+	onCall func()
+}
+
+func (r *recordingCreateOpTx) AddWorkUnitOperation(ctx context.Context, xid, wid int64, md *msgpb.OperationMetadata) (*lropb.Operation, error) {
+	r.onCall()
+	return r.OperationTxRepository.AddWorkUnitOperation(ctx, xid, wid, md)
+}
+
+func (s *forbidStandaloneOpStorage) RunInTransaction(ctx context.Context, fn func(ctx context.Context, tx *storage.Transaction) error) error {
+	return s.MockStorage.RunInTransaction(ctx, func(ctx context.Context, tx *storage.Transaction) error {
+		tx.Operations = &recordingCreateOpTx{OperationTxRepository: tx.Operations, onCall: func() { s.txOpsCalled++ }}
+		return fn(ctx, tx)
+	})
+}
+
+func (s *forbidStandaloneOpStorage) AddWorkUnitOperation(context.Context, int64, int64, *msgpb.OperationMetadata) (*lropb.Operation, error) {
+	return nil, errors.New("standalone post-commit AddWorkUnitOperation must not be called by CreateWorkUnit")
+}
+
+func TestCreateWorkUnit_CommitsOperationInTransaction(t *testing.T) {
+	st := &forbidStandaloneOpStorage{MockStorage: &storage.MockStorage{
+		Experiment: &msgpb.Experiment{Name: "experiments/123", Status: &msgpb.ExperimentStatus{}},
+	}}
+	actuator := &tq.FakeClient{}
+	server := newTestServer(t,
+		withConfig(&config.Config{DefaultExecutionEnvironment: "gke"}),
+		withXidClient(&mockXidClient{checkUserAuthorizationResp: &xidmsgpb.CheckUserAuthorizationResponse{Authorized: proto.Bool(true)}}),
+		withStorage(st), withWorkUnitActuator(actuator),
+	)
+	op, err := server.CreateWorkUnit(context.Background(), &msgpb.CreateWorkUnitRequest{
+		Parent: "experiments/123", WorkUnitId: 1,
+		WorkUnit: &msgpb.WorkUnit{WorkUnitType: msgpb.WorkUnit_STANDARD, Executable: testExecutable},
+	})
+	if err != nil || st.txOpsCalled != 1 || op == nil || actuator.LastEnqueuedOperationName != op.GetName() {
+		t.Fatalf("CreateWorkUnit() = (%v, %v), txOps=%d, enqueued=%q", op, err, st.txOpsCalled, actuator.LastEnqueuedOperationName)
 	}
 }

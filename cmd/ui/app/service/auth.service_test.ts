@@ -13,7 +13,6 @@
 // limitations under the License.
 
 import { HttpClientTestingModule, HttpTestingController } from '@angular/common/http/testing';
-import { TestBed } from '@angular/core/testing';
 
 import { cleanState, get, setupModule } from '../testing/test';
 import { AuthService, UserResponse } from './auth.service';
@@ -53,7 +52,7 @@ describe('AuthService', () => {
 
     const req = state.httpMock.expectOne('/api/user');
     expect(req.request.method).toBe('GET');
-    expect(req.request.withCredentials).toBeTrue();
+    expect(req.request.withCredentials).toBe(true);
     req.flush(mockUser);
 
     state.service.getUser().subscribe((user: UserResponse | null) => {

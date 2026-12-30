@@ -26,6 +26,11 @@
     cursor: pointer;
   }
 
+  .artifact-icon-link {
+    text-decoration: none;
+    color: inherit;
+  }
+
   .card-main-content {
     display: flex;
     align-items: center;
@@ -184,6 +189,60 @@
         line-height: 1.5;
         overflow-wrap: break-word;
         white-space: pre-wrap;
+      }
+      .chart-status-row {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        margin-bottom: 8px;
+      }
+      .chart-status-chip {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        padding: 2px 8px;
+        border-radius: 12px;
+        font-size: 11px;
+        font-weight: 500;
+      }
+      .chart-status-provisioning {
+        background: #fef7e0;
+        color: #b06000;
+      }
+      .chart-status-success {
+        background: #e6f4ea;
+        color: #137333;
+      }
+      .chart-status-failed,
+      .chart-error-message {
+        background: #fce8e6;
+        color: #c5221f;
+      }
+      .chart-error-message {
+        display: flex;
+        align-items: flex-start;
+        gap: 6px;
+        margin-bottom: 8px;
+        padding: 6px 8px;
+        border-radius: 6px;
+        overflow-wrap: anywhere;
+      }
+      .chart-inline-icon {
+        font-size: 14px;
+        width: 14px;
+        height: 14px;
+        line-height: 14px;
+        border-radius: 0;
+        background: transparent;
+        color: inherit;
+      }
+      .view-work-units-btn {
+        @include mat.button-density(-3);
+        height: 26px;
+        padding: 0 10px;
+        font-size: 12px;
       }
     }
   }

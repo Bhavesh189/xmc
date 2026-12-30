@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import type { SeriesOption, TitleComponentOption, XAXisComponentOption } from 'echarts';
+
 import { PlotData, PlotSpec, PlotType } from 'app/service/dashboard_models';
 
 import { buildEChartsOption, getEmptyChartOption } from './echarts_options_builder';
@@ -21,8 +23,14 @@ describe('echarts_options_builder dispatcher', () => {
   describe('getEmptyChartOption', () => {
     it('should return fallback message when data is empty or missing', () => {
       const option = getEmptyChartOption();
-      expect((option.title as any)?.text).toBe('No metric data available');
-      expect((option.series as any[])?.length).toBe(0);
+      expect((option.title as TitleComponentOption)?.text).toBe('No metric data available');
+      expect((option.series as SeriesOption[])?.length).toBe(0);
+    });
+
+    it('should allow overriding the empty-state message', () => {
+      const option = getEmptyChartOption('No study parameters available');
+      expect((option.title as TitleComponentOption)?.text).toBe('No study parameters available');
+      expect((option.series as SeriesOption[])?.length).toBe(0);
     });
   });
 
@@ -43,6 +51,29 @@ describe('echarts_options_builder dispatcher', () => {
       },
     };
 
+    const mockParallelData: PlotData = {
+      plotId: 'p3',
+      parallelCoordinatesData: {
+        axes: [
+          {
+            parameterId: 'lr',
+            scaleType: 'LOG',
+            doubleRange: { minValue: 0.001, maxValue: 0.1 },
+          },
+        ],
+        objective: { metricId: 'accuracy', goal: 'MAXIMIZE', minValue: 0.5, maxValue: 0.95 },
+        trajectories: [
+          {
+            wid: '1',
+            state: 'COMPLETED',
+            numericValues: { lr: 0.01 },
+            categoricalValues: {},
+            objectiveValue: 0.9,
+          },
+        ],
+      },
+    };
+
     const unspecifiedSpec: PlotSpec = {
       plotId: 'p_unspec',
       type: PlotType.PLOT_TYPE_UNSPECIFIED,
@@ -57,7 +88,7 @@ describe('echarts_options_builder dispatcher', () => {
       };
       const option = buildEChartsOption(scatterSpec, mockScatterData);
       expect(option.series).toBeDefined();
-      const seriesArr = option.series as any[];
+      const seriesArr = option.series as SeriesOption[];
       expect(seriesArr.length).toBe(1);
       expect(seriesArr[0].name).toBe('loss');
     });
@@ -67,7 +98,7 @@ describe('echarts_options_builder dispatcher', () => {
       for (const t of typesToTest) {
         const option = buildEChartsOption(unspecifiedSpec, { ...mockScatterData, type: t });
         expect(option.series).toBeDefined();
-        const seriesArr = option.series as any[];
+        const seriesArr = option.series as SeriesOption[];
         expect(seriesArr.length).toBe(1);
         expect(seriesArr[0].name).toBe('loss');
       }
@@ -81,7 +112,7 @@ describe('echarts_options_builder dispatcher', () => {
       };
       const option = buildEChartsOption(barSpec, mockBarData);
       expect(option.series).toBeDefined();
-      const seriesArr = option.series as any[];
+      const seriesArr = option.series as SeriesOption[];
       expect(seriesArr.length).toBe(1);
       expect(seriesArr[0].type).toBe('bar');
     });
@@ -98,9 +129,40 @@ describe('echarts_options_builder dispatcher', () => {
       for (const t of typesToTest) {
         const option = buildEChartsOption(unspecifiedSpec, { ...mockBarData, type: t });
         expect(option.series).toBeDefined();
-        const seriesArr = option.series as any[];
+        const seriesArr = option.series as SeriesOption[];
         expect(seriesArr.length).toBe(1);
         expect(seriesArr[0].type).toBe('bar');
+      }
+    });
+
+    it('should dispatch to parallel coordinates builder for PARALLEL_COORDINATES plots', () => {
+      const parallelSpec: PlotSpec = {
+        plotId: 'p_parallel',
+        type: PlotType.PARALLEL_COORDINATES,
+        data: { metrics: ['accuracy'] },
+      };
+      const option = buildEChartsOption(parallelSpec, mockParallelData);
+      const seriesArr = option.series as SeriesOption[];
+      expect(seriesArr).toHaveLength(1);
+      expect(seriesArr[0].type).toBe('parallel');
+      expect(option.parallelAxis).toHaveLength(2);
+    });
+
+    it('should resolve parallel coordinates when spec type is unspecified and data type is enum, number, string, or nested content', () => {
+      const typesToTest: Array<PlotType | string | number> = [
+        PlotType.PARALLEL_COORDINATES,
+        5,
+        'PARALLEL_COORDINATES',
+      ];
+      for (const t of typesToTest) {
+        const option = buildEChartsOption(unspecifiedSpec, {
+          plotId: 'p3',
+          type: t,
+          content: { parallelCoordinatesData: mockParallelData.parallelCoordinatesData },
+        });
+        const seriesArr = option.series as SeriesOption[];
+        expect(seriesArr).toHaveLength(1);
+        expect(seriesArr[0].type).toBe('parallel');
       }
     });
 
@@ -115,7 +177,7 @@ describe('echarts_options_builder dispatcher', () => {
         data: { metrics: ['loss'] },
       };
       const option = buildEChartsOption(scatterSpec, mockScatterData, customTheme);
-      expect((option.xAxis as any)?.axisLabel?.color).toBe('#ff0000');
+      expect((option.xAxis as XAXisComponentOption)?.axisLabel?.color).toBe('#ff0000');
     });
   });
 });

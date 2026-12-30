@@ -16,6 +16,7 @@ limitations under the License.
 @let xid = xid$ | async; @let experiment = experiment$ | async;
 @let isExperimentLoading = isExperimentLoading$ | async;
 @let shouldShowExperimentPage = xid && experiment;
+@let isStudy = isStudyExperiment(experiment);
 
 <mat-card class="experiment-header-card">
   <mat-card-content>
@@ -26,7 +27,16 @@ limitations under the License.
       <div class="experiment-title-container">
         <div class="xid-and-title">
           <xmc-xid-badge [xid]="xid" />
-          <h1 class="experiment-title" data-testid="experiment-title">{{ experiment.title }}</h1>
+          @if (isStudy) {
+            <span class="study-badge" data-testid="study-type-badge">STUDY (HPO)</span>
+          }
+          <h1
+            class="experiment-title"
+            data-testid="experiment-title"
+            [attr.title]="experiment.title"
+          >
+            {{ experiment.title }}
+          </h1>
         </div>
 
         <mat-divider [vertical]="true"> </mat-divider>
@@ -58,25 +68,29 @@ limitations under the License.
               type="button"
               mat-button
               mat-raised-button
+              data-testid="stop-experiment-button"
               [disabled]="isStopping$ | async"
               [class.shimmer]="isStopping$ | async"
-              (click)="stopExperiment()"
+              (click)="stopExperiment(experiment)"
             >
               <mat-icon>stop_circle</mat-icon>
-              Stop Experiment
+              {{ isStudy ? 'Stop current trials' : 'Stop Experiment' }}
             </button>
           }
-          <button
-            type="button"
-            mat-button
-            mat-raised-button
-            [disabled]="isRestarting$ | async"
-            [class.shimmer]="isRestarting$ | async"
-            (click)="restartExperiment()"
-          >
-            <mat-icon>restart_alt</mat-icon>
-            Restart Experiment
-          </button>
+          @if (!isStudy) {
+            <button
+              type="button"
+              mat-button
+              mat-raised-button
+              data-testid="restart-experiment-button"
+              [disabled]="isRestarting$ | async"
+              [class.shimmer]="isRestarting$ | async"
+              (click)="restartExperiment()"
+            >
+              <mat-icon>restart_alt</mat-icon>
+              Restart Experiment
+            </button>
+          }
         </div>
       </div>
     }
@@ -95,6 +109,13 @@ limitations under the License.
         <h2 class="secondary-title">Metadata</h2>
 
         <dl>
+          @if (isStudy) {
+            <div class="key-value-pair" data-testid="experiment-type-row">
+              <dt>Experiment type</dt>
+              <dd>STUDY (HPO)</dd>
+            </div>
+          }
+
           <div class="key-value-pair">
             <dt>Author</dt>
             <dd>{{ experiment.creator }}</dd>
@@ -126,8 +147,13 @@ limitations under the License.
       <mat-divider [vertical]="true"> </mat-divider>
 
       <div class="experiment-summary-notes">
-        <h2 class="secondary-title">Notes</h2>
-        <p>{{ experiment.notes }}</p>
+        <h2 class="secondary-title" data-testid="notes-section-title">
+          {{ isStudy ? 'Study Configuration & Notes' : 'Notes' }}
+        </h2>
+        @if (isStudy) {
+          <xmc-study-config-summary [studyConfig]="experiment.studyConfig" />
+        }
+        <p data-testid="experiment-notes">{{ experiment.notes }}</p>
       </div>
     </mat-card-content>
   </mat-card>
@@ -138,10 +164,24 @@ limitations under the License.
   }
 
   <mat-card class="experiment-tabs-section">
-    <mat-tab-group mat-stretch-tabs="false" mat-align-tabs="start">
+    <mat-tab-group
+      mat-stretch-tabs="false"
+      mat-align-tabs="start"
+      [selectedIndex]="selectedTabIndex()"
+      (selectedIndexChange)="onTabIndexChange($event)"
+    >
       <mat-tab label="Work Units">
-        <xmc-work-units-table [xid]="xid"> </xmc-work-units-table
-      ></mat-tab>
+        @if (isStudy) {
+          <section class="study-scorecards-grid" aria-label="Study scorecards">
+            <xmc-study-budget-scorecard [experiment]="experiment" />
+            <xmc-study-algorithm-scorecard [studyConfig]="experiment.studyConfig" />
+            <xmc-study-search-space-scorecard [studyConfig]="experiment.studyConfig" />
+          </section>
+          <xmc-parallel-coordinates-dashboard [xid]="xid" />
+        } @else {
+          <xmc-work-units-table [xid]="xid" />
+        }
+      </mat-tab>
       <mat-tab label="Artifacts">
         <xmc-artifacts-list [parentName]="'experiments/' + xid"> </xmc-artifacts-list>
       </mat-tab>

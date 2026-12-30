@@ -17,6 +17,12 @@ load("@io_bazel_rules_go//go:def.bzl", "TOOLS_NOGO", "nogo")
 
 # gazelle:prefix xmanager_cloud
 
+exports_files([
+    ".tflint.hcl",
+    "CODEOWNERS",
+    "OWNERS",
+])
+
 nogo(
     name = "xmc_nogo",
     config = "nogo_config.json",
@@ -29,6 +35,7 @@ nogo(
         for dep in TOOLS_NOGO
         if not dep.endswith("/loopclosure:go_default_library")
     ] + [
+        "@com_github_gostaticanalysis_nilerr//:nilerr",
         "@org_golang_x_tools//go/analysis/passes/hostport:go_default_library",
         "@org_golang_x_tools//go/analysis/passes/httpmux:go_default_library",
         "@org_golang_x_tools//go/analysis/passes/reflectvaluecompare:go_default_library",

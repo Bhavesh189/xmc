@@ -12,15 +12,21 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 import { Artifact } from 'app/protos/experiment_state_server';
+import { PlotType } from 'app/service/dashboard_models';
 
 import {
+  chartStatusName,
+  extractChartExperimentId,
   getArtifactDisplayProperties,
   groupAndSortArtifacts,
+  hasParallelCoordinatesPlot,
   hasPayloadContent,
+  isParallelCoordinatesPlot,
+  isStudyParallelCoordinatesArtifact,
   sortArtifactsByPriority,
   toTypedArtifact,
 } from './artifact_mapper';
-import { PayloadType, TypedArtifact } from './interfaces';
+import { ChartTypedArtifact, PayloadType, TypedArtifact } from './interfaces';
 
 const BASE_ARTIFACT: Artifact = {
   name: 'experiments/1/artifacts/1',
@@ -243,8 +249,8 @@ describe('artifact_mapper', () => {
       );
       const unknownArtifact = toTypedArtifact(createArtifact({}));
 
-      expect(hasPayloadContent(textArtifact)).toBeTrue();
-      expect(hasPayloadContent(unknownArtifact)).toBeFalse();
+      expect(hasPayloadContent(textArtifact)).toBe(true);
+      expect(hasPayloadContent(unknownArtifact)).toBe(false);
     });
   });
 
@@ -339,6 +345,53 @@ describe('artifact_mapper', () => {
         },
       ]);
       expect(groupAndSortArtifacts([], 'OUTPUT', 1)).toEqual([]);
+    });
+  });
+
+  describe('chart artifact metadata helpers', () => {
+    const mkChart = (overrides: Partial<ChartTypedArtifact> = {}): ChartTypedArtifact => ({
+      type: PayloadType.CHART,
+      artifact: { name: 'artifacts/1' },
+      payload: { title: 'Parallel Coordinates' },
+      ...overrides,
+    });
+
+    it('normalizes status, detects parallel-coordinates study charts, and extracts xid', () => {
+      expect([0, 1, 2, 3, 99, 'FAILED', undefined].map(chartStatusName)).toEqual([
+        'STATUS_UNSPECIFIED',
+        'PROVISIONING',
+        'SUCCESS',
+        'FAILED',
+        undefined,
+        'FAILED',
+        undefined,
+      ]);
+      expect(isParallelCoordinatesPlot({ plotId: 'a', type: PlotType.PARALLEL_COORDINATES })).toBe(
+        true,
+      );
+      expect(isParallelCoordinatesPlot({ plotId: 'b', type: 5 })).toBe(true);
+      expect(isParallelCoordinatesPlot({ plotId: 'c', type: PlotType.SCATTER })).toBe(false);
+      expect(hasParallelCoordinatesPlot({})).toBe(false);
+
+      const studyCases: Array<[Partial<ChartTypedArtifact>, boolean]> = [
+        [{ payload: { chart: { plots: [{ plotId: 'pc', type: 5 }] } } }, true],
+        [{ artifact: { name: 'a', tags: ['parallel-coordinates'] } }, true],
+        [{ artifact: { name: 'a', parent: 'experiments/42' } }, true],
+        [{ artifact: { name: 'a', parent: 'experiments/42/workUnits/1' } }, false],
+      ];
+      for (const [ov, ok] of studyCases)
+        expect(isStudyParallelCoordinatesArtifact(mkChart(ov))).toBe(ok);
+
+      const xidCases: Array<[Partial<ChartTypedArtifact>, string | null]> = [
+        [{ artifact: { name: 'a', parent: 'experiments/10' } }, '10'],
+        [{ payload: { chart: { name: 'experiments/20/charts/c' } } }, '20'],
+        [{ artifact: { name: 'experiments/30/workUnits/1/artifacts/1' } }, '30'],
+        [{ payload: { chart: { xid: 40 } } }, '40'],
+        [{ payload: { chart: { xid: '41' as unknown as number } } }, '41'],
+        [{ payload: { chart: { xid: '0' as unknown as number } } }, null],
+        [{}, null],
+      ];
+      for (const [ov, xid] of xidCases) expect(extractChartExperimentId(mkChart(ov))).toBe(xid);
     });
   });
 });

@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import { MetricPolarity, PlotType } from './dashboard_models';
+import { MetricPolarity, PlotSpec, PlotType } from './dashboard_models';
 import {
   normalizeChart,
   normalizeChartData,
@@ -136,7 +136,7 @@ describe('dashboard_normalizer', () => {
       expect(series?.workUnitId).toBe('wu_1');
       expect(series?.xid).toBe(234911122);
       expect(series?.seriesLabel).toBe('Baseline Run');
-      expect(series?.isBaseline).toBeTrue();
+      expect(series?.isBaseline).toBe(true);
       expect(series?.points?.length).toBe(1);
     });
   });
@@ -179,6 +179,24 @@ describe('dashboard_normalizer', () => {
       expect(pd?.barData?.buckets?.[0].categoryOrBin).toBe('us-central1');
       expect(pd?.barData?.buckets?.[0].valueOrCount).toBe(45);
     });
+
+    it('should normalize PARALLEL_COORDINATES plot data', () => {
+      const pd = normalizePlotData({
+        plot_id: 'study',
+        type: PlotType.PARALLEL_COORDINATES,
+        content: {
+          parallel_coordinates_data: {
+            axes: [{ parameter_id: 'lr', double_range: { min_value: 0.001, max_value: 0.1 } }],
+            objective: { metric_id: 'acc', goal: 'MAXIMIZE', min_value: 0.5, max_value: 0.9 },
+            trajectories: [{ wid: '1', state: 'COMPLETED', objective_value: 0.8 }],
+          },
+        },
+      });
+
+      expect(pd?.type).toBe(PlotType.PARALLEL_COORDINATES);
+      expect(pd?.parallelCoordinatesData?.axes[0].parameterId).toBe('lr');
+      expect(pd?.parallelCoordinatesData?.trajectories[0].objectiveValue).toBe(0.8);
+    });
   });
 
   describe('normalizeChartData', () => {
@@ -217,7 +235,7 @@ describe('dashboard_normalizer', () => {
     it('should defensively ensure metrics array when data is an empty object', () => {
       const spec = normalizePlotSpec({
         plot_id: 'spec_empty_data',
-        data: {} as unknown as any,
+        data: {} as PlotSpec['data'],
       });
 
       expect(spec.data?.metrics).toEqual([]);

@@ -16,6 +16,9 @@ cmd/ui/dist/
 cmd/ui/build_tmp/
 cmd/ui/test-results/
 cmd/ui/playwright-report/
+cmd/ui/coverage/
+cmd/ui/.vitest-attachments/
+cmd/ui/app/**/__screenshots__/
 
 **__pycache__**
 # proto binaries
@@ -38,6 +41,12 @@ deploy/local/*-local.yaml
 **/.venv/
 /.venv*/
 *.egg-info/
+
+# xmc-metrics: setuptools build tree, and the metrics proto modules that editable
+# installs (pip install -e sdks/python/xmc) generate in place
+/sdks/python/xmc/build/
+/sdks/python/xmc/_protos/*_pb2.py
+/sdks/python/xmc/_protos/*_pb2.pyi
 
 # PR review checklist artifacts
 pr_review_checklist.md

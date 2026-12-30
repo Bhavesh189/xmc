@@ -24,8 +24,10 @@ import urllib.request
 from collections.abc import Mapping
 from typing import Any
 
+from xmc._version import __version__
 from xmc.dist_harvest import (
     harvest_client_metadata,
+    resolve_bearer_token,
 )
 
 logger = logging.getLogger(__name__)
@@ -61,11 +63,33 @@ class XMCAPIError(XMCError):
         self.response_body = response_body
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuses HTTP redirects when bearer credentials are configured."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,  # noqa: ARG002
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            f"HTTP {code} redirect to {newurl} not followed; use https://",
+            headers,
+            fp,
+        )
+
+
 class Client:
     """Base HTTP client for interacting with XMC Metrics APIs.
 
     Note:
-        Uses urllib.request.urlopen for zero external runtime dependencies.
+        Uses urllib.request.urlopen to avoid HTTP-library runtime dependencies
+        (protobuf is the only runtime dependency).
         TODO: Higher-level SDK producers should implement request
         batching and connection reuse to avoid per-request TLS overhead in
         high-frequency logging loops.
@@ -101,7 +125,7 @@ class Client:
             self._disabled = _is_metrics_disabled_env(env=env_dict)
 
         self.base_url = str(base_url).rstrip("/")
-        self.api_key = env_dict.get("XMC_API_KEY")
+        self.api_key = resolve_bearer_token(env_dict)
         self.timeout = 30.0
 
         (
@@ -122,7 +146,7 @@ class Client:
         self._headers = {
             "Content-Type": "application/json",
             "Accept": "application/json",
-            "User-Agent": "xmc-python-sdk/0.1.0",
+            "User-Agent": f"xmc-python-sdk/{__version__}",
         }
         if self._job_name:
             self._headers["X-Job-Name"] = self._job_name
@@ -155,6 +179,11 @@ class Client:
     def disabled(self) -> bool:
         """Returns whether metrics operations are short-circuited/disabled."""
         return self._disabled
+
+    def _open_request(self, req: urllib.request.Request, req_headers: dict[str, str]) -> Any:
+        if "Authorization" in req_headers:
+            return urllib.request.build_opener(_NoRedirectHandler()).open(req, timeout=self.timeout)
+        return urllib.request.urlopen(req, timeout=self.timeout)
 
     def request(
         self,
@@ -206,12 +235,18 @@ class Client:
         )
 
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as response:
+            with self._open_request(req, req_headers) as response:
                 raw_bytes = response.read()
                 if not raw_bytes:
                     return {}
                 return json.loads(raw_bytes.decode("utf-8"))
         except urllib.error.HTTPError as err:
+            if 300 <= err.code < 400:
+                logger.error(
+                    "HTTP %d redirect from %s is not followed when a token is set; use https://",
+                    err.code,
+                    url,
+                )
             err_body = err.read().decode("utf-8", errors="replace")
             raise XMCAPIError(
                 status_code=err.code,

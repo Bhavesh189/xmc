@@ -19,12 +19,14 @@ the latest code in the current repository branch.
 """
 
 import argparse
+import json
 import os
 import re
 import shlex
 import shutil
 import subprocess
 import sys
+from collections.abc import Iterator, Mapping
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
@@ -33,18 +35,26 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from tools.common.tool_utils import (  # noqa: E402
+    COMPONENT_PROFILES,
+    DEFAULT_COMPONENT_PROFILE,
     NC,
     RED,
+    XMC_SERVICE_IMAGES,
     DeploymentConfig,
+    add_allow_preview_profile_flag,
     build_and_push_images,
     configure_docker_auth,
     deploy_component_profile,
     ensure_venv,
+    extract_migration_version,
     load_and_validate_config as tool_load_config,
     log_error,
     log_info,
     log_success,
+    log_warning,
     run_command,
+    schema_version_label,
+    select_component_profile,
     verify_helm_min_version,
 )
 from tools.dev_env.blueprint_compiler import compile_blueprint  # noqa: E402
@@ -109,6 +119,17 @@ def parse_args(args: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Optional values YAML file passed to helm -f when deploying xmc-profile.",
     )
+    parser.add_argument(
+        "--profile",
+        dest="component_profile",
+        choices=COMPONENT_PROFILES,
+        default=None,
+        help=(
+            "Component profile deployed as xmc-profile (default: the installed profile, "
+            f"or {DEFAULT_COMPONENT_PROFILE} on a fresh install)."
+        ),
+    )
+    add_allow_preview_profile_flag(parser)
 
     parsed = parser.parse_args(args)
 
@@ -200,23 +221,12 @@ def step_check(config: UpgradeConfig) -> None:
             f" '{config.gke_cluster}'. Ensure XMC has been deployed first (e.g."
             " via deploy_dev_env.sh or INSTALL.md)."
         )
+    try:
+        select_component_profile(config, config.namespace)
+    except (ValueError, RuntimeError, OSError) as e:
+        error_exit(str(e))
 
     log_success("All pre-flight checks and authentication steps passed successfully.")
-
-
-def extract_migration_version(sql_files: list[Path]) -> int:
-    """Extracts the maximum numeric integer version from SQL file paths.
-
-    Args:
-      sql_files: List of Path objects for SQL files.
-
-    Returns:
-      Highest numeric version integer found, or 0 if none.
-    """
-    return max(
-        (int(p) for path in sql_files if (p := path.name.partition("_")[0]).isdigit()),
-        default=0,
-    )
 
 
 def get_migration_status(
@@ -299,41 +309,48 @@ def run_migration(
     run_command(cmd)
 
 
+@dataclass(frozen=True)
+class SpannerMigrationStatus:
+    """Current and repository-available Spanner migration version for one database."""
+
+    migrations_dir: str
+    spanner_instance: str
+    db_name: str
+    current_version: int
+    available_version: int
+
+
+def _iter_spanner_migration_statuses(config: DeploymentConfig) -> Iterator[SpannerMigrationStatus]:
+    """Yields ESS and XID Spanner migration statuses lazily for config's environment."""
+    inst = f"xmc-{config.environment}"
+    for mig_dir, db_name in (
+        ("ess", f"experiment-db-{config.environment}"),
+        ("xid", f"xids-db-{config.environment}"),
+    ):
+        cur, avail = get_migration_status(config, mig_dir, inst, db_name)
+        yield SpannerMigrationStatus(mig_dir, inst, db_name, cur, avail)
+
+
 def check_pending_migrations(config: DeploymentConfig) -> list[tuple[str, str, str]]:
-    """Checks ESS and XID databases for pending Spanner migrations.
-
-    Args:
-      config: Loaded DeploymentConfig instance.
-
-    Returns:
-      List of (migrations_dir, spanner_instance, db_name) tuples with pending migrations.
-    """
+    """Checks ESS and XID databases for pending Spanner migrations."""
     if config.database_backend == "postgres":
         log_info("Skipping Spanner migration check because database_backend is 'postgres'.")
         return []
 
     log_info("Checking for pending database migrations...")
-    spanner_instance = f"xmc-{config.environment}"
-    targets = [
-        ("ess", f"experiment-db-{config.environment}"),
-        ("xid", f"xids-db-{config.environment}"),
-    ]
     pending: list[tuple[str, str, str]] = []
-    for mig_dir, db_name in targets:
-        current, available = get_migration_status(config, mig_dir, spanner_instance, db_name)
-        log_info(f"{mig_dir.upper()} database version: current={current}, available={available}")
-        if available > current:
-            pending.append((mig_dir, spanner_instance, db_name))
+    for st in _iter_spanner_migration_statuses(config):
+        log_info(
+            f"{st.migrations_dir.upper()} database version:"
+            f" current={st.current_version}, available={st.available_version}"
+        )
+        if st.available_version > st.current_version:
+            pending.append((st.migrations_dir, st.spanner_instance, st.db_name))
     return pending
 
 
 def apply_pending_migrations(config: DeploymentConfig, pending: list[tuple[str, str, str]]) -> None:
-    """Applies pending Spanner database migrations.
-
-    Args:
-      config: Loaded DeploymentConfig instance.
-      pending: List of (migrations_dir, spanner_instance, db_name) tuples to migrate.
-    """
+    """Applies pending Spanner database migrations."""
     for mig_dir, spanner_instance, db_name in pending:
         run_migration(config, mig_dir, spanner_instance, db_name)
     log_success("Migrations applied successfully.")
@@ -355,6 +372,102 @@ def step_migrate(config: UpgradeConfig) -> None:
     apply_pending_migrations(config, pending)
 
 
+_SCHEMA_CHECKED_SERVICES: tuple[tuple[str, tuple[str, ...]], ...] = tuple(
+    (spec.image_name, spec.schema_dbs) for spec in XMC_SERVICE_IMAGES if spec.schema_dbs
+)
+
+
+def _inspect_image_labels(container_cli: str, image_ref: str) -> dict[str, str] | None:
+    """Returns string labels when image_ref is cached locally ({} if null), else None."""
+    cmd = [container_cli, "image", "inspect", image_ref, "--format={{json .Config.Labels}}"]
+    res = run_command(cmd, check=False, capture_output=True, log_on_error=False)
+    raw = (res.stdout or "").strip()
+    if res.returncode != 0 or not raw:
+        return None
+    if raw == "null":
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+    return {str(k): str(v) for k, v in parsed.items()} if isinstance(parsed, dict) else None
+
+
+def _verify_single_image_labels(
+    image_ref: str, labels: Mapping[str, str], dbs: tuple[str, ...], expected: Mapping[str, int]
+) -> None:
+    """Fails fast if a locally present image is missing or mismatches schema version labels."""
+    remedy = "Rebuild and push container images ('images' step) before deploying workloads."
+    for db_type in dbs:
+        expected_ver = expected.get(db_type, 0)
+        if expected_ver <= 0:
+            continue
+        label_key = schema_version_label(db_type)
+        actual_ver = labels.get(label_key)
+        if actual_ver is None:
+            error_exit(
+                f"Container image '{image_ref}' is missing required label {label_key}"
+                f" (expected {db_type.upper()} schema version {expected_ver}). {remedy}"
+            )
+            return
+        if actual_ver != str(expected_ver):
+            error_exit(
+                f"Container image '{image_ref}' has label {label_key}={actual_ver}, which does"
+                f" not match expected {db_type.upper()} schema version ({expected_ver}). {remedy}"
+            )
+            return
+
+
+def verify_image_schema_labels(
+    config: DeploymentConfig, expected_versions: Mapping[str, int]
+) -> None:
+    """Verifies locally cached container images match expected schema version labels."""
+    container_cli = next((cli for cli in ("docker", "podman") if shutil.which(cli)), None)
+    if container_cli is None:
+        log_warning("No 'docker' or 'podman' on PATH; skipping local image schema label check.")
+        return
+
+    for image_name, schema_dbs in _SCHEMA_CHECKED_SERVICES:
+        image_ref = f"{config.image_registry}/{image_name}-{config.environment}:{config.image_tag}"
+        labels = _inspect_image_labels(container_cli, image_ref)
+        if labels is None:
+            log_warning(f"Image '{image_ref}' not cached locally; skipping schema label check.")
+            continue
+        _verify_single_image_labels(image_ref, labels, schema_dbs, expected_versions)
+
+
+def verify_schema_version_alignment(
+    config: DeploymentConfig,
+    migrate_hint: str = "pass --run-migrations or run the 'migrate' step",
+) -> None:
+    """Verifies Spanner database schemas and local image labels match repository versions."""
+    if config.database_backend == "postgres":
+        log_info("Skipping Spanner schema alignment check because database_backend is 'postgres'.")
+        return
+
+    log_info("Verifying Spanner schema version alignment before workload rollout...")
+    expected_versions: dict[str, int] = {}
+    for st in _iter_spanner_migration_statuses(config):
+        expected_versions[st.migrations_dir] = st.available_version
+        db_label = st.migrations_dir.upper()
+        if st.current_version < st.available_version:
+            error_exit(
+                f"Spanner {db_label} database '{st.db_name}' schema version ({st.current_version})"
+                f" is behind expected repository schema version ({st.available_version}). Apply"
+                f" pending migrations first ({migrate_hint}) before rolling out workloads."
+            )
+            return
+        if st.current_version > st.available_version:
+            error_exit(
+                f"Spanner {db_label} database '{st.db_name}' schema version ({st.current_version})"
+                f" is ahead of expected repository schema version ({st.available_version}). Roll"
+                " back database migrations or deploy matching images before rolling out workloads."
+            )
+            return
+
+    verify_image_schema_labels(config, expected_versions)
+
+
 def step_images(config: UpgradeConfig) -> None:
     """Rebuilds and pushes XMC microservice OCI images to Artifact Registry."""
     build_and_push_images(config)
@@ -362,6 +475,7 @@ def step_images(config: UpgradeConfig) -> None:
 
 def step_app(config: UpgradeConfig) -> None:
     """Upgrades XMC Kubernetes workloads via Cluster Toolkit gcluster CLI."""
+    verify_schema_version_alignment(config)
     log_info("Upgrading XMC Kubernetes application workloads using Cluster Toolkit...")
 
     ctk_dir = Path(f"ctk-out/{config.deployment_name}")
@@ -432,19 +546,8 @@ def resolve_deployment_name(service: str, namespace: str) -> str | None:
 # the ingestion-gateway workload). `rollout restart` is asynchronous, so the
 # rollouts overlap; the bridge re-reconciles its releases once its new pod
 # is up, so no rollout ordering is required.
-_RESTART_SERVICES: tuple[str, ...] = (
-    "xmc-bridge",
-    "actuator",
-    "dashboard-service",
-    "experiment-state-server",
-    "health-service",
-    "ingestion-gateway",
-    "log-monitor",
-    "reconciler",
-    "rod-data-provider",
-    "ui",
-    "xid-service",
-    "xmc-study-controller",
+_RESTART_SERVICES: tuple[str, ...] = tuple(
+    spec.deployment_name for spec in XMC_SERVICE_IMAGES if spec.deployment_name
 )
 
 
@@ -515,17 +618,7 @@ def step_verify(config: UpgradeConfig) -> None:
     )
     wait_for_deployments_ready(config)
     log_info("Running verification script...")
-
-    env = {
-        "ENVIRONMENT": config.environment,
-        "REGION": config.region,
-        "PROJECT_ID": config.project_id,
-        "LOG_MONITOR_DEPLOYMENT_ENABLED": (
-            "true" if config.log_monitor_deployment_enabled else "false"
-        ),
-    }
-
-    run_command([sys.executable, "./deploy/ctk_v2/verify_xmc.py"], env=env)
+    run_command([sys.executable, "./deploy/ctk_v2/verify_xmc.py"])
     log_success("XMC environment upgrade to current repository branch state verified successfully.")
 
 
@@ -564,6 +657,10 @@ def _build_resume_cmd(args: argparse.Namespace, config: UpgradeConfig, step: str
         cmd += " --run-migrations"
     if getattr(args, "profile_values", None):
         cmd += f" --profile-values {shlex.quote(args.profile_values)}"
+    if getattr(args, "component_profile", None):
+        cmd += f" --profile {shlex.quote(args.component_profile)}"
+    if getattr(args, "allow_preview_profile", False):
+        cmd += " --allow-preview-profile"
     step_flag = "--only" if args.only else "--start-from"
     return f"{cmd} {step_flag} {step}"
 
@@ -609,6 +706,10 @@ def run_upgrade(args: argparse.Namespace) -> None:
     config = load_config(args.config, run_migrations=args.run_migrations)
     if getattr(args, "profile_values", None):
         config = replace(config, profile_values=args.profile_values)
+    if getattr(args, "component_profile", None):
+        config = replace(config, component_profile=args.component_profile)
+    if getattr(args, "allow_preview_profile", False):
+        config = replace(config, allow_preview_profile=True)
     run_pipeline(args, config, STEPS)
 
 

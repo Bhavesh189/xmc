@@ -23,6 +23,11 @@ import os
 from pathlib import Path
 from typing import Any
 
+from test.e2e.lib.helm_deployer import (
+    restart_gateway_proxy,
+    run_helm_upgrade,
+    wait_for_deployment_rollouts,
+)
 from tools.common.tool_utils import log_error, log_info, log_success, run_command
 from tools.dev_env.chart_sanitizer import ChartSanitizer
 from tools.dev_env.cluster_diagnostics import ClusterDiagnostics
@@ -208,7 +213,7 @@ class HelmDeployer:
         log_info(f"Generated Helm values file: '{target_path}'")
         return target_path
 
-    def _check_dex_rollout(self, ctx: str, timeout_flag: str) -> None:
+    def _check_dex_rollout(self, ctx: str, timeout_seconds: int) -> None:
         """Checks rollout status for Dex in the 'dex' namespace if present."""
         check_dex_cmd = ["kubectl", "--context", ctx, "get", "deployment/dex", "-n", "dex"]
         if (
@@ -216,19 +221,7 @@ class HelmDeployer:
             == 0
         ):
             _LOGGER.debug("Checking rollout status for deployment/dex in namespace dex")
-            run_command(
-                [
-                    "kubectl",
-                    "--context",
-                    ctx,
-                    "rollout",
-                    "status",
-                    "deployment/dex",
-                    "-n",
-                    "dex",
-                    timeout_flag,
-                ]
-            )
+            wait_for_deployment_rollouts(ctx, "dex", ("dex",), timeout_seconds=timeout_seconds)
         else:
             _LOGGER.debug("Deployment dex not found in namespace dex, skipping rollout check")
 
@@ -279,30 +272,16 @@ class HelmDeployer:
             timeout_seconds: Maximum seconds to wait for each individual deployment rollout.
         """
         log_info(f"Waiting for rollout in namespace '{namespace}' ({timeout_seconds}s)...")
-        ctx, timeout_flag = self.kube_context, f"--timeout={timeout_seconds}s"
+        ctx = self.kube_context
         try:
-            self._check_dex_rollout(ctx, timeout_flag)
+            self._check_dex_rollout(ctx, timeout_seconds)
             deployments = self._discover_namespace_deployments(ctx, namespace)
             if not deployments:
                 log_info(f"No deployments found in namespace '{namespace}' to monitor.")
                 return
-            for dep in deployments:
-                _LOGGER.debug(
-                    "Checking rollout status for deployment/%s in namespace %s", dep, namespace
-                )
-                run_command(
-                    [
-                        "kubectl",
-                        "--context",
-                        ctx,
-                        "rollout",
-                        "status",
-                        f"deployment/{dep}",
-                        "-n",
-                        namespace,
-                        timeout_flag,
-                    ]
-                )
+            wait_for_deployment_rollouts(
+                ctx, namespace, deployments, timeout_seconds=timeout_seconds
+            )
             log_success("All core deployments rolled out successfully.")
         except Exception:
             try:
@@ -351,22 +330,19 @@ class HelmDeployer:
             val_file = self.generate_values_file()
         ctx = self.kube_context
         log_info(f"Deploying XMC Helm release to '{self.config.cluster_name}'...")
-        helm_cmd = [
-            "helm",
-            "upgrade",
-            "--install",
-            "xmc",
-            str(chart_dir),
-            "--kube-context",
-            ctx,
-            "--create-namespace",
-        ]
+        values_files: list[Path] = []
         local_values_file = chart_dir / "values-local.yaml"
         if local_values_file.is_file():
-            helm_cmd.extend(["-f", str(local_values_file)])
-        helm_cmd.extend(["-n", namespace, "-f", str(val_file)])
-        run_command(helm_cmd)
-        gw_cmd = ["kubectl", "--context", ctx, "rollout", "restart", "deployment/gateway-proxy"]
-        run_command(gw_cmd + ["-n", namespace], check=False)
+            values_files.append(local_values_file)
+        values_files.append(val_file)
+        run_helm_upgrade(
+            "xmc",
+            chart_dir,
+            context=ctx,
+            namespace=namespace,
+            values_files=values_files,
+            create_namespace=True,
+        )
+        restart_gateway_proxy(ctx, namespace=namespace)
         self.wait_for_rollouts(namespace=namespace, timeout_seconds=timeout)
         log_success("XMC Stack successfully deployed via Helm.")

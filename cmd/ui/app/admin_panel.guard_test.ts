@@ -13,7 +13,7 @@
 // limitations under the License.
 
 import { TestBed } from '@angular/core/testing';
-import { Router } from '@angular/router';
+import { ActivatedRouteSnapshot, Router, RouterStateSnapshot } from '@angular/router';
 import { firstValueFrom, Observable, of } from 'rxjs';
 
 import { adminPanelGuard } from './admin_panel.guard';
@@ -29,7 +29,9 @@ function setup() {
         return of(adminPanelAccessibleValue);
       },
     };
-    const routerSpy = jasmine.createSpyObj('Router', ['navigate']);
+    const routerSpy = {
+      navigate: vi.fn().mockName('Router.navigate'),
+    };
 
     setupModule({
       providers: [
@@ -53,14 +55,14 @@ describe('adminPanelGuard', () => {
     state.setAdminPanelAccessible(true);
 
     const resultOrObservable = TestBed.runInInjectionContext(() =>
-      adminPanelGuard({} as any, {} as any),
+      adminPanelGuard({} as ActivatedRouteSnapshot, {} as RouterStateSnapshot),
     );
     const result =
       resultOrObservable instanceof Observable
         ? await firstValueFrom(resultOrObservable)
         : resultOrObservable;
 
-    expect(result).toBeTrue();
+    expect(result).toBe(true);
     expect(state.routerSpy.navigate).not.toHaveBeenCalled();
   });
 
@@ -68,14 +70,14 @@ describe('adminPanelGuard', () => {
     state.setAdminPanelAccessible(false);
 
     const resultOrObservable = TestBed.runInInjectionContext(() =>
-      adminPanelGuard({} as any, {} as any),
+      adminPanelGuard({} as ActivatedRouteSnapshot, {} as RouterStateSnapshot),
     );
     const result =
       resultOrObservable instanceof Observable
         ? await firstValueFrom(resultOrObservable)
         : resultOrObservable;
 
-    expect(result).toBeFalse();
+    expect(result).toBe(false);
     expect(state.routerSpy.navigate).toHaveBeenCalledWith(['/']);
   });
 });

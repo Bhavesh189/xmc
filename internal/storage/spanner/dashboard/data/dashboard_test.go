@@ -15,12 +15,16 @@
 package data
 
 import (
+	"errors"
 	"testing"
 	"time"
 
 	"cloud.google.com/go/spanner"
+	"github.com/google/go-cmp/cmp"
 	"google.golang.org/protobuf/proto"
 	dpb "xmanager_cloud/api/protos/dashboard"
+	"xmanager_cloud/internal/grpcerr"
+	"xmanager_cloud/internal/storage/spanner/schema/dashboardschema"
 )
 
 func TestDashboardProtoToInsertMutations_Success(t *testing.T) {
@@ -52,8 +56,24 @@ func TestDashboardProtoToInsertMutations_Success(t *testing.T) {
 		t.Fatalf("DashboardProtoToInsertMutations failed: %v", err)
 	}
 
-	if len(mutations) != 2 {
-		t.Errorf("Expected 2 mutations (dashboard + chart link), got %d", len(mutations))
+	layoutBytes, err := proto.Marshal(dash.GetChartLayout())
+	if err != nil {
+		t.Fatalf("proto.Marshal(ChartLayout) failed: %v", err)
+	}
+	posBytes, err := proto.Marshal(dash.GetChartLayout().GetPositions()[0])
+	if err != nil {
+		t.Fatalf("proto.Marshal(GridPosition) failed: %v", err)
+	}
+	want := []*spanner.Mutation{
+		spanner.Insert(dashboardschema.DashboardsTableName,
+			[]string{"DashboardId", "Title", "Description", "Owner", "ChartLayout", "CreatedAt", "UpdatedAt"},
+			[]any{"test-data-1", "Test Dashboard Title", "Test Description", "user@example.com", layoutBytes, spanner.CommitTimestamp, spanner.CommitTimestamp}),
+		spanner.InsertOrUpdate(dashboardschema.DashboardChartsTableName,
+			[]string{"DashboardId", "DashboardChartId", "ChartId", "GridPosition", "CreatedAt"},
+			[]any{"test-data-1", "f47ac10b-58cc-4372-a567-0e02b2c3d479", "f47ac10b-58cc-4372-a567-0e02b2c3d479", posBytes, spanner.CommitTimestamp}),
+	}
+	if diff := cmp.Diff(want, mutations, cmp.AllowUnexported(spanner.Mutation{})); diff != "" {
+		t.Errorf("DashboardProtoToInsertMutations() mismatch (-want +got):\n%s", diff)
 	}
 }
 
@@ -76,6 +96,7 @@ func TestDashboardWithChartsToInsertMutations_Success(t *testing.T) {
 				Title:  "Loss",
 				Type:   dpb.PlotType_SCATTER,
 			},
+			nil,
 		},
 	}
 
@@ -141,6 +162,7 @@ func TestChartProtoToInsertMutations_Success(t *testing.T) {
 				Title:  "Loss",
 				Type:   dpb.PlotType_SCATTER,
 			},
+			nil,
 		},
 		PlotLayout: &dpb.LayoutSpec{
 			Type:    dpb.LayoutSpec_GRID,
@@ -153,8 +175,24 @@ func TestChartProtoToInsertMutations_Success(t *testing.T) {
 		t.Fatalf("ChartProtoToInsertMutations failed: %v", err)
 	}
 
-	if len(mutations) != 2 {
-		t.Errorf("Expected 2 mutations (chart + plot spec), got %d", len(mutations))
+	layoutBytes, err := proto.Marshal(chart.GetPlotLayout())
+	if err != nil {
+		t.Fatalf("proto.Marshal(PlotLayout) failed: %v", err)
+	}
+	plotBytes, err := proto.Marshal(chart.GetPlots()[0])
+	if err != nil {
+		t.Fatalf("proto.Marshal(PlotSpec) failed: %v", err)
+	}
+	want := []*spanner.Mutation{
+		spanner.Insert(dashboardschema.ChartsTableName,
+			[]string{"ChartId", "Title", "Description", "Xid", "Wid", "PlotLayout", "Owner", "CreatedAt", "UpdatedAt"},
+			[]any{"test-chart-data-1", "Test Chart Title", "Test Chart Description", int64(100), spanner.NullInt64{Int64: 1, Valid: true}, layoutBytes, "", spanner.CommitTimestamp, spanner.CommitTimestamp}),
+		spanner.InsertOrUpdate(dashboardschema.ChartPlotsTableName,
+			[]string{"ChartId", "PlotId", "Title", "PlotType", "PlotSpec"},
+			[]any{"test-chart-data-1", "plot-1", "Loss", int64(dpb.PlotType_SCATTER), plotBytes}),
+	}
+	if diff := cmp.Diff(want, mutations, cmp.AllowUnexported(spanner.Mutation{})); diff != "" {
+		t.Errorf("ChartProtoToInsertMutations() mismatch (-want +got):\n%s", diff)
 	}
 }
 
@@ -252,8 +290,8 @@ func TestDashboardProtoToInsertMutations_Nil(t *testing.T) {
 }
 
 func TestChartProtoToInsertMutations_Nil(t *testing.T) {
-	if _, err := ChartProtoToInsertMutations(nil); err == nil {
-		t.Errorf("ChartProtoToInsertMutations(nil) expected error, got nil")
+	if _, err := ChartProtoToInsertMutations(nil); !errors.Is(err, grpcerr.ErrInvalidArgument) {
+		t.Errorf("ChartProtoToInsertMutations(nil) error = %v, want %v", err, grpcerr.ErrInvalidArgument)
 	}
 }
 
@@ -313,30 +351,6 @@ func TestPlotSpecsToInsertMutations_Success(t *testing.T) {
 	}
 	if len(mutations) != 2 {
 		t.Errorf("Expected 2 mutations for 2 non-nil plots, got %d", len(mutations))
-	}
-}
-
-func TestArtifactChartRowToDeleteMutation_Nil(t *testing.T) {
-	if _, err := ArtifactChartRowToDeleteMutation(nil); err == nil {
-		t.Errorf("ArtifactChartRowToDeleteMutation(nil) expected error, got nil")
-	}
-}
-
-func TestArtifactChartRowToDeleteMutation_Success(t *testing.T) {
-	row, err := spanner.NewRow(
-		[]string{"ArtifactChartId", "ArtifactId", "WorkUnitId", "BitReversedXid"},
-		[]interface{}{"art-chart-1", int64(10), spanner.NullInt64{Int64: 2, Valid: true}, int64(999)},
-	)
-	if err != nil {
-		t.Fatalf("spanner.NewRow failed: %v", err)
-	}
-
-	mut, err := ArtifactChartRowToDeleteMutation(row)
-	if err != nil {
-		t.Fatalf("ArtifactChartRowToDeleteMutation failed: %v", err)
-	}
-	if mut == nil {
-		t.Fatalf("ArtifactChartRowToDeleteMutation returned nil mutation")
 	}
 }
 
@@ -763,5 +777,70 @@ func TestDashboardProtoToInsertMutations_LayoutPositionMatching(t *testing.T) {
 	// 1 Dashboard mutation + 2 DashboardCharts mutations = 3
 	if len(mutations) != 3 {
 		t.Fatalf("Expected 3 mutations, got %d", len(mutations))
+	}
+}
+
+func TestChartRowToProto_ExperimentLevelChart(t *testing.T) {
+	now := time.Now().UTC()
+	tests := []struct {
+		name    string
+		columns []string
+	}{
+		{name: "table column names", columns: []string{"ChartId", "Title", "Xid", "Wid", "CreatedAt", "UpdatedAt"}},
+		{name: "query generator aliases", columns: []string{"chart_id", "title", "xid", "wid", "created", "updated"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			row, err := spanner.NewRow(tc.columns, []interface{}{"c1", "Study", int64(100), spanner.NullInt64{}, now, now})
+			if err != nil {
+				t.Fatalf("spanner.NewRow failed: %v", err)
+			}
+
+			chart, err := ChartRowToProto(row, nil)
+			if err != nil {
+				t.Fatalf("ChartRowToProto failed: %v", err)
+			}
+			if chart.GetName() != "experiments/100/charts/c1" {
+				t.Errorf("chart.Name: got %q, want %q", chart.GetName(), "experiments/100/charts/c1")
+			}
+			if chart.GetWid() != 0 {
+				t.Errorf("chart.Wid: got %d, want 0 for a NULL Wid", chart.GetWid())
+			}
+		})
+	}
+}
+
+func TestWidToNullInt64(t *testing.T) {
+	tests := []struct {
+		name string
+		wid  int64
+		want spanner.NullInt64
+	}{
+		{name: "experiment-level chart", wid: 0, want: spanner.NullInt64{}},
+		{name: "work unit chart", wid: 7, want: spanner.NullInt64{Int64: 7, Valid: true}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := widToNullInt64(tc.wid); got != tc.want {
+				t.Errorf("widToNullInt64(%d) = %v, want %v", tc.wid, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestChartProtoToInsertMutations_ExperimentLevelChart(t *testing.T) {
+	chart := &dpb.Chart{
+		Name:  "experiments/100/charts/study",
+		Title: "Study",
+		Xid:   100,
+		Plots: []*dpb.PlotSpec{{PlotId: "study", Type: dpb.PlotType_PARALLEL_COORDINATES}},
+	}
+
+	mutations, err := ChartProtoToInsertMutations(chart)
+	if err != nil {
+		t.Fatalf("ChartProtoToInsertMutations failed: %v", err)
+	}
+	if len(mutations) != 2 {
+		t.Errorf("Expected 2 mutations (chart + plot spec), got %d", len(mutations))
 	}
 }

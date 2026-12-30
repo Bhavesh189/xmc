@@ -11,6 +11,9 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+
+//revive:disable:file-length-limit -- Spanner query planner, filter builder, and pagination; TODO: split by responsibility
+
 // Package querytools contains a query generation library for spanner queries.
 // It supports user-defined filtering using the AIP-160 syntax, query
 // planning to select the optimal table (or tables with joins) to satisfy the
@@ -675,27 +678,27 @@ func (q *queryGen) selectCandidateTables(userFilters map[string]TableField, user
 		return nil, status.Errorf(codes.FailedPrecondition, "no tables can satisfy base filters %v", q.baseFilters)
 	}
 
-	logging.Info(context.Background(), "Removing tables that don't have the fields to satisfy filters", "userFilters", filterNames(userFilters), "candidateTables", tableNames(candidateTables))
+	logging.Debug(context.Background(), "Removing tables that don't have the fields to satisfy filters", "userFilters", filterNames(userFilters), "candidateTables", tableNames(candidateTables))
 	for _, filter := range userFilters {
 		removeTableIfMissingField(filter, candidateTables)
 	}
-	logging.Info(context.Background(), "Available tables updated", "candidateTables", tableNames(candidateTables))
+	logging.Debug(context.Background(), "Available tables updated", "candidateTables", tableNames(candidateTables))
 	if len(candidateTables) == 0 {
 		return nil, status.Errorf(codes.FailedPrecondition, "no tables can satisfy all user filters %v and base filters %v", userFilters, q.baseFilters)
 	}
 
-	logging.Info(context.Background(), "Removing tables that don't satisfy the page token", "pageTokenFields", pageTokenNames(ptFields), "candidateTables", tableNames(candidateTables))
+	logging.Debug(context.Background(), "Removing tables that don't satisfy the page token", "pageTokenFields", pageTokenNames(ptFields), "candidateTables", tableNames(candidateTables))
 	for k := range ptFields {
 		removeTableIfMissingField(k, candidateTables)
 	}
-	logging.Info(context.Background(), "Available tables updated", "candidateTables", tableNames(candidateTables))
+	logging.Debug(context.Background(), "Available tables updated", "candidateTables", tableNames(candidateTables))
 	if len(candidateTables) == 0 {
 		return nil, status.Errorf(codes.InvalidArgument, "page token contains unsupported or mismatched fields %v for candidate tables", ptFields)
 	}
 
-	logging.Info(context.Background(), "Removing tables with null filtered fields that aren't satisfied by the base or user filters...")
+	logging.Debug(context.Background(), "Removing tables with null filtered fields that aren't satisfied by the base or user filters...")
 	removeIfNullFilterUnsatisfied(candidateTables, q.baseFilters, userFilters)
-	logging.Info(context.Background(), "Available tables updated", "candidateTables", tableNames(candidateTables))
+	logging.Debug(context.Background(), "Available tables updated", "candidateTables", tableNames(candidateTables))
 	if len(candidateTables) == 0 {
 		return nil, status.Errorf(codes.FailedPrecondition, "no tables can satisfy all user filters %v, base filters %v, and page token filters %v", userFilters, q.baseFilters, ptFields)
 	}
@@ -703,27 +706,27 @@ func (q *queryGen) selectCandidateTables(userFilters map[string]TableField, user
 }
 
 func chooseBestTable(candidateTables map[TableName]*candidateTable, baseFilters []TableField, userFilters map[string]TableField) TableView {
-	logging.Info(context.Background(), "Updating the heuristic for number of filter fields that make up the prefix of each candidate table's index...")
+	logging.Debug(context.Background(), "Updating the heuristic for number of filter fields that make up the prefix of each candidate table's index...")
 	updateNumFiltersIndexed(candidateTables, baseFilters, userFilters)
 
-	logging.Info(context.Background(), "Finding the best table to select from based on available tables", "candidateTables", tableNames(candidateTables))
+	logging.Debug(context.Background(), "Finding the best table to select from based on available tables", "candidateTables", tableNames(candidateTables))
 	var bestTable *candidateTable
 	for _, ct := range candidateTables {
 		if bestTable == nil {
-			logging.Info(context.Background(), "Setting table as best table", "bestTable", ct.t.Name)
+			logging.Debug(context.Background(), "Setting table as best table", "bestTable", ct.t.Name)
 			bestTable = ct
 			continue
 		}
 		if ct.numFiltersIndexed > bestTable.numFiltersIndexed {
-			logging.Info(context.Background(), "Setting table with more ordered indexes as best table", "candidateTable", ct.t.Name, "candidateNumFiltersIndexed", ct.numFiltersIndexed, "currentBestTable", bestTable.t.Name, "currentBestNumFiltersIndexed", bestTable.numFiltersIndexed)
+			logging.Debug(context.Background(), "Setting table with more ordered indexes as best table", "candidateTable", ct.t.Name, "candidateNumFiltersIndexed", ct.numFiltersIndexed, "currentBestTable", bestTable.t.Name, "currentBestNumFiltersIndexed", bestTable.numFiltersIndexed)
 			bestTable = ct
 			continue
 		}
 		if ct.numFiltersIndexed == bestTable.numFiltersIndexed && ct.t.Cost < bestTable.t.Cost {
-			logging.Info(context.Background(), "Setting table with lower cost as best table", "candidateTable", ct.t.Name, "candidateCost", ct.t.Cost, "currentBestTable", bestTable.t.Name, "currentBestCost", bestTable.t.Cost)
+			logging.Debug(context.Background(), "Setting table with lower cost as best table", "candidateTable", ct.t.Name, "candidateCost", ct.t.Cost, "currentBestTable", bestTable.t.Name, "currentBestCost", bestTable.t.Cost)
 			bestTable = ct
 		}
-		logging.Info(context.Background(), "Skipping candidate table", "candidateTable", ct.t.Name, "currentBestTable", bestTable.t.Name)
+		logging.Debug(context.Background(), "Skipping candidate table", "candidateTable", ct.t.Name, "currentBestTable", bestTable.t.Name)
 	}
 	return bestTable.t
 }
@@ -731,7 +734,7 @@ func chooseBestTable(candidateTables map[TableName]*candidateTable, baseFilters 
 func findSelectableInExistingJoins(sf TableField, joins []Join) (Member, bool) {
 	for _, jt := range joins {
 		if m, ok := jt.T.Fields[sf]; ok && m.Selectable {
-			logging.Info(context.Background(), "Join field is selectable from join table", "joinField", sf, "joinTable", jt.T.Name)
+			logging.Debug(context.Background(), "Join field is selectable from join table", "joinField", sf, "joinTable", jt.T.Name)
 			return m, true
 		}
 	}
@@ -751,23 +754,23 @@ func collectJoinsAndSelectMembers(fromTable TableView, selectFields, baseFilters
 		}
 	}
 
-	logging.Info(context.Background(), "Processing join fields", "joinFields", joinFields)
+	logging.Debug(context.Background(), "Processing join fields", "joinFields", joinFields)
 	var joins []Join
 	var selectMembers []Member
 	for _, sf := range joinFields {
-		logging.Info(context.Background(), "Looking for join field", "joinField", sf)
+		logging.Debug(context.Background(), "Looking for join field", "joinField", sf)
 		if m, ok := fromTable.Fields[sf]; ok && m.Selectable {
-			logging.Info(context.Background(), "Join field is selectable from table", "joinField", sf, "table", fromTable.Name)
+			logging.Debug(context.Background(), "Join field is selectable from table", "joinField", sf, "table", fromTable.Name)
 			if sfs[sf] {
-				logging.Info(context.Background(), "Join field is in select fields, adding to select members", "joinField", sf)
+				logging.Debug(context.Background(), "Join field is in select fields, adding to select members", "joinField", sf)
 				selectMembers = append(selectMembers, m)
 			}
 			continue
 		}
-		logging.Info(context.Background(), "Join field not selectable from table, checking existing joins", "joinField", sf, "fromTable", fromTable.Name, "existingJoins", relationshipTableNames(joins))
+		logging.Debug(context.Background(), "Join field not selectable from table, checking existing joins", "joinField", sf, "fromTable", fromTable.Name, "existingJoins", relationshipTableNames(joins))
 		if m, ok := findSelectableInExistingJoins(sf, joins); ok {
 			if sfs[sf] {
-				logging.Info(context.Background(), "Join field is in select fields, adding to select members", "joinField", sf)
+				logging.Debug(context.Background(), "Join field is in select fields, adding to select members", "joinField", sf)
 				selectMembers = append(selectMembers, m)
 			}
 			continue
@@ -822,15 +825,19 @@ func appendSelectMembersClause(stmt queryfilter.Statement, selectMembers []Membe
 		if sf.NeedGroupBy {
 			needGroupBy = true
 		}
-		selectSQL := sf.QueryLiteral
-		if sf.SelectSQLString != safesql.EmptyString() {
-			selectSQL = sf.SelectSQLString
-		}
+		selectSQL := memberSelectSQL(sf)
 		stmt.AppendSQL(selectSQL)
 		selectedMembers[selectSQL] = selectIdx
 		selectIdx++
 	}
 	return selectedMembers, selectIdx, needGroupBy
+}
+
+func memberSelectSQL(m Member) safesql.TrustedSQLString {
+	if m.SelectSQLString != safesql.EmptyString() {
+		return m.SelectSQLString
+	}
+	return m.QueryLiteral
 }
 
 func buildOrderByAndPageTokenFields(fromTable TableView, userOrderBy []UserOrderedIndex, equalityFilters map[TableField]bool) ([]UserOrderedIndex, []UserOrderedIndex) {
@@ -868,17 +875,18 @@ func (q *queryGen) appendPageTokenSelects(stmt queryfilter.Statement, fromTable 
 		if !ok {
 			return nil, status.Errorf(codes.Internal, "%s", fmt.Sprintf("unable to find field %v in table %v", t, fromTable))
 		}
-		if index, ok := selectedMembers[f.QueryLiteral]; q.options.deduplicateSelects && ok {
+		selectSQL := memberSelectSQL(f)
+		if index, ok := selectedMembers[selectSQL]; q.options.deduplicateSelects && ok {
 			tfToIdx[t.TableField] = index
 			continue
 		}
 		if selectIdx > 0 {
 			stmt.AppendSQL(safesql.New(", "))
 		}
-		stmt.AppendSQL(f.QueryLiteral)
+		stmt.AppendSQL(selectSQL)
 		tfToIdx[t.TableField] = selectIdx
 		if q.options.deduplicateSelects {
-			selectedMembers[f.QueryLiteral] = selectIdx
+			selectedMembers[selectSQL] = selectIdx
 		}
 		selectIdx++
 	}
@@ -1245,7 +1253,7 @@ func removeIfNullFilterUnsatisfied(candidateTables map[TableName]*candidateTable
 			}
 		}
 		if hasNullFiltered && !isFilteringOnNF {
-			logging.Info(context.Background(), "Removing table without filters on null filtered fields", "table", ct.t.Name)
+			logging.Debug(context.Background(), "Removing table without filters on null filtered fields", "table", ct.t.Name)
 			delete(candidateTables, i)
 		}
 	}
@@ -1280,7 +1288,7 @@ func updateNumFiltersIndexed(candidateTables map[TableName]*candidateTable, base
 			// order, we stop counting.
 			break
 		}
-		logging.Info(context.Background(), "Candidate table index prefix count", "table", ct.t.Name, "numFiltersIndexed", ct.numFiltersIndexed)
+		logging.Debug(context.Background(), "Candidate table index prefix count", "table", ct.t.Name, "numFiltersIndexed", ct.numFiltersIndexed)
 	}
 }
 
@@ -1288,7 +1296,7 @@ func updateNumFiltersIndexed(candidateTables map[TableName]*candidateTable, base
 func removeTableIfMissingField(filter TableField, candidateTables map[TableName]*candidateTable) {
 	for i, ct := range candidateTables {
 		if _, ok := ct.t.Fields[filter]; !ok {
-			logging.Info(context.Background(), "Table does not contain field, removing it", "table", ct.t.Name, "field", filter)
+			logging.Debug(context.Background(), "Table does not contain field, removing it", "table", ct.t.Name, "field", filter)
 			delete(candidateTables, i)
 			continue
 		}
@@ -1365,14 +1373,14 @@ func checkCandidateTableOrderBy(t TableView, userOrderBy []UserOrderedIndex, opt
 }
 
 func resolveJoinFieldFromRelationships(sf TableField, sfs map[TableField]bool, fromTable TableView, joins *[]Join, selectMembers *[]Member) (bool, error) {
-	logging.Info(context.Background(), "Join field not in existing joins, checking prospective joins", "joinField", sf, "prospectiveJoins", relationshipTableNames(fromTable.Relationships))
+	logging.Debug(context.Background(), "Join field not in existing joins, checking prospective joins", "joinField", sf, "prospectiveJoins", relationshipTableNames(fromTable.Relationships))
 	for _, jt := range fromTable.Relationships {
 		m, ok := jt.T.Fields[sf]
 		if ok && m.Selectable {
 			*joins = append(*joins, jt)
-			logging.Info(context.Background(), "Join field is selectable from join table", "joinField", sf, "joinTable", jt.T.Name)
+			logging.Debug(context.Background(), "Join field is selectable from join table", "joinField", sf, "joinTable", jt.T.Name)
 			if sfs[sf] {
-				logging.Info(context.Background(), "Join field is in select fields, adding to select members", "joinField", sf)
+				logging.Debug(context.Background(), "Join field is in select fields, adding to select members", "joinField", sf)
 				*selectMembers = append(*selectMembers, m)
 			}
 			return true, nil

@@ -145,7 +145,10 @@ func (s *Storage) newTransaction(tx pgdb.DBTX) *storage.Transaction {
 	return &storage.Transaction{
 		WorkUnits:      s.workUnitRepository.WithTx(tx),
 		Experiments:    s.experimentRepository.WithTx(tx),
+		Artifacts:      s.artifactRepository.WithTx(tx),
+		Charts:         s.dashboardRepository.WithTx(tx),
 		XIDs:           s.xidRepository.WithTx(tx),
+		Operations:     s.operationRepository.WithTx(tx),
 		StatusMessages: s.statusMessageRepository.WithTx(tx),
 		StatusHistory:  s.statusHistoryRepository.WithTx(tx),
 		PauseState:     s.pauseStateRepository.WithTx(tx),

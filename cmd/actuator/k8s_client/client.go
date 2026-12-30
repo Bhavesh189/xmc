@@ -33,6 +33,7 @@ import (
 	runtimeclient "sigs.k8s.io/controller-runtime/pkg/client"
 	esspb "xmanager_cloud/api/protos/experiment"
 	actuatortaskpb "xmanager_cloud/api/protos/task_queue"
+	"xmanager_cloud/cmd/actuator/actuationerrors"
 	preconditionsvalidator "xmanager_cloud/cmd/actuator/k8s_client/preconditions_validator"
 	constants "xmanager_cloud/internal/kubernetes/common/constants"
 	"xmanager_cloud/internal/logging"
@@ -56,6 +57,9 @@ type ActuatorRuntimeConfig struct {
 
 	// Decides whether pods can run with host networking when requested.
 	AllowHostNetwork bool
+
+	// Kubernetes namespace containing cluster-level Component CRs (defaults to "xmc" when empty).
+	ComponentsNamespace string
 }
 
 // Priorities holds experiment and work unit priorities.
@@ -168,6 +172,11 @@ func (c *Client) executeWorkUnitAction(ctx context.Context, payload *actuatortas
 			return fmt.Errorf("failed to %s JobSet for target %q: %w", actionName, payload.GetTarget(), err)
 		}
 		return nil
+	}
+
+	if err != nil && actuationerrors.IsRetryable(err) {
+		logging.Warn(ctx, fmt.Sprintf("Retryable failure to %s JobSet for target; leaving operation open", actionName), "target", payload.GetTarget(), "error", err)
+		return fmt.Errorf("failed to %s JobSet for target %q: %w", actionName, payload.GetTarget(), err)
 	}
 
 	if uErr := c.updateOperation(ctx, payload, err); uErr != nil {

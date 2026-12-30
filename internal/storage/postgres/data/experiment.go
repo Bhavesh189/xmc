@@ -28,43 +28,47 @@ import (
 
 // ExperimentRow represents a row in the PostgreSQL Experiments table.
 type ExperimentRow struct {
-	Xid            int64              `db:"xid"`
-	Title          string             `db:"title"`
-	Creator        string             `db:"creator"`
-	Priority       int64              `db:"priority"`
-	Urls           [][]byte           `db:"urls"`
-	Tags           []string           `db:"tags"`
-	Notes          string             `db:"notes"`
-	Resources      [][]byte           `db:"resources"`
-	Status         []byte             `db:"status"`
-	ActiveState    int64              `db:"activestate"`
-	LaunchState    int64              `db:"launchstate"`
-	CreateTime     time.Time          `db:"createtime"`
-	UpdateTime     time.Time          `db:"updatetime"`
-	CompleteTime   pgtype.Timestamptz `db:"completetime"`
-	ExperimentType int64              `db:"experimenttype"`
-	StudyConfig    []byte             `db:"studyconfig"`
+	Xid                      int64              `db:"xid"`
+	Title                    string             `db:"title"`
+	Creator                  string             `db:"creator"`
+	Priority                 int64              `db:"priority"`
+	Urls                     [][]byte           `db:"urls"`
+	Tags                     []string           `db:"tags"`
+	Notes                    string             `db:"notes"`
+	Resources                [][]byte           `db:"resources"`
+	Status                   []byte             `db:"status"`
+	ActiveState              int64              `db:"activestate"`
+	LaunchState              int64              `db:"launchstate"`
+	CreateTime               time.Time          `db:"createtime"`
+	UpdateTime               time.Time          `db:"updatetime"`
+	CompleteTime             pgtype.Timestamptz `db:"completetime"`
+	ExperimentType           int64              `db:"experimenttype"`
+	StudyConfig              []byte             `db:"studyconfig"`
+	StudyFinalizationPending bool               `db:"studyfinalizationpending"`
+	StudyResult              []byte             `db:"studyresult"`
 }
 
 // GetInsertArgs returns the strict named arguments required by the Experiments INSERT statement.
 func (r ExperimentRow) GetInsertArgs() pgx.StrictNamedArgs {
 	return pgx.StrictNamedArgs{
-		"xid":            r.Xid,
-		"title":          r.Title,
-		"creator":        r.Creator,
-		"priority":       r.Priority,
-		"urls":           r.Urls,
-		"tags":           r.Tags,
-		"notes":          r.Notes,
-		"resources":      r.Resources,
-		"status":         r.Status,
-		"activestate":    r.ActiveState,
-		"launchstate":    r.LaunchState,
-		"createtime":     r.CreateTime,
-		"updatetime":     r.UpdateTime,
-		"completetime":   r.CompleteTime,
-		"experimenttype": r.ExperimentType,
-		"studyconfig":    r.StudyConfig,
+		"xid":                      r.Xid,
+		"title":                    r.Title,
+		"creator":                  r.Creator,
+		"priority":                 r.Priority,
+		"urls":                     r.Urls,
+		"tags":                     r.Tags,
+		"notes":                    r.Notes,
+		"resources":                r.Resources,
+		"status":                   r.Status,
+		"activestate":              r.ActiveState,
+		"launchstate":              r.LaunchState,
+		"createtime":               r.CreateTime,
+		"updatetime":               r.UpdateTime,
+		"completetime":             r.CompleteTime,
+		"experimenttype":           r.ExperimentType,
+		"studyconfig":              r.StudyConfig,
+		"studyfinalizationpending": r.StudyFinalizationPending,
+		"studyresult":              r.StudyResult,
 	}
 }
 
@@ -84,12 +88,14 @@ func (r ExperimentRow) GetUpdateArgs() pgx.StrictNamedArgs {
 // GetStatusUpdateArgs returns the strict named arguments required by the Experiments status UPDATE statement.
 func (r ExperimentRow) GetStatusUpdateArgs() pgx.StrictNamedArgs {
 	return pgx.StrictNamedArgs{
-		"xid":          r.Xid,
-		"status":       r.Status,
-		"activestate":  r.ActiveState,
-		"launchstate":  r.LaunchState,
-		"updatetime":   r.UpdateTime,
-		"completetime": r.CompleteTime,
+		"xid":                      r.Xid,
+		"status":                   r.Status,
+		"activestate":              r.ActiveState,
+		"launchstate":              r.LaunchState,
+		"updatetime":               r.UpdateTime,
+		"completetime":             r.CompleteTime,
+		"studyfinalizationpending": r.StudyFinalizationPending,
+		"studyresult":              r.StudyResult,
 	}
 }
 
@@ -116,6 +122,10 @@ func ExperimentRowToProto(row ExperimentRow) (*essmsgpb.Experiment, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to unmarshal Status: %w", err)
 	}
+	if status == nil {
+		status = &essmsgpb.ExperimentStatus{}
+	}
+	status.StudyFinalizationPending = row.StudyFinalizationPending
 	exp := &essmsgpb.Experiment{
 		Name:           validator.ConstructExperimentName(row.Xid),
 		Title:          row.Title,
@@ -140,6 +150,13 @@ func ExperimentRowToProto(row ExperimentRow) (*essmsgpb.Experiment, error) {
 			return nil, fmt.Errorf("failed to unmarshal StudyConfig: %w", err)
 		}
 		exp.TypeConfig = &essmsgpb.Experiment_StudyConfig{StudyConfig: studyConfig}
+	}
+	if row.StudyResult != nil {
+		studyResult, err := UnmarshalProto[essmsgpb.StudyResult](row.StudyResult)
+		if err != nil {
+			return nil, fmt.Errorf("failed to unmarshal StudyResult: %w", err)
+		}
+		exp.StudyResult = studyResult
 	}
 	return exp, nil
 }
@@ -166,6 +183,10 @@ func ExperimentProtoToRow(exp *essmsgpb.Experiment) (ExperimentRow, error) {
 	if err != nil {
 		return ExperimentRow{}, fmt.Errorf("failed to marshal StudyConfig: %w", err)
 	}
+	studyResult, err := MarshalNullableProto(exp.GetStudyResult())
+	if err != nil {
+		return ExperimentRow{}, fmt.Errorf("failed to marshal StudyResult: %w", err)
+	}
 	tags := slices.Clone(exp.GetTags())
 	if tags == nil {
 		tags = []string{}
@@ -175,22 +196,24 @@ func ExperimentProtoToRow(exp *essmsgpb.Experiment) (ExperimentRow, error) {
 		completeTime = pgtype.Timestamptz{Time: exp.GetCompleteTime().AsTime(), Valid: true}
 	}
 	return ExperimentRow{
-		Xid:            xid,
-		Title:          exp.GetTitle(),
-		Creator:        exp.GetCreator(),
-		Priority:       int64(exp.GetPriority()),
-		Urls:           urls,
-		Tags:           tags,
-		Notes:          exp.GetNotes(),
-		Resources:      resources,
-		Status:         statusBytes,
-		ActiveState:    int64(exp.GetStatus().GetActiveState()),
-		LaunchState:    int64(exp.GetStatus().GetLaunchState()),
-		CreateTime:     exp.GetCreateTime().AsTime(),
-		UpdateTime:     exp.GetUpdateTime().AsTime(),
-		CompleteTime:   completeTime,
-		ExperimentType: int64(exp.GetExperimentType()),
-		StudyConfig:    studyConfig,
+		Xid:                      xid,
+		Title:                    exp.GetTitle(),
+		Creator:                  exp.GetCreator(),
+		Priority:                 int64(exp.GetPriority()),
+		Urls:                     urls,
+		Tags:                     tags,
+		Notes:                    exp.GetNotes(),
+		Resources:                resources,
+		Status:                   statusBytes,
+		ActiveState:              int64(exp.GetStatus().GetActiveState()),
+		LaunchState:              int64(exp.GetStatus().GetLaunchState()),
+		CreateTime:               exp.GetCreateTime().AsTime(),
+		UpdateTime:               exp.GetUpdateTime().AsTime(),
+		CompleteTime:             completeTime,
+		ExperimentType:           int64(exp.GetExperimentType()),
+		StudyConfig:              studyConfig,
+		StudyFinalizationPending: exp.GetStatus().GetStudyFinalizationPending(),
+		StudyResult:              studyResult,
 	}, nil
 }
 

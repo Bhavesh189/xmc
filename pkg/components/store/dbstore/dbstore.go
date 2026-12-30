@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//revive:disable:file-length-limit -- storage-backed component store implementation; TODO: split by entity
+
 // Package dbstore provides a storage.Storage-backed implementation of store.Store.
 package dbstore
 
@@ -119,6 +121,7 @@ func (s *Store) readUnchangedIntent(ctx context.Context, canonicalName string, s
 	// makes the intent's dependencies differ and the plan a write; the read-write fallback then
 	// rejects it authoritatively.
 	if plan, err := ownership.PlanIntent(canonicalName, rec, spec, labels, deps, desiredGen, src); err != nil || plan.Write != ownership.WriteNothing {
+		//nolint:nilerr // Non-fence PlanIntent rejections and writes fall back to the authoritative read-write transaction.
 		return nil, false, nil
 	}
 	return store.CloneRecord(rec), true, nil
@@ -265,6 +268,7 @@ func (s *Store) updateExistingIntentTx(
 		statusProto = &componentspb.ComponentAccessStatus{}
 	}
 	statusProto.State = componentspb.ComponentState_COMPONENT_STATE_PENDING_RECONCILIATION
+	statusProto.Ready = false
 
 	rec := &store.ComponentRecord{
 		ComponentID:        existingRec.ComponentID,
@@ -457,6 +461,7 @@ func transitionToDisablingTx(ctx context.Context, txRepo storage.ComponentTxRepo
 			statusProto = proto.Clone(statusProto).(*componentspb.ComponentAccessStatus)
 		}
 		statusProto.State = componentspb.ComponentState_COMPONENT_STATE_DISABLING
+		statusProto.Ready = false
 		statusProto.LastTransitionTime = timestamppb.New(now)
 
 		if err := txRepo.UpdateComponentState(ctx, rec.ComponentID, componentspb.ComponentState_COMPONENT_STATE_DISABLING, statusProto); err != nil {
@@ -503,6 +508,7 @@ func (s *Store) CompleteDeactivation(ctx context.Context, name string, force boo
 			statusProto = proto.Clone(statusProto).(*componentspb.ComponentAccessStatus)
 		}
 		statusProto.State = componentspb.ComponentState_COMPONENT_STATE_DISABLED
+		statusProto.Ready = false
 		statusProto.LastTransitionTime = timestamppb.New(now)
 
 		if err := tx.Components.UpdateComponentState(ctx, rec.ComponentID, componentspb.ComponentState_COMPONENT_STATE_DISABLED, statusProto); err != nil {
@@ -519,8 +525,8 @@ func (s *Store) CompleteDeactivation(ctx context.Context, name string, force boo
 	return nil
 }
 
-// UpdateObservedGeneration synchronizes actual component access, generation, and state.
-func (s *Store) UpdateObservedGeneration(ctx context.Context, name string, observedGen int64, access *componentspb.ComponentAccessStatus, state componentspb.ComponentState, statusMsg string, src ...store.RequestSource) (*store.ComponentRecord, error) {
+// UpdateObservedGeneration synchronizes actual component access, generation, state, and readiness.
+func (s *Store) UpdateObservedGeneration(ctx context.Context, name string, observedGen int64, access *componentspb.ComponentAccessStatus, state componentspb.ComponentState, statusMsg string, ready *bool, src ...store.RequestSource) (*store.ComponentRecord, error) {
 	canonicalName, reqSrc, err := ownership.ValidateUpdateObservedArgs(name, observedGen, src)
 	if err != nil {
 		return nil, err
@@ -545,7 +551,7 @@ func (s *Store) UpdateObservedGeneration(ctx context.Context, name string, obser
 
 		// An unchanged heartbeat writes only the owner columns, refreshing SourceLastSeenTime of a
 		// sourced call, and keeps UpdateTime.
-		unchanged = !store.ApplyObservation(rec, observedGen, access, state, statusMsg)
+		unchanged = !store.ApplyObservation(rec, observedGen, access, state, statusMsg, ready)
 		if !unchanged {
 			if err := tx.Components.UpdateComponentObservation(ctx, rec, state != componentspb.ComponentState_COMPONENT_STATE_UNSPECIFIED); err != nil {
 				return err
@@ -632,6 +638,7 @@ func softDeleteTargetsTx(ctx context.Context, txRepo storage.ComponentTxReposito
 			target.Status = &componentspb.ComponentAccessStatus{}
 		}
 		target.Status.State = componentspb.ComponentState_COMPONENT_STATE_DELETED
+		target.Status.Ready = false
 		target.Status.LastTransitionTime = timestamppb.New(now)
 
 		if policy != componentspb.DeletionPolicy_DELETION_POLICY_UNSPECIFIED && target.Spec != nil {

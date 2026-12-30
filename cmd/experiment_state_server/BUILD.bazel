@@ -45,7 +45,6 @@ go_library(
         "//pkg/components/store/memory",
         "@com_github_grpc_ecosystem_grpc_gateway_v2//runtime",
         "@com_github_prometheus_client_golang//prometheus/promhttp",
-        "@org_golang_google_api//cloudidentity/v1beta1",
         "@org_golang_google_api//option",
         "@org_golang_google_grpc//:grpc",
         "@org_golang_google_grpc//credentials/insecure",
@@ -77,6 +76,7 @@ go_binary(
 oci_image_for_service(
     name = "experiment_state_server_image",
     binary = ":experiment_state_server",
+    schema_versions = {"ess": "//internal/storage/spanner/migrations/version:ess_version_txt"},
 )
 
 # Regression check that the image guard detects the mockauth-tagged dev binary.

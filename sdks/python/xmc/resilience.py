@@ -139,6 +139,23 @@ def parse_and_log_terminal_diagnostic(
     exc: Exception | None = None,
 ) -> None:
     """Parses gateway's structured JSON diagnostic body and logs CRITICAL error details."""
+    if 300 <= status_code < 400:
+        logger.critical(
+            "HTTP redirect (%d) is not followed; use https:// for the gateway URL. Diagnostic body: %s",
+            status_code,
+            response_body,
+        )
+        return
+
+    if status_code in (401, 403):
+        logger.critical(
+            "Authentication error (HTTP %d): %s. Verify XMC_API_KEY is set to a valid token; metrics batch discarded. Diagnostic body: %s",
+            status_code,
+            exc or "Unauthorized",
+            response_body,
+        )
+        return
+
     if _log_failed_records_diagnostic(status_code, response_body):
         return
 
@@ -169,6 +186,26 @@ def _extract_response_body(exc: Exception) -> str | None:
     return body
 
 
+_TRANSIENT_EXCEPTION_TYPES = (
+    XMCNetworkError,
+    TimeoutError,
+    socket.timeout,
+    urllib.error.URLError,
+    ConnectionError,
+    OSError,
+)
+
+
+def _classify_status_code(
+    status_code: int, response_body: str | None
+) -> tuple[str, int, str | None] | None:
+    if status_code == 429 or 500 <= status_code <= 599:
+        return "transient", status_code, response_body
+    if 300 <= status_code < 500:
+        return "terminal", status_code, response_body
+    return None
+
+
 def classify_outcome(
     result_or_exc: Any,
 ) -> tuple[str, int | None, str | None]:
@@ -177,12 +214,16 @@ def classify_outcome(
     Returns:
         Tuple of (classification, status_code, response_body).
     """
-    if result_or_exc == SendResult.INVALID_PAYLOAD:
-        return "terminal", 400, None
-    if result_or_exc == SendResult.TRANSIENT_FAILURE:
-        return "transient", 500, None
-    if not isinstance(result_or_exc, Exception):
-        return "transient", None, None
+    if result_or_exc in (SendResult.REDIRECT, SendResult.UNAUTHORIZED, SendResult.INVALID_PAYLOAD):
+        terminal_code = (
+            301
+            if result_or_exc == SendResult.REDIRECT
+            else (401 if result_or_exc == SendResult.UNAUTHORIZED else 400)
+        )
+        return "terminal", terminal_code, None
+    if result_or_exc == SendResult.TRANSIENT_FAILURE or not isinstance(result_or_exc, Exception):
+        code = 500 if result_or_exc == SendResult.TRANSIENT_FAILURE else None
+        return "transient", code, None
 
     exc = result_or_exc
     if isinstance(exc, (TypeError, KeyError, AttributeError, ValueError)):
@@ -195,23 +236,12 @@ def classify_outcome(
     )
     response_body = _extract_response_body(exc)
 
-    if status_code is not None:
-        if status_code == 429 or 500 <= status_code <= 599:
-            return "transient", status_code, response_body
-        if 400 <= status_code < 500:
-            return "terminal", status_code, response_body
-
-    if isinstance(
-        exc,
-        (
-            XMCNetworkError,
-            TimeoutError,
-            socket.timeout,
-            urllib.error.URLError,
-            ConnectionError,
-            OSError,
-        ),
+    if status_code is not None and (
+        classified := _classify_status_code(status_code, response_body)
     ):
+        return classified
+
+    if isinstance(exc, _TRANSIENT_EXCEPTION_TYPES):
         return "transient", status_code, response_body
 
     return "transient", None, None

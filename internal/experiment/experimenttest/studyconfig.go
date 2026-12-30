@@ -15,7 +15,10 @@
 // Package experimenttest provides experiment test fixtures shared across packages.
 package experimenttest
 
-import essmsgpb "xmanager_cloud/api/protos/experiment"
+import (
+	structpb "google.golang.org/protobuf/types/known/structpb"
+	essmsgpb "xmanager_cloud/api/protos/experiment"
+)
 
 // StudyConfig returns a new valid single-objective study config that uses every parameter type.
 // Derive variants with prototest.Modify.
@@ -45,5 +48,30 @@ func StudyConfig() *essmsgpb.StudyConfig {
 		MaxTrialBudget:    10,
 		Algorithm:         "RANDOM_SEARCH",
 		MaxParallelTrials: 2,
+		TrialTemplate: &essmsgpb.TrialTemplate{
+			Priority: essmsgpb.Priority_NORMAL,
+			Executable: &essmsgpb.Executable{
+				SchedulingConstraints: &essmsgpb.SchedulingConstraints{QueueName: "default-queue"},
+				Type: &essmsgpb.Executable_Jobset{Jobset: &essmsgpb.JobSetExecutable{Jobs: []*essmsgpb.KubernetesJob{{
+					Name:     "trainer",
+					Replicas: 1,
+					Spec: &essmsgpb.ExecutableSpec{
+						DockerImage: "gcr.io/example/trainer:v1",
+						ArgsList:    []string{"--epochs=10"},
+						Resources:   &essmsgpb.ResourceSet{Resources: &essmsgpb.ResourceSet_CpuResources{CpuResources: &essmsgpb.CpuResources{CpuMillicores: 1000, MemoryBytes: 1 << 30}}},
+					},
+				}}}},
+			},
+		},
 	}
+}
+
+// TrialParameters returns new valid trial parameters for StudyConfig, one value per parameter.
+func TrialParameters() *structpb.Struct {
+	return &structpb.Struct{Fields: map[string]*structpb.Value{
+		"learning_rate": structpb.NewNumberValue(0.01),
+		"batch_size":    structpb.NewNumberValue(32),
+		"optimizer":     structpb.NewStringValue("adam"),
+		"dropout":       structpb.NewNumberValue(0.2),
+	}}
 }

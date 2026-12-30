@@ -12,25 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import { TestModuleMetadata } from '@angular/core/testing';
+import 'vitest';
 
-declare global {
-  const require: {
-    context(
-      path: string,
-      deep?: boolean,
-      filter?: RegExp,
-    ): {
-      keys(): string[];
-      <T>(id: string): T;
-    };
-  };
+interface ObservableMatchers<R = unknown> {
+  toEmit(expectedValue: unknown): Promise<R>;
+  toEmitSequence(expectedSequence: unknown[]): Promise<R>;
+  toHaveNeverEmitted(): Promise<R>;
+}
 
-  namespace jasmine {
-    interface AsyncMatchers<T, U> {
-      toEmit(expectedValue: any): Promise<void>;
-      toEmitSequence(expectedSequence: any[]): Promise<void>;
-      toHaveNeverEmitted(): Promise<void>;
-    }
-  }
+declare module 'vitest' {
+  // eslint-disable-next-line @typescript-eslint/no-empty-object-type
+  interface Assertion<T = unknown> extends ObservableMatchers<void> {}
+  // eslint-disable-next-line @typescript-eslint/no-empty-object-type
+  interface AsymmetricMatchersContaining extends ObservableMatchers {}
 }

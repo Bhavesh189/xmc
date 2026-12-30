@@ -29,7 +29,11 @@ xid_custom_image: "xid_service_image:latest"
 actuator_custom_image: "actuator_image:latest"
 reconciler_custom_image: "reconciler_image:latest"
 ess_custom_image: "experiment_state_server_image:latest"
+health_service_custom_image: "health_service_image:latest"
+dashboard_service_custom_image: "dashboard_service_image:latest"
+rod_custom_image: "rod_data_provider_image:latest"
 xmc_bridge_custom_image: "xmc_bridge_image:latest"
+postgres_migrator_custom_image: "postgres_migrator_image:latest"
 
 # ingestion-gateway is actuated via the embedded stable-2026a Component chart (not built in KinD);
 # empty clears values.yaml's YOUR_GCP_PROJECT_ID placeholder so xmc-bridge falls back to the chart default.
@@ -48,6 +52,18 @@ essDeployment:
 
 logMonitorDeployment:
   enabled: false
+
+gateway:
+  enabled: false
+  gke:
+    enabled: false
+
+vpa:
+  enabled: false
+
+certs:
+  validator:
+    existingSecret: "validation-secret"
 
 auth:
   disableAuthentication: false
@@ -77,3 +93,12 @@ ui:
   enabled: true
   image: "ui-image:latest"
   apiUrl: "http://localhost:8080/v1"
+
+# Lower default container requests injected by cpu-queue LimitRange so local KinD
+# clusters and 2-vCPU CI runners are not starved by work unit pods.
+queues:
+  cpu:
+    limits:
+      defaultRequest:
+        cpu: "50m"
+        memory: "64Mi"

@@ -13,17 +13,21 @@
 // limitations under the License.
 
 import { TestBed } from '@angular/core/testing';
-import { Router } from '@angular/router';
-import { of, throwError } from 'rxjs';
+import { ActivatedRouteSnapshot, Router, RouterStateSnapshot } from '@angular/router';
+import { firstValueFrom, Observable, of, throwError } from 'rxjs';
 
 import { authGuard } from './auth.guard';
-import { AuthService } from './service/auth.service';
+import { AuthService, UserResponse } from './service/auth.service';
 import { cleanState, setupModule } from './testing/test';
 
 function setup() {
   return cleanState(() => {
-    const authServiceSpy = jasmine.createSpyObj('AuthService', ['getUser']);
-    const routerSpy = jasmine.createSpyObj('Router', ['navigate']);
+    const authServiceSpy = {
+      getUser: vi.fn().mockName('AuthService.getUser'),
+    };
+    const routerSpy = {
+      navigate: vi.fn().mockName('Router.navigate'),
+    };
 
     setupModule({
       providers: [
@@ -41,39 +45,46 @@ function setup() {
 describe('authGuard', () => {
   const state = setup();
 
-  it('should return true if user is logged in', (done) => {
-    state.authServiceSpy.getUser.and.returnValue(of({ email: 'user@example.com' } as any));
+  it('should return true if user is logged in', async () => {
+    const mockUser: UserResponse = {
+      email: 'user@example.com',
+      name: 'Test User',
+      pictureUrl: 'pic.jpg',
+      sessionExpiresAt: 12345,
+      allowedDomains: ['example.com'],
+    };
+    state.authServiceSpy.getUser.mockReturnValue(of(mockUser));
 
-    const result = TestBed.runInInjectionContext(() => authGuard({} as any, {} as any));
+    const result = TestBed.runInInjectionContext(() =>
+      authGuard({} as ActivatedRouteSnapshot, {} as RouterStateSnapshot),
+    );
 
-    (result as any).subscribe((res: boolean) => {
-      expect(res).toBeTrue();
-      expect(state.routerSpy.navigate).not.toHaveBeenCalled();
-      done();
-    });
+    const res = await firstValueFrom(result as Observable<boolean>);
+    expect(res).toBe(true);
+    expect(state.routerSpy.navigate).not.toHaveBeenCalled();
   });
 
-  it('should redirect to / and return false if user is not logged in', (done) => {
-    state.authServiceSpy.getUser.and.returnValue(of(null));
+  it('should redirect to / and return false if user is not logged in', async () => {
+    state.authServiceSpy.getUser.mockReturnValue(of(null));
 
-    const result = TestBed.runInInjectionContext(() => authGuard({} as any, {} as any));
+    const result = TestBed.runInInjectionContext(() =>
+      authGuard({} as ActivatedRouteSnapshot, {} as RouterStateSnapshot),
+    );
 
-    (result as any).subscribe((res: boolean) => {
-      expect(res).toBeFalse();
-      expect(state.routerSpy.navigate).toHaveBeenCalledWith(['/']);
-      done();
-    });
+    const res = await firstValueFrom(result as Observable<boolean>);
+    expect(res).toBe(false);
+    expect(state.routerSpy.navigate).toHaveBeenCalledWith(['/']);
   });
 
-  it('should redirect to / and return false if auth service throws an error', (done) => {
-    state.authServiceSpy.getUser.and.returnValue(throwError(() => new Error('Auth error')));
+  it('should redirect to / and return false if auth service throws an error', async () => {
+    state.authServiceSpy.getUser.mockReturnValue(throwError(() => new Error('Auth error')));
 
-    const result = TestBed.runInInjectionContext(() => authGuard({} as any, {} as any));
+    const result = TestBed.runInInjectionContext(() =>
+      authGuard({} as ActivatedRouteSnapshot, {} as RouterStateSnapshot),
+    );
 
-    (result as any).subscribe((res: boolean) => {
-      expect(res).toBeFalse();
-      expect(state.routerSpy.navigate).toHaveBeenCalledWith(['/']);
-      done();
-    });
+    const res = await firstValueFrom(result as Observable<boolean>);
+    expect(res).toBe(false);
+    expect(state.routerSpy.navigate).toHaveBeenCalledWith(['/']);
   });
 });

@@ -15,13 +15,24 @@
 package server
 
 import (
+	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/pem"
 	"errors"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"xmanager_cloud/cmd/experiment_state_server/config"
+	authz "xmanager_cloud/internal/auth"
 	"xmanager_cloud/internal/storage"
+	"xmanager_cloud/internal/task_queue_redis/redisclient"
+	oauth "xmanager_cloud/pkg/auth/oauth2"
 )
 
 func TestProdServer_Close(t *testing.T) {
@@ -103,6 +114,65 @@ func TestInitObservers_EmptyAddr(t *testing.T) {
 	}
 }
 
+func TestInitStudyReconcilePublisher(t *testing.T) {
+	t.Parallel()
+	publisher, cleanup := initStudyReconcilePublisher(&config.Config{RedisAddr: "redis-service:6379"})
+
+	if publisher.StreamName != "xmc-study-reconcile-stream" {
+		t.Errorf("publisher stream = %q, want %q", publisher.StreamName, "xmc-study-reconcile-stream")
+	}
+	if err := cleanup(); err != nil {
+		t.Errorf("cleanup() = %v, want nil", err)
+	}
+	if err := cleanup(); err == nil {
+		t.Error("second cleanup() = nil, want the error of closing a closed publisher")
+	}
+}
+
+// writeSigningKeyFile writes a PKCS#8 PEM RSA private key to a temporary file and returns its path.
+func writeSigningKeyFile(t *testing.T) string {
+	t.Helper()
+	priv, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("rsa.GenerateKey() error = %v", err)
+	}
+	der, err := x509.MarshalPKCS8PrivateKey(priv)
+	if err != nil {
+		t.Fatalf("x509.MarshalPKCS8PrivateKey() error = %v", err)
+	}
+	path := filepath.Join(t.TempDir(), "signing-key.pem")
+	if err := os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), 0600); err != nil {
+		t.Fatalf("os.WriteFile() error = %v", err)
+	}
+	return path
+}
+
+// TestInitTaskQueueClient_HungRedisBoundedByContext uses the production task queue settings
+// against a Redis server that never replies: a call fails at its context deadline instead of
+// go-redis's fixed 3s read timeout.
+func TestInitTaskQueueClient_HungRedisBoundedByContext(t *testing.T) {
+	cfg := &config.Config{SigningKeyFile: writeSigningKeyFile(t), RedisAddr: startSilentRedis(t)}
+	client, err := initTaskQueueClient(t.Context(), cfg, nil)
+	if err != nil {
+		t.Fatalf("initTaskQueueClient() error = %v", err)
+	}
+	defer client.Close()
+	const deadline = 200 * time.Millisecond
+	ctx, cancel := context.WithTimeout(t.Context(), deadline)
+	defer cancel()
+
+	start := time.Now()
+	err = client.PingRedis(ctx)
+	elapsed := time.Since(start)
+
+	if err == nil {
+		t.Fatal("PingRedis() with a hung Redis = nil, want error")
+	}
+	if limit := deadline + time.Second; elapsed > limit {
+		t.Errorf("PingRedis() with a hung Redis took %v, want at most %v", elapsed, limit)
+	}
+}
+
 func TestNewProd_Validation(t *testing.T) {
 	t.Parallel()
 
@@ -123,9 +193,40 @@ func TestNewProd_Validation(t *testing.T) {
 	})
 }
 
+func TestNewGRPCAuthorizer_Secretless(t *testing.T) {
+	dummyADC := filepath.Join(t.TempDir(), "dummy-credentials.json")
+	if err := os.WriteFile(dummyADC, []byte(`{"type": "service_account", "project_id": "dummy"}`), 0o600); err != nil {
+		t.Fatalf("failed to write dummy ADC file: %v", err)
+	}
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", dummyADC)
+
+	cfg := &config.Config{
+		IAPIssuer:    authz.DefaultIAPIssuer,
+		HTTPAudience: "http-aud",
+		GRPCAudience: "grpc-aud",
+	}
+
+	t.Run("fails in prod auth mode without valid ADC", func(t *testing.T) {
+		_, err := NewGRPCAuthorizer(t.Context(), cfg, &oauth.Config{ClientID: "prod-client"}, authz.AdmitAll())
+		if err == nil {
+			t.Fatal("NewGRPCAuthorizer() expected error in prod auth mode without valid ADC, got nil")
+		}
+	})
+
+	t.Run("succeeds in non-prod auth mode without valid ADC", func(t *testing.T) {
+		authorizer, err := NewGRPCAuthorizer(t.Context(), cfg, &oauth.Config{MockAuth: true}, authz.AdmitAll())
+		if err != nil {
+			t.Fatalf("NewGRPCAuthorizer() unexpected error in non-prod mode: %v", err)
+		}
+		if authorizer == nil {
+			t.Fatal("NewGRPCAuthorizer() returned nil authorizer")
+		}
+	})
+}
+
 func TestStartBackgroundWorkers_StartsExpiredRowSweeper(t *testing.T) {
 	t.Parallel()
-	cleanups, err := startBackgroundWorkers(t.Context(), &config.Config{}, nil, &storage.MockStorage{})
+	cleanups, err := startBackgroundWorkers(t.Context(), &config.Config{}, nil, &storage.MockStorage{}, nil)
 	if err != nil {
 		t.Fatalf("startBackgroundWorkers() unexpected error: %v", err)
 	}
@@ -151,4 +252,66 @@ func TestProdServer_HealthCheckers(t *testing.T) {
 			t.Errorf("Storage() on nil ProdServer = %v, want nil", ps.Storage())
 		}
 	})
+}
+
+func TestStartBackgroundWorkers_StudyLivenessSweeper(t *testing.T) {
+	t.Parallel()
+
+	t.Run("nil publisher skips study sweeper", func(t *testing.T) {
+		t.Parallel()
+		cleanups, err := startBackgroundWorkers(t.Context(), &config.Config{}, nil, &storage.MockStorage{}, nil)
+		if err != nil {
+			t.Fatalf("startBackgroundWorkers(nil publisher) error = %v", err)
+		}
+		defer func() { _ = runCleanups(cleanups) }()
+		if len(cleanups) != 1 {
+			t.Errorf("cleanups len = %d, want 1 (retentionsweep only)", len(cleanups))
+		}
+	})
+
+	t.Run("non-nil publisher starts study sweeper", func(t *testing.T) {
+		t.Parallel()
+		pub, pubCleanup := initStudyReconcilePublisher(&config.Config{RedisAddr: "127.0.0.1:0"})
+		defer func() { _ = pubCleanup() }()
+		cleanups, err := startBackgroundWorkers(t.Context(), &config.Config{}, nil, &storage.MockStorage{}, pub)
+		if err != nil {
+			t.Fatalf("startBackgroundWorkers(with publisher) error = %v", err)
+		}
+		defer func() { _ = runCleanups(cleanups) }()
+		if len(cleanups) != 2 {
+			t.Errorf("cleanups len = %d, want 2 (retentionsweep + studysweep)", len(cleanups))
+		}
+	})
+
+	t.Run("invalid publisher rolls back earlier workers", func(t *testing.T) {
+		t.Parallel()
+		st := &rollbackTrackingStorage{
+			MockStorage: &storage.MockStorage{},
+			canceled:    make(chan struct{}),
+		}
+		cleanups, err := startBackgroundWorkers(t.Context(), &config.Config{}, nil, st, &redisclient.PublisherClient{})
+		if err == nil || !strings.Contains(err.Error(), "failed to start study liveness sweeper") {
+			t.Fatalf("startBackgroundWorkers(invalid publisher) error = %v, want error containing %q", err, "failed to start study liveness sweeper")
+		}
+		if cleanups != nil {
+			t.Errorf("startBackgroundWorkers(invalid publisher) cleanups = %v, want nil", cleanups)
+		}
+		select {
+		case <-st.canceled:
+		default:
+			t.Error("expected retentionsweep worker to be canceled and stopped during rollback")
+		}
+	})
+}
+
+type rollbackTrackingStorage struct {
+	*storage.MockStorage
+	once     sync.Once
+	canceled chan struct{}
+}
+
+func (s *rollbackTrackingStorage) DeleteExpiredRows(ctx context.Context, _ int) (int64, error) {
+	<-ctx.Done()
+	s.once.Do(func() { close(s.canceled) })
+	return 0, ctx.Err()
 }

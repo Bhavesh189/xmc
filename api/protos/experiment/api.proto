@@ -29,6 +29,7 @@ import "xmanager_cloud/experiment_state_server/proto/experiment.proto";
 import "xmanager_cloud/experiment_state_server/proto/status.proto";
 import "xmanager_cloud/experiment_state_server/proto/status_message.proto";
 import "xmanager_cloud/experiment_state_server/proto/structured_message.proto";
+import "xmanager_cloud/experiment_state_server/proto/study.proto";
 import "xmanager_cloud/experiment_state_server/proto/work_unit.proto";
 import "xmanager_cloud/experiment_state_server/proto/work_unit_execution.proto";
 
@@ -56,6 +57,29 @@ service ExperimentStateService {
       body: "*"
     };
     option (google.api.method_signature) = "name,launch_state";
+  }
+
+  // Marks durable trial-outcome finalization as complete for a STUDY
+  // experiment. Only the study controller may call this method, and only after
+  // the study's launch has completed and all trials have finished (INACTIVE).
+  rpc CompleteStudyFinalization(CompleteStudyFinalizationRequest)
+      returns (Experiment) {
+    option (google.api.http) = {
+      post: "/v1/{name=experiments/*}:completeStudyFinalization"
+      body: "*"
+    };
+    option (google.api.method_signature) = "name";
+  }
+
+  // Records the latest healthy reconcile heartbeat timestamp for a STUDY
+  // experiment. Only the study controller may call this method.
+  rpc RecordStudyReconcileHeartbeat(RecordStudyReconcileHeartbeatRequest)
+      returns (google.protobuf.Empty) {
+    option (google.api.http) = {
+      post: "/v1/{name=experiments/*}:recordStudyReconcileHeartbeat"
+      body: "*"
+    };
+    option (google.api.method_signature) = "name";
   }
 
   // Gets the current state and metadata of an experiment.
@@ -128,6 +152,20 @@ service ExperimentStateService {
     option (google.api.method_signature) = "parent,work_unit,work_unit_id";
   }
 
+  // Creates up to 500 work units of an experiment in a single transaction and
+  // returns them in request order. Work unit IDs are assigned by the server as
+  // one contiguous range. Only supported on STUDY experiments, where only the
+  // study controller may call it.
+  // AIP-233 compliant.
+  rpc BatchCreateWorkUnits(BatchCreateWorkUnitsRequest)
+      returns (BatchCreateWorkUnitsResponse) {
+    option (google.api.http) = {
+      post: "/v1/{parent=experiments/*}/workUnits:batchCreate"
+      body: "*"
+    };
+    option (google.api.method_signature) = "parent,requests";
+  }
+
   // Gets the state, metadata, and current execution of a work unit.
   // AIP-131 compliant.
   rpc GetWorkUnit(GetWorkUnitRequest) returns (WorkUnit) {
@@ -183,7 +221,9 @@ service ExperimentStateService {
     option (google.api.method_signature) = "parent";
   }
 
-  // Stops the specified work unit.
+  // Stops the specified work unit. Work units already in COMPLETED or STOPPED
+  // state (or with no current execution) are skipped and return an unnamed
+  // Operation with done = true.
   // AIP-136 compliant.
   rpc StopWorkUnit(StopWorkUnitRequest) returns (google.longrunning.Operation) {
     option (google.api.http) = {
@@ -197,7 +237,9 @@ service ExperimentStateService {
     option (google.api.method_signature) = "name";
   }
 
-  // Stops the specified work units in batch.
+  // Stops the specified work units in batch. Work units already in COMPLETED or
+  // STOPPED state (or with no current execution) are skipped; if no matched
+  // work units are stoppable, returns an unnamed Operation with done = true.
   // AIP-136 compliant.
   rpc BatchStopWorkUnits(BatchStopWorkUnitsRequest)
       returns (google.longrunning.Operation) {
@@ -436,6 +478,34 @@ message UpdateExperimentLaunchStateRequest {
       [(google.api.field_behavior) = REQUIRED];
 }
 
+message CompleteStudyFinalizationRequest {
+  // The resource name of the study experiment to mark as finalized.
+  // Format: experiments/{xid}
+  string name = 1 [
+    (google.api.field_behavior) = REQUIRED,
+    (google.api.resource_reference) = {
+      type: "cloud.xmanager.googleapis.com/Experiment"
+    }
+  ];
+
+  // Optional final outcome of the study to persist atomically when clearing
+  // study_finalization_pending. May be omitted by older controllers during a
+  // rolling upgrade.
+  StudyResult study_result = 2 [(google.api.field_behavior) = OPTIONAL];
+}
+
+message RecordStudyReconcileHeartbeatRequest {
+  // The resource name of the study experiment whose reconcile heartbeat is
+  // being recorded.
+  // Format: experiments/{xid}
+  string name = 1 [
+    (google.api.field_behavior) = REQUIRED,
+    (google.api.resource_reference) = {
+      type: "cloud.xmanager.googleapis.com/Experiment"
+    }
+  ];
+}
+
 // -----------------------------------------------------------------------------
 // Work Unit Messages
 // -----------------------------------------------------------------------------
@@ -460,6 +530,28 @@ message CreateWorkUnitRequest {
   // Server-side generation is much less efficient and should be avoided.
   // Per AIP-155, requests are idempotent if a `work_unit_id` is provided.
   int64 work_unit_id = 3 [(google.api.field_behavior) = OPTIONAL];
+}
+
+message BatchCreateWorkUnitsRequest {
+  // The resource name of the parent experiment shared by all work units.
+  // Format: experiments/{xid}
+  string parent = 1 [
+    (google.api.field_behavior) = REQUIRED,
+    (google.api.resource_reference) = {
+      type: "cloud.xmanager.googleapis.com/Experiment"
+    }
+  ];
+
+  // The work units to create: between 1 and 500. The `parent` of each request
+  // must be empty or equal to the outer `parent`, and `work_unit_id` must be
+  // unset because the server assigns the IDs.
+  repeated CreateWorkUnitRequest requests = 2
+      [(google.api.field_behavior) = REQUIRED];
+}
+
+message BatchCreateWorkUnitsResponse {
+  // The created work units, in request order.
+  repeated WorkUnit work_units = 1;
 }
 
 message GetWorkUnitRequest {
@@ -555,8 +647,8 @@ message BatchStopWorkUnitsRequest {
     }
   ];
 
-  // AIP-160 compliant filter expression. If the filter is empty, all work
-  // units will be stopped (as the filter matches all work units).
+  // AIP-160 compliant filter expression. If the filter is empty, all stoppable
+  // work units (excluding COMPLETED and STOPPED) will be stopped.
   string filter = 2 [(google.api.field_behavior) = OPTIONAL];
 }
 

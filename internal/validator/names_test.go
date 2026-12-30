@@ -11,10 +11,14 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+
+//revive:disable:file-length-limit -- resource name parsing and validation test matrix; TODO: split by resource
+
 package validator
 
 import (
 	"errors"
+	"strings"
 	"testing"
 
 	"xmanager_cloud/internal/grpcerr"
@@ -1025,11 +1029,27 @@ func TestParseChartName(t *testing.T) {
 		want      ParsedChartName
 		wantErr   error
 	}{
-		{
-			name:      "experiment_chart_without_wid",
-			chartName: "experiments/1001/charts/chart-1",
-			wantErr:   grpcerr.ErrInvalidArgument,
-		},
+		{name: "experiment_chart", chartName: "experiments/1001/charts/chart-1", want: ParsedChartName{XID: 1001, ChartID: "chart-1", Parent: "experiments/1001"}},
+		{name: "experiment_chart_multibyte_chart_id", chartName: "experiments/1001/charts/グラフ-📈", want: ParsedChartName{XID: 1001, ChartID: "グラフ-📈", Parent: "experiments/1001"}},
+		{name: "experiment_chart_max_int64_xid", chartName: "experiments/9223372036854775807/charts/c", want: ParsedChartName{XID: 9223372036854775807, ChartID: "c", Parent: "experiments/9223372036854775807"}},
+		{name: "experiment_chart_overlong_chart_id", chartName: "experiments/1001/charts/" + strings.Repeat("c", 4096), want: ParsedChartName{XID: 1001, ChartID: strings.Repeat("c", 4096), Parent: "experiments/1001"}},
+		{name: "work_unit_chart_multibyte_chart_id", chartName: "experiments/1001/workUnits/2/charts/グラフ-📈", want: ParsedChartName{XID: 1001, WID: 2, ChartID: "グラフ-📈", Parent: "experiments/1001/workUnits/2"}},
+		{name: "work_unit_chart_empty_chart_id", chartName: "experiments/1001/workUnits/2/charts/", wantErr: grpcerr.ErrInvalidArgument},
+		{name: "work_unit_chart_whitespace_chart_id", chartName: "experiments/1001/workUnits/2/charts/ \t", wantErr: grpcerr.ErrInvalidArgument},
+		{name: "experiment_chart_overflowing_xid", chartName: "experiments/9223372036854775808/charts/c", wantErr: grpcerr.ErrInvalidArgument},
+		{name: "experiment_chart_zero_xid", chartName: "experiments/0/charts/chart-1", wantErr: grpcerr.ErrInvalidArgument},
+		{name: "experiment_chart_negative_xid", chartName: "experiments/-1/charts/chart-1", wantErr: grpcerr.ErrInvalidArgument},
+		{name: "experiment_chart_non_numeric_xid", chartName: "experiments/abc/charts/chart-1", wantErr: grpcerr.ErrInvalidArgument},
+		{name: "experiment_chart_multibyte_xid", chartName: "experiments/１２/charts/chart-1", wantErr: grpcerr.ErrInvalidArgument},
+		{name: "experiment_chart_empty_xid", chartName: "experiments//charts/chart-1", wantErr: grpcerr.ErrInvalidArgument},
+		{name: "experiment_chart_empty_chart_id", chartName: "experiments/1001/charts/", wantErr: grpcerr.ErrInvalidArgument},
+		{name: "experiment_chart_whitespace_chart_id", chartName: "experiments/1001/charts/  ", wantErr: grpcerr.ErrInvalidArgument},
+		{name: "experiment_chart_trailing_slash", chartName: "experiments/1001/charts/chart-1/", wantErr: grpcerr.ErrInvalidArgument},
+		{name: "experiment_chart_extra_segments", chartName: "experiments/1001/charts/chart-1/plots/p", wantErr: grpcerr.ErrInvalidArgument},
+		{name: "experiment_chart_missing_collection", chartName: "experiments/1001/chart-1", wantErr: grpcerr.ErrInvalidArgument},
+		{name: "experiment_chart_wrong_collection", chartName: "experiments/1001/dashboards/chart-1", wantErr: grpcerr.ErrInvalidArgument},
+		{name: "experiment_name_without_chart", chartName: "experiments/1001", wantErr: grpcerr.ErrInvalidArgument},
+		{name: "empty_name", chartName: "", wantErr: grpcerr.ErrInvalidArgument},
 		{
 			name:      "work_unit_chart",
 			chartName: "experiments/1001/workUnits/2002/charts/chart-1",
@@ -1175,16 +1195,6 @@ func TestValidateRootChartName(t *testing.T) {
 }
 
 func TestConstructChartNames(t *testing.T) {
-	t.Run("ConstructDashboardChartName", func(t *testing.T) {
-		dashID := "dash-123"
-		chartID := "chart-456"
-		want := "dashboards/dash-123/charts/chart-456"
-		got := ConstructDashboardChartName(dashID, chartID)
-		if got != want {
-			t.Errorf("ConstructDashboardChartName(%q, %q) = %q, want: %q", dashID, chartID, got, want)
-		}
-	})
-
 	t.Run("ConstructWorkUnitChartName", func(t *testing.T) {
 		want := "experiments/1001/workUnits/2002/charts/chart-456"
 		got := ConstructWorkUnitChartName(1001, 2002, "chart-456")
@@ -1193,11 +1203,38 @@ func TestConstructChartNames(t *testing.T) {
 		}
 	})
 
+	t.Run("ConstructExperimentChartName round-trips through ParseChartName", func(t *testing.T) {
+		want := "experiments/1001/charts/chart-456"
+		got := ConstructExperimentChartName(1001, "chart-456")
+		if got != want {
+			t.Errorf("ConstructExperimentChartName() = %q, want %q", got, want)
+		}
+		parsed, err := ParseChartName(got)
+		if err != nil || !parsed.IsExperimentLevel() || parsed.XID != 1001 || parsed.ChartID != "chart-456" {
+			t.Errorf("ParseChartName(%q) = (%+v, %v), want an experiment-level chart of experiment 1001", got, parsed, err)
+		}
+	})
+
 	t.Run("ConstructRootChartName", func(t *testing.T) {
 		want := "charts/chart-456"
 		got := ConstructRootChartName("chart-456")
 		if got != want {
 			t.Errorf("ConstructRootChartName() = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("ConstructCanonicalChartName dispatches by xid and wid", func(t *testing.T) {
+		for _, tc := range []struct {
+			xid, wid int64
+			want     string
+		}{
+			{0, 0, "charts/c1"},
+			{1001, 0, "experiments/1001/charts/c1"},
+			{1001, 3, "experiments/1001/workUnits/3/charts/c1"},
+		} {
+			if got := ConstructCanonicalChartName("c1", tc.xid, tc.wid); got != tc.want {
+				t.Errorf("ConstructCanonicalChartName(c1, %d, %d) = %q, want %q", tc.xid, tc.wid, got, tc.want)
+			}
 		}
 	})
 }

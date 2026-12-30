@@ -26,6 +26,8 @@ py_library(
         "dev_token.py",
         "dex_authenticator.py",
         "helm_deployer.py",
+        "hpo_deployer.py",
+        "hpo_s1_3.py",
         "image_builder.py",
         "infra_retry.py",
         "jobset_verifier.py",
@@ -42,6 +44,7 @@ py_library(
         "work_unit_state.py",
     ],
     visibility = ["//visibility:public"],
+    deps = ["//tools/common:tool_utils"],
 )
 
 py_test(
@@ -89,6 +92,18 @@ py_test(
 py_test(
     name = "helm_deployer_test",
     srcs = ["helm_deployer_test.py"],
+    deps = [":orchestration_lib"],
+)
+
+py_test(
+    name = "hpo_deployer_test",
+    srcs = ["hpo_deployer_test.py"],
+    deps = [":orchestration_lib"],
+)
+
+py_test(
+    name = "hpo_s1_3_test",
+    srcs = ["hpo_s1_3_test.py"],
     deps = [":orchestration_lib"],
 )
 

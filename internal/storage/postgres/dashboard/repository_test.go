@@ -26,12 +26,16 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/testing/protocmp"
 	fmpb "google.golang.org/protobuf/types/known/fieldmaskpb"
 	dpb "xmanager_cloud/api/protos/dashboard"
 	"xmanager_cloud/internal/grpcerr"
+	"xmanager_cloud/internal/prototest"
 	storagedata "xmanager_cloud/internal/storage/data"
 	postgrestest "xmanager_cloud/internal/storage/postgres/testing"
+	storagetest "xmanager_cloud/internal/storage/testing"
 	"xmanager_cloud/internal/validator"
 )
 
@@ -69,23 +73,6 @@ func blankChartProto(chartID string, xid, wid int64) *dpb.Chart {
 			{PlotId: "plot-1", Title: "Loss vs Epochs", Type: dpb.PlotType_SCATTER},
 		},
 		PlotLayout: &dpb.LayoutSpec{Type: dpb.LayoutSpec_GRID, Columns: 1},
-	}
-}
-
-func seedArtifactWithChart(ctx context.Context, t *testing.T, pool *pgxpool.Pool, xid, wid, artifactID int64, chartID string) {
-	t.Helper()
-	now := time.Now().UTC()
-	if _, err := pool.Exec(ctx, `INSERT INTO Experiments (Xid, Title, Creator, Priority, Urls, Tags, Notes, Resources, Status, ActiveState, LaunchState, CreateTime, UpdateTime)
-		VALUES ($1, 'Exp', 'user', 1, '{}', '{}', '', '{}', '\x', 1, 1, $2, $2) ON CONFLICT (Xid) DO NOTHING`, xid, now); err != nil {
-		t.Fatalf("insert Experiment failed: %v", err)
-	}
-	if _, err := pool.Exec(ctx, `INSERT INTO Artifacts (Xid, WorkUnitId, ArtifactId, Url, Icon, DisplayName, Priority, Tags, Notes, LifecyclePhase, DataType, MimeType, CreateTime, UpdateTime)
-		VALUES ($1, $2, $3, 'http://test', 'icon', 'Art', 1, '{}', '', 0, 0, 'text/plain', $4, $4)`, xid, wid, artifactID, now); err != nil {
-		t.Fatalf("insert Artifact failed: %v", err)
-	}
-	if _, err := pool.Exec(ctx, `INSERT INTO ArtifactCharts (Xid, WorkUnitId, ArtifactId, ArtifactChartId, ChartId, CreatedAt)
-		VALUES ($1, $2, $3, 'ac-1', $4, $5)`, xid, wid, artifactID, chartID, now); err != nil {
-		t.Fatalf("insert ArtifactChart failed: %v", err)
 	}
 }
 
@@ -197,6 +184,72 @@ func TestCreateDashboard_InlineChartsRolledBackOnFailure(t *testing.T) {
 	}
 }
 
+func TestCreateDashboard_DuplicateInlineChartIDReturnsAlreadyExists(t *testing.T) {
+	ctx := context.Background()
+	repo, _ := setupDashboardRepository(ctx, t)
+
+	if err := repo.CreateChart(ctx, blankChartProto(chartID1, 100, 1)); err != nil {
+		t.Fatalf("CreateChart(original) failed: %v", err)
+	}
+	original, err := repo.GetChart(ctx, chartID1)
+	if err != nil {
+		t.Fatalf("GetChart(original) failed: %v", err)
+	}
+
+	dash := blankDashboardProto("dashboards/dup-inline-dash")
+	dash.ChartIds = []string{chartID1}
+	dup := prototest.Modify(blankChartProto(chartID1, 100, 1), func(c *dpb.Chart) { c.Title = "Duplicate Title" })
+	err = repo.CreateDashboard(ctx, dash, []*dpb.Chart{dup})
+	if !errors.Is(err, grpcerr.ErrAlreadyExists) || status.Code(err) != codes.AlreadyExists {
+		t.Fatalf("CreateDashboard(duplicate inline chart) error = %v (code %v), want %v", err, status.Code(err), grpcerr.ErrAlreadyExists)
+	}
+	if _, err := repo.GetDashboard(ctx, "dup-inline-dash"); !errors.Is(err, grpcerr.ErrNotFound) {
+		t.Errorf("GetDashboard after rejected CreateDashboard error = %v, want %v", err, grpcerr.ErrNotFound)
+	}
+	got, err := repo.GetChart(ctx, chartID1)
+	if err != nil {
+		t.Fatalf("GetChart(after rejected CreateDashboard) failed: %v", err)
+	}
+	if diff := cmp.Diff(original, got, protocmp.Transform()); diff != "" {
+		t.Errorf("chart changed after rejected CreateDashboard (-want +got):\n%s", diff)
+	}
+}
+
+func TestCreateDashboard_DuplicateIDReturnsAlreadyExists(t *testing.T) {
+	ctx := context.Background()
+	repo, _ := setupDashboardRepository(ctx, t)
+
+	if err := repo.CreateChart(ctx, blankChartProto(chartID1, 100, 1)); err != nil {
+		t.Fatalf("CreateChart(existing) failed: %v", err)
+	}
+
+	base := blankDashboardProto("dashboards/dup-dash")
+	base.ChartIds = []string{chartID1}
+	inlineChart := blankChartProto(chartID2, 100, 1)
+	storagetest.AssertDuplicateDashboardRejected(ctx, t, repo, base, inlineChart)
+}
+
+func TestCreateChart_DuplicateIDReturnsAlreadyExists(t *testing.T) {
+	workUnitChart := blankChartProto(chartID1, 100, 1)
+	tests := []struct {
+		name     string
+		base     *dpb.Chart
+		xid, wid int64
+	}{
+		{name: "same work unit", base: workUnitChart, xid: 100, wid: 1},
+		{name: "different experiment", base: workUnitChart, xid: 200, wid: 2},
+		{name: "experiment-level duplicate of work-unit chart", base: workUnitChart, xid: 100},
+		{name: "experiment-level duplicate of experiment-level chart", base: storagetest.ExperimentChartProto(chartID1, 100), xid: 100},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			repo, _ := setupDashboardRepository(ctx, t)
+			storagetest.AssertDuplicateChartRejected(ctx, t, repo, tt.base, tt.xid, tt.wid)
+		})
+	}
+}
+
 func TestChartCRUD_ConcurrentUpdate_Monotonic_AndDeleteFKCleanup(t *testing.T) {
 	ctx := context.Background()
 	repo, pool := setupDashboardRepository(ctx, t)
@@ -272,13 +325,12 @@ func TestChartCRUD_ConcurrentUpdate_Monotonic_AndDeleteFKCleanup(t *testing.T) {
 		t.Errorf("UpdateChart Wid=%d PlotLayout=%v, want Wid=1 PlotLayout=nil", updated.GetWid(), updated.GetPlotLayout())
 	}
 
-	// Link chart to a Dashboard (DashboardCharts) and an Artifact (ArtifactCharts), then DeleteChart.
+	// Link chart to a Dashboard (DashboardCharts), then DeleteChart.
 	dash := blankDashboardProto("dashboards/linked-dash")
 	dash.ChartIds = []string{chartID1}
 	if err := repo.CreateDashboard(ctx, dash, nil); err != nil {
 		t.Fatalf("CreateDashboard linked-dash failed: %v", err)
 	}
-	seedArtifactWithChart(ctx, t, pool, 100, 1, 10, chartID1)
 
 	if err := repo.DeleteChart(ctx, chartID1); err != nil {
 		t.Fatalf("DeleteChart with references failed: %v", err)
@@ -289,10 +341,6 @@ func TestChartCRUD_ConcurrentUpdate_Monotonic_AndDeleteFKCleanup(t *testing.T) {
 	gotDash, err := repo.GetDashboard(ctx, "linked-dash")
 	if err != nil || len(gotDash.GetChartIds()) != 0 {
 		t.Errorf("GetDashboard after DeleteChart = (%v, %v), want 0 ChartIds", gotDash, err)
-	}
-	var acCount int
-	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM ArtifactCharts WHERE ChartId = $1`, chartID1).Scan(&acCount); err != nil || acCount != 0 {
-		t.Errorf("ArtifactCharts count after DeleteChart = (%d, %v), want 0", acCount, err)
 	}
 }
 
@@ -448,6 +496,36 @@ func TestListCharts_ParentsFiltersAndPagination(t *testing.T) {
 	}
 }
 
+func TestExperimentLevelChart_NullWidRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	repo, pool := setupDashboardRepository(ctx, t)
+
+	e1 := storagetest.ExperimentChartProto("study-a", 100)
+	if err := repo.CreateChart(ctx, e1); err != nil {
+		t.Fatalf("CreateChart %s failed: %v", e1.GetName(), err)
+	}
+
+	assertWidNull := func() {
+		var widIsNull bool
+		if err := pool.QueryRow(ctx, `SELECT Wid IS NULL FROM Charts WHERE ChartId = $1`, "study-a").Scan(&widIsNull); err != nil || !widIsNull {
+			t.Fatalf("Charts.Wid IS NULL for an experiment-level chart = (%v, %v), want (true, nil)", widIsNull, err)
+		}
+	}
+	assertWidNull()
+	storagetest.VerifyExperimentLevelChartRoundTrip(ctx, t, repo, e1)
+	assertWidNull()
+}
+
+func TestListCharts_ParentExperiment(t *testing.T) {
+	repo, _ := setupDashboardRepository(context.Background(), t)
+	storagetest.VerifyListChartsParentExperiment(context.Background(), t, repo)
+}
+
+func TestListCharts_WidNullOrderAndPagination(t *testing.T) {
+	repo, _ := setupDashboardRepository(context.Background(), t)
+	storagetest.VerifyListChartsWidNullOrderAndPagination(context.Background(), t, repo)
+}
+
 func TestRepository_ValidationAndNotFoundErrors(t *testing.T) {
 	ctx := context.Background()
 	repo, _ := setupDashboardRepository(ctx, t)
@@ -507,13 +585,37 @@ func TestRepository_ValidationAndNotFoundErrors(t *testing.T) {
 	if _, _, err := repo.ListCharts(ctx, "", 0, "", "", "", 0); !errors.Is(err, grpcerr.ErrInvalidArgument) {
 		t.Errorf("ListCharts(pageSize=0) = %v, want ErrInvalidArgument", err)
 	}
-	if _, _, err := repo.ListCharts(ctx, "experiments/100", 10, "", "", "", 0); err == nil || !strings.Contains(err.Error(), "work unit parent name") {
-		t.Errorf("ListCharts(experiment-only parent) = %v, want work unit parent error", err)
+	if _, _, err := repo.ListCharts(ctx, "experiments/0", 10, "", "", "", 0); !errors.Is(err, grpcerr.ErrInvalidArgument) || !strings.Contains(err.Error(), "experiment parent name") {
+		t.Errorf("ListCharts(zero xid experiment parent) = %v, want ErrInvalidArgument with experiment parent context", err)
 	}
-	if _, _, err := repo.ListCharts(ctx, "bad/parent/format", 10, "", "", "", 0); err == nil {
-		t.Error("ListCharts(bad parent) = nil, want error")
+	if _, _, err := repo.ListCharts(ctx, "bad/parent/format", 10, "", "", "", 0); !errors.Is(err, grpcerr.ErrInvalidArgument) {
+		t.Errorf("ListCharts(bad parent) = %v, want ErrInvalidArgument", err)
 	}
 	if _, _, err := repo.ListCharts(ctx, "", 10, "invalid-token-!@#", "", "", 0); !errors.Is(err, grpcerr.ErrInvalidArgument) {
 		t.Errorf("ListCharts(bad pageToken) = %v, want ErrInvalidArgument", err)
+	}
+}
+
+func TestTxRepository_InsertChart(t *testing.T) {
+	ctx := t.Context()
+	repo, pool := setupDashboardRepository(ctx, t)
+	chart := storagetest.ExperimentChartProto("tx-pg-chart-1", 100)
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("Begin() failed: %v", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err := repo.WithTx(tx).InsertChart(ctx, chart); err != nil {
+		t.Fatalf("InsertChart() failed: %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("Commit() failed: %v", err)
+	}
+	got, err := repo.GetChart(ctx, "tx-pg-chart-1")
+	if err != nil || got.GetTitle() != chart.GetTitle() {
+		t.Fatalf("GetChart() = (%v, %v), want title %q", got, err, chart.GetTitle())
+	}
+	if err := (*TxRepository)(nil).InsertChart(ctx, chart); !errors.Is(err, grpcerr.ErrFailedPrecondition) {
+		t.Errorf("nil TxRepository.InsertChart() = %v, want ErrFailedPrecondition", err)
 	}
 }

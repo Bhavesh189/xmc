@@ -26,3 +26,9 @@ variable "domains" {
   type        = list(string)
   description = "List of domains to issue the certificate for"
 }
+
+variable "extra_domains" {
+  type        = list(string)
+  default     = []
+  description = "Optional per-hostname domains, each provisioned with its own certificate so toggling them does not replace the primary certificate."
+}

@@ -51,7 +51,7 @@ Before running any compilation or deployment steps, verify that all necessary CL
 | :--- | :--- | :--- |
 | **`gcloud`** | `gcloud --version` | Prints Google Cloud SDK version info |
 | **`kubectl`** | `kubectl version --client` | Prints Kubernetes client version |
-| **`helm`** | `helm version` | Prints Helm client version (minimum 3.14.0) |
+| **`helm`** | `helm version` | Prints Helm client version (minimum 3.14.0; Helm v4 supported — omit `--wait` on `xmc-profile` commands) |
 | **`terraform`** | `terraform --version` | Prints Terraform version (minimum 1.12.2) |
 | **`bazel`** | `bazel --version` | Prints Bazel version |
 | **`gcluster`** | `./cluster-toolkit/gcluster --version` | Prints gcluster tool version |
@@ -200,6 +200,7 @@ Before deploying the application Helm chart, build and push all service Docker i
 ```bash
 export XMC_ACR_TARGET="us-docker.pkg.dev/<project_id>/<xmc_registry_name>"
 export XMC_ENV="<environment>"
+export BUILD_TAG="<image_tag>"
 
 bazel run //cmd/actuator:actuator_image_push
 bazel run //cmd/experiment_state_server:experiment_state_server_image_push

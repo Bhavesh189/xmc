@@ -22,6 +22,7 @@ import unittest
 import urllib.error
 from unittest.mock import MagicMock, patch
 
+import xmc
 from xmc.client import Client, XMCAPIError, XMCError, XMCNetworkError
 
 
@@ -51,6 +52,18 @@ class TestClient(unittest.TestCase):
         self.assertEqual(client.base_url, "https://xmc.googleapis.com")
         self.assertEqual(client._headers["Authorization"], "Bearer test-token")
         self.assertEqual(client._headers["Content-Type"], "application/json")
+        self.assertEqual(client._headers["User-Agent"], f"xmc-python-sdk/{xmc.__version__}")
+
+    def test_init_headers_whitespace(self) -> None:
+        os.environ["XMC_GATEWAY_URL"] = "https://xmc.googleapis.com"
+        os.environ["XMC_API_KEY"] = "  test-token  \n"
+        client = Client()
+        self.assertEqual(client._headers.get("Authorization"), "Bearer test-token")
+
+        # Test empty/whitespace-only key
+        os.environ["XMC_API_KEY"] = "   \n"
+        client_empty = Client()
+        self.assertNotIn("Authorization", client_empty._headers)
 
     @patch("urllib.request.urlopen")
     def test_get_request_success(self, mock_urlopen: MagicMock) -> None:
@@ -247,6 +260,60 @@ class TestClientShortCircuit(unittest.TestCase):
         # Suppressed post return
         res = client_missing.post("v1/metrics", data={"val": 1.0})
         self.assertEqual(res, {})
+
+    def test_client_does_not_follow_redirect_when_token_set_and_treats_301_as_terminal(
+        self,
+    ) -> None:
+        import http.server
+        import threading
+
+        from xmc.resilience import classify_outcome
+
+        received_paths: list[str] = []
+
+        class _RedirectHandler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                received_paths.append(self.path)
+                self.send_response(301)
+                self.send_header("Location", "https://metrics-ingest.example.com/api/v1/metrics")
+                self.end_headers()
+
+            def do_GET(self) -> None:
+                received_paths.append(f"GET:{self.path}")
+                self.send_response(200)
+                self.end_headers()
+
+            def log_message(self, fmt: str, *args: object) -> None:
+                return
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), _RedirectHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            client = Client(
+                env={
+                    "XMC_GATEWAY_URL": f"http://127.0.0.1:{port}",
+                    "XMC_API_KEY": "cli-jwt-token",
+                    "XMC_XID": "1",
+                    "XMC_WORK_UNIT_ID": "2",
+                    "XMC_EXECUTION_ID": "3",
+                },
+            )
+            with self.assertLogs("xmc.client", level="ERROR") as cm:
+                with self.assertRaises(XMCAPIError) as ctx:
+                    client.post("/api/v1/metrics", data={"metric": 1})
+            self.assertEqual(ctx.exception.status_code, 301)
+            self.assertEqual(received_paths, ["/api/v1/metrics"])
+            self.assertIn("redirect", "\n".join(cm.output).lower())
+            self.assertIn("use https://", "\n".join(cm.output))
+            classification, status_code, _ = classify_outcome(ctx.exception)
+            self.assertEqual(classification, "terminal")
+            self.assertEqual(status_code, 301)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
 
 
 if __name__ == "__main__":

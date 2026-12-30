@@ -70,7 +70,14 @@ func (h *ExperimentHandler) CreateExperiment(ctx context.Context, req *msgpb.Cre
 		return nil, err
 	}
 
-	// 2.4. Check the components that the experiment requires before provisioning an XID, so that a
+	// 2.4. Check the trial template of a STUDY against the preemption protection eligibility rules
+	// before provisioning an XID. Every trial runs the template, which cannot be changed later, so
+	// a study stored with a template that BatchCreateWorkUnits rejects could never start a trial.
+	if err := h.validateTrialTemplateProtection(ctx, exp); err != nil {
+		return nil, err
+	}
+
+	// 2.5. Check the components that the experiment requires before provisioning an XID, so that a
 	// rejected request does not leave an orphaned XIDEntry behind. Step 5 repeats the check
 	// authoritatively in the transaction that inserts the experiment.
 	if err := h.precheckComponentRequirements(ctx, exp); err != nil {
@@ -99,7 +106,39 @@ func (h *ExperimentHandler) CreateExperiment(ctx context.Context, req *msgpb.Cre
 
 	// 4. Assemble the experiment object.
 	logging.Info(ctx, "Assembling experiment object")
-	newExp := &msgpb.Experiment{
+	newExp := assembleNewExperiment(name, creator, exp)
+
+	// 4.1. For a STUDY with a Dashboard Service configured, allocate the child XID for its
+	// parallel-coordinates chart artifact before the storage transaction so the chart and
+	// artifact commit atomically with the experiment.
+	createOpts, err := h.provisionStudyChartArtifactXID(ctx, creator, xid, newExp)
+	if err != nil {
+		return nil, err
+	}
+
+	// 5. Persist the experiment to the storage layer.
+	logging.Info(ctx, "Persisting experiment", "experiment_name", newExp.Name)
+	retExp, err := experiment.CreateExperiment(ctx, h.storage, newExp, createOpts...)
+	if err != nil {
+		logging.Error(ctx, "Failed to save experiment", "experiment_name", newExp.GetName(), "error", err)
+		return nil, componentRequirementError(fmt.Sprintf("failed to save experiment %s", newExp.GetName()), err)
+	}
+
+	// 5.1. Set the experiment's ACLs to the XIDEntry's ACLs.
+	retExp.Acls = xidEntry.Acls
+
+	// 5.2. Enqueue the initial reconcile tick of a STUDY for the Study Controller.
+	h.enqueueStudyReconcile(ctx, retExp)
+
+	// 6. Return the successful response.
+	logging.Info(ctx, "Successfully created experiment", "experiment_name", retExp.GetName())
+	return retExp, nil
+}
+
+// assembleNewExperiment builds the experiment to persist under name from the requested exp, with an
+// initial status, no resources and a normalized experiment type.
+func assembleNewExperiment(name, creator string, exp *msgpb.Experiment) *msgpb.Experiment {
+	return &msgpb.Experiment{
 		Name:           name,
 		Title:          exp.Title,
 		Creator:        creator,
@@ -112,21 +151,6 @@ func (h *ExperimentHandler) CreateExperiment(ctx context.Context, req *msgpb.Cre
 		ExperimentType: normalizeExperimentType(exp.GetExperimentType()),
 		TypeConfig:     exp.GetTypeConfig(),
 	}
-
-	// 5. Persist the experiment to the storage layer.
-	logging.Info(ctx, "Persisting experiment", "experiment_name", newExp.Name)
-	retExp, err := experiment.CreateExperiment(ctx, h.storage, newExp)
-	if err != nil {
-		logging.Error(ctx, "Failed to save experiment", "experiment_name", newExp.GetName(), "error", err)
-		return nil, componentRequirementError(fmt.Sprintf("failed to save experiment %s", newExp.GetName()), err)
-	}
-
-	// 5.1. Set the experiment's ACLs to the XIDEntry's ACLs.
-	retExp.Acls = xidEntry.Acls
-
-	// 6. Return the successful response.
-	logging.Info(ctx, "Successfully created experiment", "experiment_name", retExp.GetName())
-	return retExp, nil
 }
 
 // normalizeExperimentType maps UNSPECIFIED to STANDARD so that the server never stores UNSPECIFIED.
@@ -135,6 +159,20 @@ func normalizeExperimentType(t msgpb.Experiment_ExperimentType) msgpb.Experiment
 		return msgpb.Experiment_STANDARD
 	}
 	return t
+}
+
+// validateTrialTemplateProtection checks the trial template of exp against the preemption
+// protection eligibility rules, which BatchCreateWorkUnits applies again to every trial created
+// from it. It returns a FailedPrecondition error when the template requests protection while the
+// feature is disabled and an InvalidArgument error when the template is not eligible. Only a STUDY
+// carries a trial template, so every other experiment passes.
+func (h *ExperimentHandler) validateTrialTemplateProtection(ctx context.Context, exp *msgpb.Experiment) error {
+	jobSet := exp.GetStudyConfig().GetTrialTemplate().GetExecutable().GetJobset()
+	if err := validator.ValidatePreemptionProtection(jobSet, h.cfg.FeatureFlags.PreemptionProtectionEnabled); err != nil {
+		logging.Warn(ctx, "CreateExperiment validation failed", "error", err)
+		return fmt.Errorf("CreateExperiment validation failed: experiment.study_config.trial_template: %w", err)
+	}
+	return nil
 }
 
 // precheckComponentRequirements returns a FailedPrecondition error when exp requires components and

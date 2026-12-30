@@ -14,6 +14,7 @@
 
 """Verifies GKE Gateway HTTPRoute routing configurations for microservices."""
 
+import re
 import unittest
 
 from chart_test_lib import render_template, require_helm
@@ -71,6 +72,59 @@ class HTTPRouteConfigTest(unittest.TestCase):
             manifest,
             r"backendRefs:\s*\n\s+-\s+name:\s+rod-data-provider-service\s*\n\s+port:\s+8080",
         )
+
+    def test_dashboard_httproute_matches_work_unit_and_experiment_charts(self) -> None:
+        """Verifies dashboard-route claims work unit and experiment-level chart paths.
+
+        Without the experiment-level match, /v1/experiments/{xid}/charts... falls through to the
+        ESS /v1 catch-all route instead of reaching dashboard-service.
+        """
+        values = {
+            "gateway.enabled": "true",
+            "dashboardServiceDeployment.enabled": "true",
+        }
+        manifest = render_template("templates/dashboard-service/httproute.yaml", values)
+
+        self.assertIn("name: dashboard-route", manifest)
+        for pattern in (
+            "/v1/experiments/[a-zA-Z0-9_-]+/workUnits/[a-zA-Z0-9_-]+/charts.*",
+            "/v1/experiments/[a-zA-Z0-9_-]+/charts.*",
+        ):
+            with self.subTest(pattern=pattern):
+                self.assertRegex(
+                    manifest,
+                    r"-\s+path:\s*\n\s+type:\s+RegularExpression\s*\n\s+value:\s+"
+                    + re.escape(pattern)
+                    + r"\s*\n",
+                )
+        self.assertRegex(
+            manifest,
+            r"backendRefs:\s*\n\s+-\s+name:\s+dashboard-service\s*\n\s+port:\s+8080",
+        )
+
+    def test_redirect_route_gates_metrics_ingest_hostname(self) -> None:
+        """redirect-route omits metricsIngestHostname unless gateway.metricsIngestEnabled=true."""
+        default_manifest = render_template(
+            "templates/ess/httproute.yaml",
+            {
+                "gateway.enabled": "true",
+                "gateway.uiHostname": "ui.example.com",
+                "gateway.apiHostname": "api.example.com",
+                "gateway.grpcHostname": "grpc.example.com",
+            },
+        )
+        self.assertNotIn("YOUR_METRICS_INGEST_HOSTNAME", default_manifest)
+        self.assertNotIn("metrics-ingest", default_manifest)
+
+        enabled_manifest = render_template(
+            "templates/ess/httproute.yaml",
+            {
+                "gateway.enabled": "true",
+                "xmcUrl": "prod.example.com",
+                "gateway.metricsIngestEnabled": "true",
+            },
+        )
+        self.assertIn('"metrics-ingest.prod.example.com"', enabled_manifest)
 
 
 if __name__ == "__main__":

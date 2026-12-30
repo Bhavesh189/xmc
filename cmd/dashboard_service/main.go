@@ -29,7 +29,6 @@ import (
 	"time"
 
 	"github.com/grpc-ecosystem/grpc-gateway/v2/runtime"
-	"google.golang.org/api/cloudidentity/v1beta1"
 	"google.golang.org/api/option"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -256,11 +255,11 @@ func resolveBigQueryWithDialer(src bqconfig.Source, dial func(context.Context, *
 //
 // A failed first attempt is not fatal. The provider dials again on demand, and readiness holds the
 // pod out of the service endpoints until one of those attempts succeeds.
-func initDataEngine(ctx context.Context, cfg *server.Config) *dataengine.Provider {
-	return initDataEngineWithGetter(ctx, cfg, nil)
+func initDataEngine(ctx context.Context, cfg *server.Config, opts ...dataengine.ProviderOption) *dataengine.Provider {
+	return initDataEngineWithGetter(ctx, cfg, nil, opts...)
 }
 
-func initDataEngineWithGetter(ctx context.Context, cfg *server.Config, customGetter crreader.Getter) *dataengine.Provider {
+func initDataEngineWithGetter(ctx context.Context, cfg *server.Config, customGetter crreader.Getter, opts ...dataengine.ProviderOption) *dataengine.Provider {
 	store, err := resolveMetricsStore(cfg)
 	if err != nil {
 		logging.Error(ctx, "Invalid metrics store configuration", "error", err)
@@ -272,11 +271,11 @@ func initDataEngineWithGetter(ctx context.Context, cfg *server.Config, customGet
 	}
 	lazy := &lazyComponentGetter{getter: customGetter}
 	if store == storeBigQuery {
-		return warmProvider(ctx, "BigQuery", dataengine.NewDynamicEngineProvider(buildBigQueryResolver(componentsNamespace, projectID, lazy)))
+		return warmProvider(ctx, "BigQuery", dataengine.NewDynamicEngineProvider(buildBigQueryResolver(componentsNamespace, projectID, lazy), opts...))
 	}
 	chExpected := isClickHouseExpected(ctx, componentsNamespace, lazy)
 	if store == "" && !chExpected && isBigQueryExpected(ctx, componentsNamespace, lazy) {
-		return warmProvider(ctx, "BigQuery", dataengine.NewDynamicEngineProvider(buildBigQueryResolver(componentsNamespace, projectID, lazy)))
+		return warmProvider(ctx, "BigQuery", dataengine.NewDynamicEngineProvider(buildBigQueryResolver(componentsNamespace, projectID, lazy), opts...))
 	}
 	if !chExpected {
 		if store == storeClickHouse {
@@ -290,7 +289,7 @@ func initDataEngineWithGetter(ctx context.Context, cfg *server.Config, customGet
 		logging.Info(ctx, "No ClickHouse or BigQuery component is enabled; starting without a chart data engine. Enabling Component/clickhouse or Component/bigquery later requires a dashboard-service restart (kubectl rollout restart deployment/dashboard-service-deployment)")
 		return nil
 	}
-	return warmProvider(ctx, "ClickHouse", dataengine.NewDynamicProvider(buildClickHouseResolver(componentsNamespace, lazy)))
+	return warmProvider(ctx, "ClickHouse", dataengine.NewDynamicProvider(buildClickHouseResolver(componentsNamespace, lazy), opts...))
 }
 
 func warmProvider(ctx context.Context, name string, provider *dataengine.Provider) *dataengine.Provider {
@@ -374,23 +373,51 @@ func newReadinessCheck(db commonhealth.ReadinessChecker, provider *dataengine.Pr
 
 // initAuthorizer builds the gRPC authorizer. admission must come from the same oauth2.Authenticator
 // the HTTP middleware uses, so gRPC and HTTP admit exactly the same principals.
-func initAuthorizer(ctx context.Context, projectID string, oauthCfg *oauth2.Config, admission auth.AdmissionChecker) (auth.AuthorizerInterface, error) {
-	idService, err := cloudidentity.NewService(ctx, option.WithQuotaProject(projectID))
-	if err != nil {
-		return nil, fmt.Errorf("failed to create cloud identity service: %w", err)
+func initAuthorizer(ctx context.Context, cfg *server.Config, oauthCfg *oauth2.Config, admission auth.AdmissionChecker) (auth.AuthorizerInterface, error) {
+	var projectID, configuredIssuer, jwksURL, oidcIssuer string
+	if cfg != nil {
+		projectID = cfg.ProjectID
+		configuredIssuer = cfg.IAPIssuer
+		jwksURL = cfg.JWKSURL
 	}
+
+	var opts []option.ClientOption
+	if projectID != "" {
+		opts = append(opts, option.WithQuotaProject(projectID))
+	}
+	optional := oauthCfg != nil && oauthCfg.IsNonProdAuth()
+	idService, err := auth.NewCloudIdentityService(ctx, optional, opts...)
+	if err != nil {
+		return nil, err
+	}
+
+	var audiences []string
+	var jwtSecret []byte
+	if oauthCfg != nil {
+		oidcIssuer = oauthCfg.OIDCIssuerURL
+		if oauthCfg.ClientID != "" {
+			audiences = append(audiences, oauthCfg.ClientID)
+		}
+		jwtSecret = []byte(oauthCfg.JWTSecret)
+		if jwksURL == "" && oauthCfg.OIDCIssuerURL != "" {
+			jwksURL = fmt.Sprintf("%s/keys", strings.TrimSuffix(oauthCfg.OIDCIssuerURL, "/"))
+		}
+	}
+	issuer := auth.ResolveIAPIssuer(configuredIssuer, oidcIssuer)
+
 	authorizer, err := auth.NewAuthorizer(auth.AuthorizerParams{
 		IDService:     idService,
 		CacheTTL:      10 * time.Minute,
 		CacheErrorTTL: time.Minute,
-		IAPAudiences:  []string{oauthCfg.ClientID},
-		IAPIssuer:     auth.DefaultIAPIssuer,
-		JWTSecret:     []byte(oauthCfg.JWTSecret),
+		IAPAudiences:  audiences,
+		IAPIssuer:     issuer,
+		JWTSecret:     jwtSecret,
 		Admission:     admission,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to create authorizer: %w", err)
 	}
+	authorizer.ConfigureJWKSValidator(ctx, jwksURL, issuer, audiences)
 	return authorizer, nil
 }
 
@@ -509,10 +536,6 @@ func run() int {
 		return 1
 	}
 	defer authenticator.Close()
-	de := initDataEngine(ctx, cfg)
-	if de != nil {
-		defer de.Close()
-	}
 
 	dbCfg, err := dbconfig.Load()
 	if err != nil {
@@ -526,7 +549,12 @@ func run() int {
 	}
 	defer storage.Close()
 
-	authorizer, err := initAuthorizer(ctx, cfg.ProjectID, oauthCfg, auth.DeploymentAdmission(authenticator))
+	de := initDataEngine(ctx, cfg, dataengine.WithStudyReader(storage))
+	if de != nil {
+		defer de.Close()
+	}
+
+	authorizer, err := initAuthorizer(ctx, cfg, oauthCfg, auth.DeploymentAdmission(authenticator))
 	if err != nil {
 		logging.Error(ctx, "Failed to initialize authorizer", "error", err)
 		return 1

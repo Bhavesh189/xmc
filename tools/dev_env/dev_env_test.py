@@ -44,6 +44,7 @@ class DevEnvCliTest(unittest.TestCase):
         self.assertIn("reload", output)
         self.assertIn("gke-deploy", output)
         self.assertIn("gke-upgrade", output)
+        self.assertIn("cleanup-gateway", output)
         self.assertIn("deploy", output)
         self.assertIn("upgrade", output)
         self.assertIn("cluster", output)
@@ -630,6 +631,32 @@ class DevEnvCliTest(unittest.TestCase):
             base_ref=None,
         )
 
+    @patch("tools.dev_env.cleanup_gateway_rules.cleanup_gateway_forwarding_rules")
+    def test_cleanup_gateway_action(self, mock_cleanup: MagicMock) -> None:
+        """Verifies 'dev_env cleanup-gateway' resolves target and calls domain cleanup."""
+        args = self.parser.parse_args(
+            [
+                "cleanup-gateway",
+                "-p",
+                "my-proj",
+                "-e",
+                "staging",
+                "--deployment-name",
+                "my-dep",
+                "--cluster-name",
+                "xmc-my-dep-staging",
+                "--dry-run",
+            ]
+        )
+        args.func(args)
+        mock_cleanup.assert_called_once_with(
+            "my-proj",
+            "staging",
+            dry_run=True,
+            deployment_name="my-dep",
+            cluster_name="xmc-my-dep-staging",
+        )
+
     @patch("tools.dev_env.local_runner.LocalRunner.reload")
     @patch("tools.dev_env.config.load_config")
     def test_reload_action_helm(self, mock_load_config: MagicMock, mock_reload: MagicMock) -> None:
@@ -742,6 +769,26 @@ class DevEnvCliTest(unittest.TestCase):
             ]
         )
         self.assertEqual(parsed_deploy.profile_values, "/tmp/pv.yaml")
+
+    def test_parser_profile_flag(self) -> None:
+        """Verifies --profile accepts shipped profiles, defaults to unset and rejects others."""
+        self.assertIsNone(self.parser.parse_args(["gke-upgrade"]).component_profile)
+        parsed = self.parser.parse_args(["gke-upgrade", "--profile", "stable-2026b"])
+        self.assertEqual(parsed.component_profile, "stable-2026b")
+        with patch("sys.stderr", new_callable=io.StringIO), self.assertRaises(SystemExit):
+            self.parser.parse_args(["gke-upgrade", "--profile", "stable-2099z"])
+        self.assertFalse(hasattr(self.parser.parse_args(["spanner"]), "component_profile"))
+
+    def test_parser_allow_preview_profile_flag(self) -> None:
+        """Verifies --allow-preview-profile defaults to False and exists only beside --profile."""
+        for cmd in ("gke-upgrade", "gke-deploy"):
+            with self.subTest(cmd=cmd):
+                required = ["-c", "c.yaml", "--dns-project", "p", "--dns-zone", "z"]
+                argv = [cmd, *(required if cmd == "gke-deploy" else [])]
+                self.assertFalse(self.parser.parse_args(argv).allow_preview_profile)
+                parsed = self.parser.parse_args([*argv, "--allow-preview-profile"])
+                self.assertTrue(parsed.allow_preview_profile)
+        self.assertFalse(hasattr(self.parser.parse_args(["spanner"]), "allow_preview_profile"))
 
     @patch("tools.dev_env.dev_env.ensure_venv")
     def test_removed_metrics_and_components_cli_flags_rejected(self, _mock_venv: MagicMock) -> None:

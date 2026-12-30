@@ -12,9 +12,62 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+export type ExperimentType = 'EXPERIMENT_TYPE_UNSPECIFIED' | 'STANDARD' | 'STUDY' | (string & {});
+
+export interface StudyMetricSpec {
+  metricId?: string;
+  goal?: 'GOAL_TYPE_UNSPECIFIED' | 'MAXIMIZE' | 'MINIMIZE' | (string & {});
+  [key: string]: any;
+}
+
+export type StudyParameterScaleType =
+  | 'SCALE_TYPE_UNSPECIFIED'
+  | 'LINEAR'
+  | 'LOG'
+  | 'REVERSE_LOG'
+  | (string & {});
+
+export interface StudyDoubleValueSpec {
+  minValue?: number;
+  maxValue?: number;
+}
+
+export interface StudyIntegerValueSpec {
+  minValue?: string;
+  maxValue?: string;
+}
+
+export interface StudyCategoricalValueSpec {
+  values?: string[];
+}
+
+export interface StudyDiscreteValueSpec {
+  values?: number[];
+}
+
+export interface StudyParameterSpec {
+  parameterId?: string;
+  scaleType?: StudyParameterScaleType;
+  doubleValueSpec?: StudyDoubleValueSpec;
+  integerValueSpec?: StudyIntegerValueSpec;
+  categoricalValueSpec?: StudyCategoricalValueSpec;
+  discreteValueSpec?: StudyDiscreteValueSpec;
+}
+
+export interface StudyConfig {
+  maxTrialBudget?: number;
+  maxParallelTrials?: number;
+  algorithm?: string;
+  metrics?: StudyMetricSpec[];
+  parameters?: StudyParameterSpec[];
+  [key: string]: any;
+}
+
 export interface Experiment {
   id?: string;
   name?: string;
+  experimentType?: ExperimentType;
+  studyConfig?: StudyConfig;
   [key: string]: any;
 }
 
@@ -77,12 +130,25 @@ export interface WorkUnitStatus {
 
 export namespace ExperimentStatus {
   export interface StateCount {
+    state?: WorkUnitStatus.WorkUnitState;
+    count?: string | number;
     [key: string]: any;
   }
   export type ExperimentState = string;
+  export type ActiveState = 'ACTIVE_STATE_UNSPECIFIED' | 'ACTIVE' | 'INACTIVE' | (string & {});
+  export type LaunchState =
+    | 'LAUNCH_STATE_UNSPECIFIED'
+    | 'LAUNCHING'
+    | 'COMPLETED'
+    | 'FAILED'
+    | (string & {});
 }
 
 export interface ExperimentStatus {
+  activeState?: ExperimentStatus.ActiveState;
+  launchState?: ExperimentStatus.LaunchState;
+  childStateCounts?: ExperimentStatus.StateCount[];
+  studyFinalizationPending?: boolean;
   [key: string]: any;
 }
 

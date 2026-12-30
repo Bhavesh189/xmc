@@ -17,16 +17,28 @@ import type { EChartsOption } from 'echarts';
 import { PlotData, PlotSpec, PlotType } from 'app/service/dashboard_models';
 
 import { buildBarOption } from './bar_options_builder';
-import { DEFAULT_XMC_THEME_CONFIG, XmcChartThemeConfig } from './echarts_theme';
+import {
+  DEFAULT_XMC_THEME_CONFIG,
+  getEmptyChartOption,
+  XmcChartThemeConfig,
+} from './echarts_theme';
+import { buildParallelCoordinatesOption } from './parallel_coordinates_options_builder';
 import { buildScatterOption } from './scatter_options_builder';
 
-// Re-export dedicated builders for clean API access
+// Re-export dedicated builders and shared empty-state option for clean API access
 export {
   buildBarOption,
   extractBarData,
   getBarAxes,
   getBarSeriesName,
 } from './bar_options_builder';
+export { getEmptyChartOption } from './echarts_theme';
+export {
+  buildParallelCoordinatesOption,
+  reverseLogForward,
+  reverseLogInverse,
+  VIRIDIS_COLOR_STOPS,
+} from './parallel_coordinates_options_builder';
 export {
   buildScatterOption,
   extractHlineSeries,
@@ -45,6 +57,12 @@ export function buildEChartsOption(
   themeConfig: XmcChartThemeConfig = DEFAULT_XMC_THEME_CONFIG,
 ): EChartsOption {
   if (!data) return getEmptyChartOption();
+  if (isParallelCoordinatesType(spec, data)) {
+    return buildParallelCoordinatesOption(
+      data.parallelCoordinatesData ?? data.content?.parallelCoordinatesData,
+      themeConfig,
+    );
+  }
   const baseLayout = getBaseChartLayout(themeConfig);
   if (isScatterType(spec, data)) {
     return buildScatterOption(spec, data, themeConfig, baseLayout);
@@ -56,26 +74,9 @@ export function buildEChartsOption(
 }
 
 /**
- * Returns a fallback empty EChartsOption configuration.
- */
-export function getEmptyChartOption(): EChartsOption {
-  return {
-    title: {
-      text: 'No metric data available',
-      left: 'center',
-      top: 'middle',
-      textStyle: { color: '#9aa0a6', fontSize: 13, fontWeight: 'normal' },
-    },
-    xAxis: { show: false },
-    yAxis: { show: false },
-    series: [],
-  };
-}
-
-/**
  * Generates shared base layout options (grid, tooltip, legend, fonts).
  */
-export function getBaseChartLayout(theme: XmcChartThemeConfig): Partial<EChartsOption> {
+function getBaseChartLayout(theme: XmcChartThemeConfig): Partial<EChartsOption> {
   return {
     backgroundColor: theme.backgroundColor,
     textStyle: { fontFamily: theme.fontFamily },
@@ -97,7 +98,7 @@ export function getBaseChartLayout(theme: XmcChartThemeConfig): Partial<EChartsO
   };
 }
 
-export function isScatterType(spec: PlotSpec, data: PlotData): boolean {
+function isScatterType(spec: PlotSpec, data: PlotData): boolean {
   return (
     spec.type === PlotType.SCATTER ||
     spec.type === 2 ||
@@ -107,7 +108,7 @@ export function isScatterType(spec: PlotSpec, data: PlotData): boolean {
   );
 }
 
-export function isBarType(spec: PlotSpec, data: PlotData): boolean {
+function isBarType(spec: PlotSpec, data: PlotData): boolean {
   return (
     spec.type === PlotType.BAR ||
     spec.type === 3 ||
@@ -119,5 +120,15 @@ export function isBarType(spec: PlotSpec, data: PlotData): boolean {
     data.type === 4 ||
     data.type === 'BAR' ||
     data.type === 'HISTOGRAM'
+  );
+}
+
+export function isParallelCoordinatesType(spec: PlotSpec, data: PlotData): boolean {
+  return (
+    spec.type === PlotType.PARALLEL_COORDINATES ||
+    spec.type === 5 ||
+    data.type === PlotType.PARALLEL_COORDINATES ||
+    data.type === 5 ||
+    data.type === 'PARALLEL_COORDINATES'
   );
 }

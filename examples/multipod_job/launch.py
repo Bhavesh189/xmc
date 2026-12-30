@@ -20,7 +20,7 @@ Runs:
    containers).
 2. `secondary-counter` (1 replica running a second distinct pod role in the same
    WorkUnit).
-Leverages the XManager library (`pip install xmanager`).
+Leverages the XManager library (`pip install "xmanager>=0.8.5.post1,<0.9.0"`).
 """
 
 import logging
@@ -28,9 +28,9 @@ import os
 from collections.abc import Sequence
 
 import dotenv
+import xm_cloud
 from absl import app
-from xmanager import xm_cloud
-from xmanager.xm_cloud import snapshot_code
+from xm_cloud import snapshot_code
 from xmanager_cloud.experiment_state_server.proto import (
     api_pb2 as ess_api_pb2,
     priority_pb2,
@@ -39,7 +39,7 @@ from xmanager_cloud.experiment_state_server.proto import (
 )
 
 # Skip git push snapshot during local test launch so SSH passphrase is not prompted
-snapshot_code.push_repo_state = lambda *args, **kwargs: type("Dummy", (), {"commit_url": None})()
+snapshot_code.push_repo_state = lambda *_args, **_kwargs: type("Dummy", (), {"commit_url": None})()
 
 
 def main(argv: Sequence[str]) -> None:

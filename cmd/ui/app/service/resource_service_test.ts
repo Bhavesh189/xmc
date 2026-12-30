@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import { HttpClient, HttpRequest, provideHttpClient } from '@angular/common/http';
+import { HttpRequest, provideHttpClient } from '@angular/common/http';
 import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
 import { firstValueFrom } from 'rxjs';
 
@@ -82,6 +82,16 @@ describe('ResourceService', () => {
 
       const response = await responsePromise;
       expect(response.queues).toEqual([]);
+      await flush();
+    });
+
+    it('should rethrow HTTP error when rethrowErrors is true', async () => {
+      const responsePromise = firstValueFrom(state.service.getClusterQueues(true));
+
+      const req = state.httpMock.expectOne(`${XMC_API_DOMAIN}/clusterqueues`);
+      req.flush('Server error', { status: 500, statusText: 'Internal Server Error' });
+
+      await expect(responsePromise).rejects.toMatchObject({ status: 500 });
       await flush();
     });
   });

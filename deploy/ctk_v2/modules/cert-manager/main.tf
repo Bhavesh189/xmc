@@ -37,3 +37,24 @@ resource "google_certificate_manager_certificate_map_entry" "default" {
   certificates = [google_certificate_manager_certificate.default.id]
   hostname     = each.value
 }
+
+resource "google_certificate_manager_certificate" "extra" {
+  for_each    = toset(var.extra_domains)
+  name        = "xmc-cert-${var.environment}-${substr(md5(each.value), 0, 20)}"
+  description = "Google-managed certificate for ${each.value} (XMC ${var.environment})"
+  scope       = "DEFAULT"
+  project     = var.project_id
+  managed {
+    domains = [each.value]
+  }
+}
+
+resource "google_certificate_manager_certificate_map_entry" "extra" {
+  for_each     = toset(var.extra_domains)
+  name         = "xmc-${var.environment}-${substr(md5(each.value), 0, 20)}"
+  description  = "Map entry for ${each.value}"
+  project      = var.project_id
+  map          = google_certificate_manager_certificate_map.default.name
+  certificates = [google_certificate_manager_certificate.extra[each.key].id]
+  hostname     = each.value
+}

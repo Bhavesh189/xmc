@@ -29,6 +29,11 @@ select = [
     "W",       # pycodestyle warnings
     "F",       # Pyflakes
     "I",       # isort (import sorting)
+    "ANN001",  # flake8-annotations: Missing type annotation for function argument
+    "ANN201",  # flake8-annotations: Missing return type annotation for public function
+    "ANN202",  # flake8-annotations: Missing return type annotation for private function
+    "ARG",     # flake8-unused-arguments: Unused function/method/lambda arguments
+    "SLF001",  # flake8-self: Private member access outside class/module
     "D417",    # Missing argument description in docstrings
     "B",       # flake8-bugbear (bug prevention & exception handling)
     "PERF",    # perflint (performance anti-patterns & loop allocations)
@@ -36,6 +41,7 @@ select = [
     "UP",      # pyupgrade (syntax modernization up to target-version)
     "SIM",     # flake8-simplify (code simplification)
     "C4",      # flake8-comprehensions (better list/dict comprehensions)
+    "FURB",    # refurb: flag hand-rolled code that reimplements stdlib idioms
     "PLW1510", # Pylint: Subprocess run without check=True
     "PIE800",  # flake8-pie: Unnecessary dict kwargs spread
     "PIE804",  # flake8-pie: Unnecessary dict unpack in function call
@@ -58,10 +64,20 @@ select = [
     "RUF013",  # Ruff: Implicit Optional in type annotations
     "RUF015",  # Ruff: Prefer next(iter()) over list()[0]
     "RUF019",  # Ruff: Unnecessary key check before dictionary access
+    "LOG015",  # flake8-logging: Forbid calls on root logger
+    "PLR0911", # Pylint: Too many return statements
+    "PLR0912", # Pylint: Too many branches
+    "PLR0915", # Pylint: Too many statements
+    "RUF012",  # Ruff: Mutable class default values
+    "RUF100",  # Ruff: Unused noqa directives
+    "S110",    # Bandit: try-except-pass without logging
     "S506",    # Bandit: Probable use of unsafe yaml.load
+    "S602",    # Bandit: subprocess call with shell=True
     "C901",    # mccabe: Cyclomatic complexity enforcement
+    "PT015",   # flake8-pytest-style: Assertion always fails, replace with pytest.fail() or self.fail()
+    "PT018",   # flake8-pytest-style: Composite assertion should be broken into multiple parts
 ]
-ignore = ["B904", "SIM102", "SIM105", "SIM117", "E501", "PERF203"]
+ignore = ["SIM117", "E501", "PERF203"]
 
 [tool.ruff.lint.mccabe]
 max-complexity = 15
@@ -72,15 +88,18 @@ convention = "google"
 [tool.ruff.lint.per-file-ignores]
 # 'compare' module is provided by regression test framework runners
 "test/regression/*" = ["F821"]
-# Buffer and E2E require wall-clock unix epoch timestamps for telemetry and naming
-"sdks/python/xmc/buffer.py" = ["TID251"]
-"sdks/python/xmc/buffer_test.py" = ["TID251"]
-"test/e2e/*" = ["TID251"]
 # TODO: migrate to StrEnum
 "test/e2e/lib/config.py" = ["UP042"]
+# Relax annotation, unused-arg, and private-member checks in tests, generated migrations, example launchers, and framework callback hooks
+"*_test.py" = ["ANN001", "ANN201", "ANN202", "ARG", "SLF001"]
+"test_*.py" = ["ANN001", "ANN201", "ANN202", "ARG", "SLF001"]
+"internal/storage/*/migrations/**" = ["ANN001", "ANN201", "ANN202", "ARG", "SLF001"]
+"examples/**" = ["SLF001"]
+"sdks/python/xmc/integrations/*" = ["ARG002"]
 
 [tool.ruff.lint.flake8-tidy-imports.banned-api]
 "time.time".msg = "Use time.monotonic() for measuring intervals, deadlines, and elapsed time."
+"unittest.skip".msg = "Unconditional test skipping is forbidden; fix the test, use conditional unittest.skipUnless/skipIf, or justify with # noqa: TID251 - <reason>."
 
 [tool.ruff.lint.isort]
 combine-as-imports = true
@@ -100,8 +119,17 @@ warn_unused_configs = true
 check_untyped_defs = true
 warn_redundant_casts = true
 warn_unused_ignores = true
+warn_unreachable = true
+strict_equality = true
+enable_error_code = ["ignore-without-code"]
 exclude = [
     '(^|/)node_modules/',
     '(^|/)test/regression/',
     '(^|/)dev_env\.py$',
 ]
+
+# xmanager is not installed in the repo mypy environment, so subclasses of
+# xmanager.xm.* base classes resolve to Any under ignore_missing_imports = true.
+[[tool.mypy.overrides]]
+module = ["xm_cloud.executor", "xm_cloud.experiment"]
+disallow_subclassing_any = false

@@ -19,9 +19,9 @@ import {
   COHORT_STATE_BORROWING,
   COHORT_STATE_SQUEEZED,
   CohortStateInfoPipe,
+  CompactNumberPipe,
   FreeTotalDisplayPipe,
   MaxSchedulableDisplayPipe,
-  PredictabilityMessagePipe,
   QueueStatusBadgePipe,
 } from './resource_dashboard_pipes';
 
@@ -142,29 +142,6 @@ describe('Resource Dashboard Pipes', () => {
     });
   });
 
-  describe('PredictabilityMessagePipe', () => {
-    let pipe: PredictabilityMessagePipe;
-
-    beforeEach(() => {
-      pipe = new PredictabilityMessagePipe();
-    });
-
-    it('should return null when queue is undefined or null', () => {
-      expect(pipe.transform(undefined)).toBeNull();
-      expect(pipe.transform(null)).toBeNull();
-    });
-
-    it('should return healthy message for valid queue', () => {
-      const queue: QueueOverview = {
-        queueName: 'gpu-cluster-queue',
-      };
-      expect(pipe.transform(queue)).toEqual({
-        text: 'System is healthy. Job will start immediately.',
-        isHealthy: true,
-      });
-    });
-  });
-
   describe('QueueStatusBadgePipe', () => {
     let pipe: QueueStatusBadgePipe;
 
@@ -185,6 +162,28 @@ describe('Resource Dashboard Pipes', () => {
         label: 'Resources available',
         isHealthy: true,
       });
+    });
+  });
+
+  describe('CompactNumberPipe', () => {
+    let pipe: CompactNumberPipe;
+
+    beforeEach(() => {
+      pipe = new CompactNumberPipe();
+    });
+
+    it('should return empty string for null, undefined, or non-finite values', () => {
+      expect(pipe.transform(null)).toBe('');
+      expect(pipe.transform(undefined)).toBe('');
+      expect(pipe.transform(Number.NaN)).toBe('');
+      expect(pipe.transform(Number.POSITIVE_INFINITY)).toBe('');
+    });
+
+    it('should format small and large numbers compactly', () => {
+      expect(pipe.transform(0)).toBe('0');
+      expect(pipe.transform(42)).toBe('42');
+      expect(pipe.transform(1500)).toBe('1.5K');
+      expect(pipe.transform(100000000)).toBe('100M');
     });
   });
 });

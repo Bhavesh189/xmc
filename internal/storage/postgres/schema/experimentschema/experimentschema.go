@@ -41,8 +41,10 @@ const (
 	updatedTableField     = querytools.TableField("updated")
 	completedTableField   = querytools.TableField("completed")
 
-	experimentTypeTableField = querytools.TableField("experiment_type")
-	studyConfigTableField    = querytools.TableField("study_config")
+	experimentTypeTableField           = querytools.TableField("experiment_type")
+	studyConfigTableField              = querytools.TableField("study_config")
+	studyFinalizationPendingTableField = querytools.TableField("study_finalization_pending")
+	studyResultTableField              = querytools.TableField("study_result")
 )
 
 // ExperimentColumns is the full list of columns in the PostgreSQL Experiments table.
@@ -50,6 +52,7 @@ var ExperimentColumns = []string{
 	"Xid", "Title", "Creator", "Priority", "Urls", "Tags", "Notes",
 	"Resources", "Status", "ActiveState", "LaunchState",
 	"CreateTime", "UpdateTime", "CompleteTime", "ExperimentType", "StudyConfig",
+	"StudyFinalizationPending", "StudyResult",
 }
 
 // ExperimentUpdateColumns is the list of columns that can be mutated in the Experiments table.
@@ -61,7 +64,7 @@ var ExperimentUpdateColumns = []string{
 // ExperimentStatusUpdateColumns is the list of columns that can be mutated in the Experiments
 // table when updating the status. Xid is the primary key and cannot be mutated.
 var ExperimentStatusUpdateColumns = []string{
-	"Xid", "Status", "ActiveState", "LaunchState", "UpdateTime", "CompleteTime",
+	"Xid", "Status", "ActiveState", "LaunchState", "UpdateTime", "CompleteTime", "StudyFinalizationPending", "StudyResult",
 }
 
 // ExperimentResourcesUpdateColumns is the list of columns that can be mutated in the Experiments
@@ -95,7 +98,9 @@ var (
 			completedTableField:      {Name: completedTableField, QueryLiteral: safesql.New("e.CompleteTime"), Type: filtervisitor.Timestamp, Selectable: true, Nullable: true},
 			experimentTypeTableField: {Name: experimentTypeTableField, QueryLiteral: safesql.New("e.ExperimentType"), Type: filtervisitor.Integer, Selectable: true, EnumValues: pb.Experiment_ExperimentType_value},
 			// Selectable only: the column holds an opaque proto, so it is not filterable.
-			studyConfigTableField: {Name: studyConfigTableField, QueryLiteral: safesql.New("e.StudyConfig"), Selectable: true},
+			studyConfigTableField:              {Name: studyConfigTableField, QueryLiteral: safesql.New("e.StudyConfig"), Selectable: true},
+			studyFinalizationPendingTableField: {Name: studyFinalizationPendingTableField, QueryLiteral: safesql.New("e.StudyFinalizationPending"), Type: filtervisitor.Boolean, Selectable: true},
+			studyResultTableField:              {Name: studyResultTableField, QueryLiteral: safesql.New("e.StudyResult"), Selectable: true},
 		},
 		OrderedIndicesWithSortDirection: []querytools.UserOrderedIndex{
 			{TableField: xidTableField, SortOrder: querytools.Asc},
@@ -111,7 +116,7 @@ var (
 		urlsTableField, tagsTableField, notesTableField, resourcesTableField,
 		statusTableField, activeStateTableField, launchStateTableField,
 		createdTableField, updatedTableField, completedTableField, experimentTypeTableField,
-		studyConfigTableField,
+		studyConfigTableField, studyFinalizationPendingTableField, studyResultTableField,
 	}
 
 	// ExperimentsFullTextFields is the list of fields that can be used for full text search for Experiments queries.

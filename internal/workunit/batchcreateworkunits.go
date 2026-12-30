@@ -1,0 +1,197 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//	http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package workunit
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"time"
+
+	longrunningpb "cloud.google.com/go/longrunning/autogen/longrunningpb"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+	essmsgpb "xmanager_cloud/api/protos/experiment"
+	"xmanager_cloud/internal/grpcerr"
+	"xmanager_cloud/internal/logging"
+	"xmanager_cloud/internal/storage"
+	"xmanager_cloud/internal/storage/state"
+	"xmanager_cloud/internal/validator"
+)
+
+// initialExecutionID is the execution ID of the first execution of a work unit.
+const initialExecutionID = int64(1)
+
+var (
+	// ErrBatchCreateRequiresStudy is returned when work units are batch created on an experiment that
+	// is not a STUDY.
+	ErrBatchCreateRequiresStudy = status.Error(codes.Unimplemented, "BatchCreateWorkUnits is only supported on STUDY experiments")
+
+	// ErrStudyNotLaunching is returned when trials are batch created on a STUDY experiment whose
+	// launch_state is not LAUNCHING.
+	ErrStudyNotLaunching = fmt.Errorf("study experiment is not in LAUNCHING state: %w", grpcerr.ErrFailedPrecondition)
+
+	// ErrStudyTrialBudgetExceeded is returned when creating a batch of trials would exceed the
+	// study's max_trial_budget.
+	ErrStudyTrialBudgetExceeded = fmt.Errorf("study max_trial_budget exceeded: %w", grpcerr.ErrResourceExhausted)
+
+	// ErrStudyParallelTrialsExceeded is returned when creating a batch of trials would exceed the
+	// study's max_parallel_trials limit.
+	ErrStudyParallelTrialsExceeded = fmt.Errorf("study max_parallel_trials exceeded: %w", grpcerr.ErrResourceExhausted)
+)
+
+// BatchCreateWorkUnits creates wus and their pending CREATE operations as new work units of the
+// STUDY experiment xid in a single transaction, after checking within it that creator is the study
+// controller (see AuthorizeStudyController). The work units get the contiguous IDs that follow the
+// experiment's largest work unit ID, in order, and the Experiment row is read and written once. It
+// returns the created work units and their corresponding CREATE operations in the order of wus; wus
+// is not modified. An empty wus or a nil work unit is rejected with grpcerr.ErrInvalidArgument
+// before any transaction starts.
+func BatchCreateWorkUnits(ctx context.Context, txRunner storage.TransactionRunner, xid int64, creator string, wus []*essmsgpb.WorkUnit) ([]*essmsgpb.WorkUnit, []*longrunningpb.Operation, error) {
+	if err := requireBatchWorkUnits(wus); err != nil {
+		return nil, nil, err
+	}
+	var created []*essmsgpb.WorkUnit
+	var operations []*longrunningpb.Operation
+	err := txRunner.RunInTransaction(ctx, func(ctx context.Context, tx *storage.Transaction) error {
+		created, operations = nil, nil
+		var err error
+		created, operations, err = batchCreateWorkUnitsInTx(ctx, tx, xid, creator, wus, time.Now())
+		return err
+	})
+	if err != nil {
+		logging.Error(ctx, "Failed to batch create work units", "count", len(wus), "error", err)
+		return nil, nil, err
+	}
+	logging.Info(ctx, "Batch created work units", "count", len(created))
+	return created, operations, nil
+}
+
+// requireBatchWorkUnits returns grpcerr.ErrInvalidArgument when wus is empty or holds a nil work
+// unit.
+func requireBatchWorkUnits(wus []*essmsgpb.WorkUnit) error {
+	if len(wus) == 0 {
+		return fmt.Errorf("no work units to create: %w", grpcerr.ErrInvalidArgument)
+	}
+	if i := slices.Index(wus, nil); i >= 0 {
+		return fmt.Errorf("work unit %d is nil: %w", i, grpcerr.ErrInvalidArgument)
+	}
+	return nil
+}
+
+// batchCreateWorkUnitsInTx is the body of the BatchCreateWorkUnits transaction. It only writes
+// through tx, so it is safe to re-run when the transaction is retried.
+func batchCreateWorkUnitsInTx(ctx context.Context, tx *storage.Transaction, xid int64, creator string, wus []*essmsgpb.WorkUnit, now time.Time) ([]*essmsgpb.WorkUnit, []*longrunningpb.Operation, error) {
+	if err := AuthorizeStudyController(ctx, tx.Components, creator); err != nil {
+		return nil, nil, err
+	}
+	exp, err := fetchExperimentInTx(ctx, tx, xid)
+	if err != nil {
+		return nil, nil, err
+	}
+	if exp.GetExperimentType() != essmsgpb.Experiment_STUDY {
+		return nil, nil, fmt.Errorf("experiment %d: %w", xid, ErrBatchCreateRequiresStudy)
+	}
+	if err := validateStudyBatchCommit(exp, len(wus)); err != nil {
+		return nil, nil, fmt.Errorf("experiment %d: %w", xid, err)
+	}
+	firstWID, err := tx.WorkUnits.FetchNextWorkUnitID(ctx, xid)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to fetch next work unit ID: %w", err)
+	}
+	created := newBatchWorkUnits(wus, xid, firstWID, now)
+	if err := tx.WorkUnits.InsertWorkUnits(ctx, created); err != nil {
+		return nil, nil, fmt.Errorf("failed to insert work units: %w", err)
+	}
+	operations, err := insertCreateOperations(ctx, tx.Operations, xid, firstWID, creator, created)
+	if err != nil {
+		return nil, nil, err
+	}
+	for i, wu := range created {
+		if err := RecordExecutionHistory(ctx, tx, xid, firstWID+int64(i), initialExecutionID, wu.GetExecutable(), nil, wu.GetCurrentWorkUnitExecution()); err != nil {
+			return nil, nil, err
+		}
+	}
+	if _, err := applyWorkUnitCreations(ctx, tx, exp, created, now); err != nil {
+		return nil, nil, err
+	}
+	return created, operations, nil
+}
+
+func insertCreateOperations(ctx context.Context, repo storage.OperationTxRepository, xid, firstWID int64, requester string, created []*essmsgpb.WorkUnit) ([]*longrunningpb.Operation, error) {
+	if repo == nil {
+		return nil, fmt.Errorf("operations repository must not be nil: %w", grpcerr.ErrInternal)
+	}
+	inputs := make([]storage.WorkUnitOperationInput, len(created))
+	for i, wu := range created {
+		inputs[i] = storage.WorkUnitOperationInput{
+			XID:      xid,
+			WID:      firstWID + int64(i),
+			Metadata: newCreateOperationMetadata(wu.GetName(), requester),
+		}
+	}
+	ops, err := repo.AddWorkUnitOperations(ctx, inputs)
+	if err != nil {
+		return nil, fmt.Errorf("failed to insert work unit operations: %w", err)
+	}
+	return ops, nil
+}
+
+// validateStudyBatchCommit revalidates inside the transaction that exp is still LAUNCHING and has
+// enough remaining max_trial_budget and max_parallel_trials capacity for batchSize new trials.
+func validateStudyBatchCommit(exp *essmsgpb.Experiment, batchSize int) error {
+	if launchState := exp.GetStatus().GetLaunchState(); launchState != essmsgpb.ExperimentStatus_LAUNCHING {
+		return fmt.Errorf("launch state is %v: %w", launchState, ErrStudyNotLaunching)
+	}
+	cfg := exp.GetStudyConfig()
+	if cfg == nil {
+		return fmt.Errorf("study_config is missing: %w", grpcerr.ErrFailedPrecondition)
+	}
+	var totalTrials, activeTrials int64
+	for _, sc := range exp.GetStatus().GetChildStateCounts() {
+		count := sc.GetCount()
+		totalTrials += count
+		if !slices.Contains(state.WorkUnitTerminalStates, sc.GetState()) {
+			activeTrials += count
+		}
+	}
+	batch := int64(batchSize)
+	if budget := int64(cfg.GetMaxTrialBudget()); totalTrials+batch > budget {
+		return fmt.Errorf("total trials %d + %d > %d: %w", totalTrials, batch, budget, ErrStudyTrialBudgetExceeded)
+	}
+	if maxParallel := int64(cfg.GetMaxParallelTrials()); activeTrials+batch > maxParallel {
+		return fmt.Errorf("active trials %d + %d > %d: %w", activeTrials, batch, maxParallel, ErrStudyParallelTrialsExceeded)
+	}
+	return nil
+}
+
+// newBatchWorkUnits returns copies of wus named as work units firstWID, firstWID+1, ... of
+// experiment xid, each with its initial execution and timestamps set to now.
+func newBatchWorkUnits(wus []*essmsgpb.WorkUnit, xid, firstWID int64, now time.Time) []*essmsgpb.WorkUnit {
+	created := make([]*essmsgpb.WorkUnit, len(wus))
+	for i, wu := range wus {
+		wid := firstWID + int64(i)
+		local := proto.Clone(wu).(*essmsgpb.WorkUnit)
+		ensureWorkUnitExecutionStatus(local)
+		local.Name = validator.ConstructWorkUnitName(xid, wid)
+		local.CurrentWorkUnitExecution.Name = validator.ConstructWorkUnitExecutionName(xid, wid, initialExecutionID)
+		setParentIfNonNil(local.CurrentWorkUnitExecution.Status.SystemMessage, local.GetName())
+		setParentIfNonNil(local.CurrentWorkUnitExecution.Status.UserMessage, local.GetName())
+		stampNewWorkUnit(local, now)
+		created[i] = local
+	}
+	return created
+}

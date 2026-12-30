@@ -487,3 +487,131 @@ func TestConfigUsesRedpanda(t *testing.T) {
 		})
 	}
 }
+
+func TestRegisterFlags_NoJWTSecretFlag(t *testing.T) {
+	fs := flag.NewFlagSet("test", flag.ContinueOnError)
+	RegisterFlags(fs)
+	if fs.Lookup("jwt_secret") != nil {
+		t.Error("jwt_secret must not be registered as a CLI flag; load via JWT_SECRET or JWT_SECRET_FILE")
+	}
+}
+
+func TestLoadConfig_AuthSettings(t *testing.T) {
+	validSecret := strings.Repeat("a", 32)
+	shortSecret := "too-short"
+
+	t.Run("auth disabled by default without secret", func(t *testing.T) {
+		cfg, err := LoadConfig(&Flags{})
+		if err != nil {
+			t.Fatalf("LoadConfig() unexpected error: %v", err)
+		}
+		if cfg.RequireAuth || cfg.JWTSecret != "" {
+			t.Errorf("got RequireAuth=%v JWTSecret=%q, want false and empty", cfg.RequireAuth, cfg.JWTSecret)
+		}
+	})
+
+	t.Run("INGESTION_REQUIRE_AUTH=true with JWT_SECRET", func(t *testing.T) {
+		t.Setenv("INGESTION_REQUIRE_AUTH", "true")
+		t.Setenv("JWT_SECRET", validSecret)
+		cfg, err := LoadConfig(&Flags{})
+		if err != nil {
+			t.Fatalf("LoadConfig() unexpected error: %v", err)
+		}
+		if !cfg.RequireAuth || cfg.JWTSecret != validSecret {
+			t.Errorf("got RequireAuth=%v JWTSecret=%q, want true and %q", cfg.RequireAuth, cfg.JWTSecret, validSecret)
+		}
+	})
+
+	t.Run("INGESTION_REQUIRE_AUTH=1 with JWT_SECRET_FILE trims whitespace", func(t *testing.T) {
+		secretPath := filepath.Join(t.TempDir(), "jwt-secret")
+		if err := os.WriteFile(secretPath, []byte("  "+validSecret+" \n"), 0600); err != nil {
+			t.Fatalf("WriteFile() failed: %v", err)
+		}
+		t.Setenv("INGESTION_REQUIRE_AUTH", "1")
+		t.Setenv("JWT_SECRET_FILE", secretPath)
+		cfg, err := LoadConfig(&Flags{})
+		if err != nil {
+			t.Fatalf("LoadConfig() unexpected error: %v", err)
+		}
+		if !cfg.RequireAuth || cfg.JWTSecret != validSecret {
+			t.Errorf("got RequireAuth=%v JWTSecret=%q, want true and %q", cfg.RequireAuth, cfg.JWTSecret, validSecret)
+		}
+	})
+
+	t.Run("INGESTION_REQUIRE_AUTH=false disables requirement", func(t *testing.T) {
+		t.Setenv("INGESTION_REQUIRE_AUTH", "false")
+		cfg, err := LoadConfig(&Flags{})
+		if err != nil {
+			t.Fatalf("LoadConfig() unexpected error: %v", err)
+		}
+		if cfg.RequireAuth {
+			t.Error("expected RequireAuth=false")
+		}
+	})
+
+	t.Run("invalid INGESTION_REQUIRE_AUTH fails closed", func(t *testing.T) {
+		t.Setenv("INGESTION_REQUIRE_AUTH", "not-a-bool")
+		if _, err := LoadConfig(&Flags{}); err == nil {
+			t.Fatal("expected error for invalid INGESTION_REQUIRE_AUTH")
+		}
+	})
+
+	t.Run("RequireAuth=true without secret fails fast", func(t *testing.T) {
+		if _, err := LoadConfig(&Flags{RequireAuth: true}); err == nil {
+			t.Fatal("expected error when RequireAuth=true and no JWT secret is set")
+		}
+	})
+
+	t.Run("missing JWT_SECRET_FILE fails fast", func(t *testing.T) {
+		t.Setenv("INGESTION_REQUIRE_AUTH", "true")
+		t.Setenv("JWT_SECRET_FILE", filepath.Join(t.TempDir(), "missing"))
+		if _, err := LoadConfig(&Flags{}); err == nil {
+			t.Fatal("expected error for missing JWT_SECRET_FILE")
+		}
+	})
+
+	t.Run("short JWT_SECRET rejected", func(t *testing.T) {
+		t.Setenv("INGESTION_REQUIRE_AUTH", "true")
+		t.Setenv("JWT_SECRET", shortSecret)
+		if _, err := LoadConfig(&Flags{}); err == nil {
+			t.Fatal("expected error for short JWT_SECRET")
+		}
+	})
+
+	t.Run("short JWT_SECRET rejected even when RequireAuth is false", func(t *testing.T) {
+		t.Setenv("JWT_SECRET", shortSecret)
+		if _, err := LoadConfig(&Flags{}); err == nil {
+			t.Fatal("expected error for short JWT_SECRET")
+		}
+	})
+}
+
+func TestConfigValidate_Auth(t *testing.T) {
+	base := Config{
+		Port:            "8080",
+		RedpandaBrokers: []string{"localhost:9092"},
+		TopicName:       "xmc-metrics",
+		MinPartitions:   128,
+		MinReplicas:     3,
+	}
+
+	cEmpty := base
+	cEmpty.RequireAuth = true
+	if err := cEmpty.Validate(); err == nil {
+		t.Error("Validate() succeeded with RequireAuth=true and empty JWTSecret; want error")
+	}
+
+	cShort := base
+	cShort.RequireAuth = true
+	cShort.JWTSecret = "short"
+	if err := cShort.Validate(); err == nil {
+		t.Error("Validate() succeeded with short JWTSecret; want error")
+	}
+
+	cValid := base
+	cValid.RequireAuth = true
+	cValid.JWTSecret = strings.Repeat("k", 32)
+	if err := cValid.Validate(); err != nil {
+		t.Errorf("Validate() failed for valid auth config: %v", err)
+	}
+}

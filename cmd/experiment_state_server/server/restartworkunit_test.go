@@ -210,11 +210,54 @@ func TestRestartWorkUnit_DependencyFailures(t *testing.T) {
 			wantErr: grpcerr.ErrPermissionDenied,
 		},
 		{
+			name: "study_experiment_rejected",
+			xidClient: &mockXidClient{
+				checkUserAuthorizationResp: &xidapipb.CheckUserAuthorizationResponse{Authorized: proto.Bool(true)},
+			},
+			storage: &storage.MockStorage{
+				Experiment: &apipb.Experiment{
+					Name:           "experiments/123",
+					ExperimentType: apipb.Experiment_STUDY,
+				},
+				WorkUnit: workUnit,
+			},
+			wantErr: grpcerr.ErrFailedPrecondition,
+		},
+		{
+			name: "storage_fetch_experiment_not_found",
+			xidClient: &mockXidClient{
+				checkUserAuthorizationResp: &xidapipb.CheckUserAuthorizationResponse{Authorized: proto.Bool(true)},
+			},
+			storage: &storage.MockStorage{
+				FetchExperimentErr: grpcerr.ErrNotFound,
+			},
+			wantErr: grpcerr.ErrNotFound,
+		},
+		{
+			name: "storage_fetch_experiment_fails",
+			xidClient: &mockXidClient{
+				checkUserAuthorizationResp: &xidapipb.CheckUserAuthorizationResponse{Authorized: proto.Bool(true)},
+			},
+			storage: &storage.MockStorage{
+				FetchExperimentErr: fmt.Errorf("storage fetch experiment failed"),
+			},
+			wantErr: grpcerr.ErrInternal,
+		},
+		{
+			name: "storage_fetch_experiment_nil_not_found",
+			xidClient: &mockXidClient{
+				checkUserAuthorizationResp: &xidapipb.CheckUserAuthorizationResponse{Authorized: proto.Bool(true)},
+			},
+			storage: &storage.MockStorage{},
+			wantErr: grpcerr.ErrNotFound,
+		},
+		{
 			name: "storage_fetch_work_unit_fails",
 			xidClient: &mockXidClient{
 				checkUserAuthorizationResp: &xidapipb.CheckUserAuthorizationResponse{Authorized: proto.Bool(true)},
 			},
 			storage: &storage.MockStorage{
+				Experiment:       &apipb.Experiment{Name: "experiments/123"},
 				FetchWorkUnitErr: fmt.Errorf("storage fetch work unit failed"),
 			},
 			wantErr: grpcerr.ErrNotFound,
@@ -225,6 +268,7 @@ func TestRestartWorkUnit_DependencyFailures(t *testing.T) {
 				checkUserAuthorizationResp: &xidapipb.CheckUserAuthorizationResponse{Authorized: proto.Bool(true)},
 			},
 			storage: &storage.MockStorage{
+				Experiment:       &apipb.Experiment{Name: "experiments/123"},
 				FetchWorkUnitErr: grpcerr.ErrNotFound,
 			},
 			wantErr: grpcerr.ErrNotFound,
@@ -235,6 +279,7 @@ func TestRestartWorkUnit_DependencyFailures(t *testing.T) {
 				checkUserAuthorizationResp: &xidapipb.CheckUserAuthorizationResponse{Authorized: proto.Bool(true)},
 			},
 			storage: &storage.MockStorage{
+				Experiment:          &apipb.Experiment{Name: "experiments/123"},
 				WorkUnit:            workUnit,
 				RunInTransactionErr: fmt.Errorf("storage restart work unit executions failed"),
 			},
@@ -308,4 +353,14 @@ func TestRestartWorkUnit_TaskEnqueueFails(t *testing.T) {
 	if !errors.Is(err, grpcerr.ErrInternal) {
 		t.Errorf("RestartWorkUnit() returned error %v, want %v", err, grpcerr.ErrInternal)
 	}
+	if got := len(taskQueueClient.EnqueuedTasks); got != 1 {
+		t.Fatalf("RestartWorkUnit() attempted %d enqueues, want 1", got)
+	}
+	checkOperationStopped(t, storage, 123, 456)
+	checkSystemMessage(t, storage, 456, "experiments/123/workUnits/456/executions/2", &apipb.StructuredMessage{
+		Source:         apipb.StructuredMessage_XMANAGER_BACKEND,
+		Severity:       apipb.StructuredMessage_FATAL,
+		UserFacingText: "Failed to restart work unit. Please try again.",
+		Parent:         "experiments/123/workUnits/456",
+	})
 }

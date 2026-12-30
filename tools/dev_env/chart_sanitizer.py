@@ -16,11 +16,17 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import re
-import shutil
 from pathlib import Path
+
+from test.e2e.lib.helm_deployer import (
+    copy_helm_chart,
+    make_tree_writable as make_tree_writable,
+    patch_image_pull_policy as _patch_image_pull_policy,
+)
 
 _LOGGER = logging.getLogger("xmc.dev_env.chart_sanitizer")
 
@@ -32,7 +38,6 @@ UNSUPPORTED_LOCAL_API_GROUPS: tuple[str, ...] = (
     "acme.cert-manager.io",
     "gateway.networking.k8s.io",
     "autoscaling.k8s.io",
-    "kueue.x-k8s.io",
 )
 
 UNSUPPORTED_LOCAL_KINDS: tuple[str, ...] = (
@@ -47,10 +52,6 @@ UNSUPPORTED_LOCAL_KINDS: tuple[str, ...] = (
     "Issuer",
     "ClusterIssuer",
     "Certificate",
-    "LocalQueue",
-    "ClusterQueue",
-    "ResourceFlavor",
-    "WorkloadPriorityClass",
 )
 
 
@@ -70,27 +71,6 @@ def is_unsupported_kubernetes_doc(doc: str) -> bool:
             return True
 
     return False
-
-
-def make_tree_writable(dir_path: Path) -> None:
-    """Recursively adds write permissions to all directories and files in tree."""
-    if not dir_path.exists():
-        return
-    try:
-        os.chmod(dir_path, 0o755)
-    except OSError:
-        pass
-    for root, dirs, files in os.walk(dir_path):
-        for d in dirs:
-            try:
-                os.chmod(os.path.join(root, d), 0o755)
-            except OSError:
-                pass
-        for f in files:
-            try:
-                os.chmod(os.path.join(root, f), 0o644)
-            except OSError:
-                pass
 
 
 class ChartSanitizer:
@@ -127,45 +107,19 @@ class ChartSanitizer:
             for d in dirs:
                 dir_path = Path(root) / d
                 if not any(dir_path.iterdir()):
-                    try:
+                    with contextlib.suppress(OSError):
                         dir_path.rmdir()
-                    except OSError:
-                        pass
 
     def patch_image_pull_policy(self, chart_dir: Path) -> int:
         """Replaces imagePullPolicy Always with IfNotPresent in local templates."""
-        total_patched = 0
-        for path in (
-            p for p in chart_dir.rglob("*") if p.is_file() and p.suffix in (".yaml", ".yml")
-        ):
-            try:
-                text = path.read_text(encoding="utf-8")
-                patched, count = re.subn(
-                    r'\bimagePullPolicy:\s*["\']?Always\b["\']?',
-                    "imagePullPolicy: IfNotPresent",
-                    text,
-                )
-                if count > 0:
-                    total_patched += count
-                    path.chmod(path.stat().st_mode | 0o200)
-                    path.write_text(patched, encoding="utf-8")
-            except (OSError, ValueError) as e:
-                _LOGGER.warning("Failed to process or patch file %s: %s", path, e)
+        total_patched = _patch_image_pull_policy(chart_dir)
         _LOGGER.debug("Patched imagePullPolicy: IfNotPresent across %d locations", total_patched)
         return total_patched
 
     def prepare_sanitized_chart(self) -> Path:
         """Copies Helm chart to target directory, prunes cloud resources, and patches images."""
         _LOGGER.debug("Preparing local Helm chart copy at %s", self.target_dir)
-        if self.target_dir.exists():
-            make_tree_writable(self.target_dir)
-            shutil.rmtree(self.target_dir)
-        if not self.source_chart.is_dir():
-            raise FileNotFoundError(
-                f"Source Helm chart directory not found at '{self.source_chart}'"
-            )
-        shutil.copytree(self.source_chart, self.target_dir)
-        make_tree_writable(self.target_dir)
+        copy_helm_chart(self.source_chart, self.target_dir)
 
         templates_dir = self.target_dir / "templates"
         self.sanitize_templates(templates_dir)

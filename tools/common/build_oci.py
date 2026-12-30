@@ -17,24 +17,42 @@
 import argparse
 import hashlib
 import json
+import logging
 import os
 import struct
 import sys
 import tarfile
 import tempfile
+from collections.abc import Sequence
 from pathlib import Path
+
+_LOGGER = logging.getLogger(__name__)
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from tools.common.tool_utils import HandledError, run_tool  # noqa: E402
+from tools.common.tool_utils import (  # noqa: E402
+    HandledError,
+    parse_positive_int,
+    positive_int_arg,
+    run_tool,
+    schema_version_label,
+)
 
 # Permission modes for files in the container layer.
 # 0o755 represents owner read/write/execute, group/others read/execute.
 EXEC_PERMISSION = 0o755
 # 0o644 represents owner read/write, group/others read-only.
 FILE_PERMISSION = 0o644
+
+_CONTAINER_CA_BUNDLE_PATH = "etc/ssl/certs/ca-certificates.crt"
+_DEFAULT_CA_BUNDLE_PATHS: tuple[str, ...] = (
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/ssl/ca-bundle.pem",
+    "/etc/ssl/cert.pem",
+)
 
 
 def get_sha256(filepath: str) -> str:
@@ -51,41 +69,142 @@ def get_sha256(filepath: str) -> str:
         return h.hexdigest()
 
 
-def detect_elf_architecture(binary_path: str):
+_ELF_MACHINE_ARCH = {
+    62: "amd64",  # EM_X86_64
+    183: "arm64",  # EM_AARCH64
+    3: "386",  # EM_386
+    40: "arm",  # EM_ARM
+}
+
+
+def detect_elf_architecture(binary_path: str) -> str | None:
     """Detects architecture of an ELF binary. Returns 'amd64', 'arm64', or None."""
     try:
         with open(binary_path, "rb") as f:
             header = f.read(64)
-            if len(header) < 52:
+            if len(header) < 52 or header[0:4] != b"\x7fELF":
                 return None
-            # Check ELF magic bytes: \x7f ELF
-            if header[0:4] != b"\x7fELF":
-                return None
-
-            # e_machine is at offset 18 (2 bytes)
-            # Go binaries for linux are almost always little-endian (class 2, data 1).
             ei_data = header[5]
-            if ei_data == 1:  # Little endian
-                (e_machine,) = struct.unpack("<H", header[18:20])
-            elif ei_data == 2:  # Big endian
-                (e_machine,) = struct.unpack(">H", header[18:20])
-            else:
+            if ei_data not in (1, 2):
                 return None
-
-            if e_machine == 62:  # EM_X86_64
-                return "amd64"
-            if e_machine == 183:  # EM_AARCH64
-                return "arm64"
-            if e_machine == 3:  # EM_386
-                return "386"
-            if e_machine == 40:  # EM_ARM
-                return "arm"
-    except Exception:
-        pass
+            endian = "<H" if ei_data == 1 else ">H"
+            (e_machine,) = struct.unpack(endian, header[18:20])
+            return _ELF_MACHINE_ARCH.get(e_machine)
+    except Exception as e:
+        _LOGGER.debug("Failed to detect ELF architecture for %s: %s", binary_path, e)
     return None
 
 
-def build_oci(args):
+def _resolve_valid_regular_file(path: str) -> str | None:
+    """Dereferences path and returns it if it points to a non-empty regular file."""
+    try:
+        real_path = os.path.realpath(path)
+        if os.path.isfile(real_path) and os.path.getsize(real_path) > 0:
+            return real_path
+    except OSError:
+        return None
+    return None
+
+
+def resolve_ca_bundle_path(
+    ca_bundle: str | None = None,
+    search_paths: Sequence[str] | None = None,
+) -> str:
+    """Resolves and validates a dereferenced, non-empty root CA bundle file path.
+
+    Args:
+        ca_bundle: Optional explicit path to a root CA bundle file. When omitted,
+            searches ``search_paths`` (or default host CA paths) for the first
+            valid non-empty regular file.
+        search_paths: Optional ordered host paths to probe when ``ca_bundle`` is
+            not given. Defaults to ``_DEFAULT_CA_BUNDLE_PATHS``.
+
+    Returns:
+        Absolute, symlink-dereferenced path to a non-empty regular CA bundle file.
+
+    Raises:
+        HandledError: If the explicit CA bundle is missing, empty, or invalid, or
+            if none of ``search_paths`` resolves to a valid non-empty regular file.
+    """
+    if ca_bundle is not None:
+        real_path = _resolve_valid_regular_file(ca_bundle)
+        if real_path is None:
+            raise HandledError(
+                f"Root CA bundle path is missing, empty, or not a regular file: {ca_bundle}",
+                "Provide a valid, non-empty PEM CA bundle file via --ca-bundle.",
+            )
+        return real_path
+
+    candidates = _DEFAULT_CA_BUNDLE_PATHS if search_paths is None else search_paths
+    for candidate in candidates:
+        real_path = _resolve_valid_regular_file(candidate)
+        if real_path is not None:
+            return real_path
+
+    searched = ", ".join(candidates)
+    raise HandledError(
+        f"No valid non-empty root CA bundle found in host paths: [{searched}]",
+        "Install system CA certificates (e.g. the ca-certificates package) on the build host.",
+    )
+
+
+def build_schema_labels(args: argparse.Namespace) -> dict[str, str]:
+    """Builds OCI image schema version labels from parsed CLI arguments."""
+    labels: dict[str, str] = {}
+    for db_type, flag, val in (
+        ("ess", "--ess-schema-version", args.ess_schema_version),
+        ("xid", "--xid-schema-version", args.xid_schema_version),
+    ):
+        if val is None:
+            continue
+        parsed = parse_positive_int(val)
+        if parsed is None:
+            raise HandledError(
+                f"Invalid {flag} value {val!r}: must be >= 1.", f"Pass an int >= 1 to {flag}."
+            )
+        labels[schema_version_label(db_type)] = str(parsed)
+    return labels
+
+
+def _add_root_file_to_tar(tar: tarfile.TarFile, src_path: str, arcname: str, mode: int) -> None:
+    real_src_path = os.path.realpath(src_path)
+    info = tar.gettarinfo(real_src_path, arcname=arcname)
+    info.uid = 0
+    info.gid = 0
+    info.uname = "root"
+    info.gname = "root"
+    info.mode = mode
+    with open(real_src_path, "rb") as f:
+        tar.addfile(info, f)
+
+
+def _create_layer_tarball(
+    layer_tar_path: str, real_binary_path: str, binary_name: str, real_ca_path: str
+) -> None:
+    try:
+        with tarfile.open(layer_tar_path, "w") as tar:
+            _add_root_file_to_tar(tar, real_binary_path, f"app/{binary_name}", EXEC_PERMISSION)
+            _add_root_file_to_tar(tar, real_ca_path, _CONTAINER_CA_BUNDLE_PATH, FILE_PERMISSION)
+    except Exception as e:
+        raise HandledError(
+            f"Failed to create layer tarball: {e}",
+            "Check directory write permissions and ensure the binary and CA bundle"
+            " paths are valid files.",
+        ) from e
+
+
+def _write_json_file(path: str, payload: object, label: str) -> None:
+    try:
+        with open(path, "w") as f:
+            json.dump(payload, f)
+    except Exception as e:
+        raise HandledError(
+            f"Failed to write {label} JSON: {e}",
+            "Check disk space and write permissions in the current working directory.",
+        ) from e
+
+
+def build_oci(args: argparse.Namespace) -> dict[str, object]:
     """Packages a binary into an OCI container image tarball."""
     binary_path = args.binary_path
     binary_name = args.binary_name
@@ -110,68 +229,29 @@ def build_oci(args):
             " --platforms=@io_bazel_rules_go//go/toolchain:linux_amd64).",
         )
 
-    ca_paths = [
-        "/etc/ssl/certs/ca-certificates.crt",
-        "/etc/pki/tls/certs/ca-bundle.crt",
-        "/etc/ssl/ca-bundle.pem",
-        "/etc/ssl/cert.pem",
-    ]
-    host_ca_path = next((p for p in ca_paths if Path(p).is_file()), None)
+    real_ca_path = resolve_ca_bundle_path(args.ca_bundle)
 
     with tempfile.TemporaryDirectory() as tmpdir:
         layer_tar_path = os.path.join(tmpdir, "layer.tar")
-
-        try:
-            with tarfile.open(layer_tar_path, "w") as tar:
-                info = tar.gettarinfo(real_binary_path, arcname=f"app/{binary_name}")
-                info.uid = 0
-                info.gid = 0
-                info.uname = "root"
-                info.gname = "root"
-                info.mode = EXEC_PERMISSION
-                with open(real_binary_path, "rb") as f:
-                    tar.addfile(info, f)
-
-                if host_ca_path:
-                    info_ca = tar.gettarinfo(
-                        host_ca_path, arcname="etc/ssl/certs/ca-certificates.crt"
-                    )
-                    info_ca.uid = 0
-                    info_ca.gid = 0
-                    info_ca.uname = "root"
-                    info_ca.gname = "root"
-                    info_ca.mode = FILE_PERMISSION
-                    with open(host_ca_path, "rb") as f:
-                        tar.addfile(info_ca, f)
-        except Exception as e:
-            raise HandledError(
-                f"Failed to create layer tarball: {e}",
-                "Check directory write permissions and ensure the binary path is a valid file.",
-            )
-
+        _create_layer_tarball(layer_tar_path, real_binary_path, binary_name, real_ca_path)
         layer_sha = get_sha256(layer_tar_path)
+        labels = build_schema_labels(args)
+        container_config: dict[str, object] = {
+            "Entrypoint": [f"/app/{binary_name}"],
+            "Env": ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"],
+        }
+        if labels:
+            container_config["Labels"] = labels
 
         config = {
-            "config": {
-                "Entrypoint": [f"/app/{binary_name}"],
-                "Env": ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"],
-            },
+            "config": container_config,
             "created": "1970-01-01T00:00:00Z",
             "architecture": arch,
             "os": "linux",
             "rootfs": {"type": "layers", "diff_ids": [f"sha256:{layer_sha}"]},
         }
-
         config_json_path = os.path.join(tmpdir, "config.json")
-        try:
-            with open(config_json_path, "w") as f:
-                json.dump(config, f)
-        except Exception as e:
-            raise HandledError(
-                f"Failed to write config JSON: {e}",
-                "Check disk space and write permissions in the current working directory.",
-            )
-
+        _write_json_file(config_json_path, config, "config")
         config_sha = get_sha256(config_json_path)
         final_config_path = os.path.join(tmpdir, f"{config_sha}.json")
         os.rename(config_json_path, final_config_path)
@@ -183,16 +263,8 @@ def build_oci(args):
                 "Layers": ["layer.tar"],
             }
         ]
-
         manifest_json_path = os.path.join(tmpdir, "manifest.json")
-        try:
-            with open(manifest_json_path, "w") as f:
-                json.dump(manifest, f)
-        except Exception as e:
-            raise HandledError(
-                f"Failed to write manifest JSON: {e}",
-                "Check disk space and write permissions in the current working directory.",
-            )
+        _write_json_file(manifest_json_path, manifest, "manifest")
 
         try:
             with tarfile.open(output_tar, "w") as tar:
@@ -204,22 +276,23 @@ def build_oci(args):
                 f"Failed to compile final OCI tarball: {e}",
                 "Check permissions and ensure the target directory for output_tar"
                 " exists and is writeable.",
-            )
+            ) from e
 
     return {
         "output_tar": output_tar,
         "image_tag": image_tag,
         "layer_sha256": layer_sha,
         "config_sha256": config_sha,
+        "labels": labels,
     }
 
 
-def main():
-    """Main entrypoint parsing CLI arguments and executing OCI build."""
+def _build_parser() -> argparse.ArgumentParser:
+    """Constructs the CLI argument parser for build_oci."""
     parser = argparse.ArgumentParser(
         description=(
             "Build a loadable OCI container image tarball containing a binary and"
-            " optional host CA certificates."
+            " root CA certificates."
         )
     )
     parser.add_argument("binary_path", help="Path to the binary file to package.")
@@ -229,7 +302,28 @@ def main():
     )
     parser.add_argument("image_tag", help="OCI image tag to apply (e.g. 'my-image:latest').")
     parser.add_argument("output_tar", help="Path where the output OCI tarball should be saved.")
-    run_tool(parser, build_oci)
+    parser.add_argument(
+        "--ca-bundle",
+        default=None,
+        help=(
+            "Optional path to a root CA certificate bundle to package at"
+            " /etc/ssl/certs/ca-certificates.crt (defaults to auto-discovering the"
+            " host system CA bundle)."
+        ),
+    )
+    for db in ("ess", "xid"):
+        parser.add_argument(
+            f"--{db}-schema-version",
+            type=positive_int_arg,
+            default=None,
+            help=f"Optional {db.upper()} database schema version (>= 1) for OCI image labels.",
+        )
+    return parser
+
+
+def main() -> None:
+    """Main entrypoint parsing CLI arguments and executing OCI build."""
+    run_tool(_build_parser(), build_oci)
 
 
 if __name__ == "__main__":

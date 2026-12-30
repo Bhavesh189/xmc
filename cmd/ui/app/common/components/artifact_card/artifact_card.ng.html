@@ -24,9 +24,9 @@ limitations under the License.
   <div class="card-main-content">
     @if (displayProperties().url) {
       <a
+        class="artifact-icon-link"
         target="_blank"
         rel="noreferrer"
-        style="text-decoration: none; color: inherit"
         [href]="displayProperties().url | safeUrl"
       >
         <mat-icon>{{ displayProperties().icon }}</mat-icon>
@@ -183,12 +183,7 @@ limitations under the License.
 <ng-template #urlTemplate let-url="url">
   <div class="payload-detail-section">
     <div class="payload-detail-text">
-      <a
-        target="_blank"
-        rel="noreferrer"
-        style="text-decoration: none; color: inherit"
-        [href]="url.url | safeUrl"
-      >
+      <a class="artifact-icon-link" target="_blank" rel="noreferrer" [href]="url.url | safeUrl">
         {{ url.displayName || url.url }}
       </a>
     </div>
@@ -198,6 +193,36 @@ limitations under the License.
 <!-- 5. Chart Template -->
 <ng-template #chartTemplate let-chartArt="chartArt">
   <div class="payload-detail-section">
+    @let status = chartStatus();
+    @let workUnitsLink = studyWorkUnitsLink();
+    @if (status || workUnitsLink) {
+      <div class="chart-status-row">
+        @if (status) {
+          <span data-testid="chart-artifact-status" [class]="status.cssClass">
+            <mat-icon class="chart-inline-icon" aria-hidden="true">{{ status.icon }}</mat-icon>
+            <span>{{ status.label }}</span>
+          </span>
+        }
+        @if (workUnitsLink) {
+          <a
+            mat-stroked-button
+            class="view-work-units-btn"
+            data-testid="view-in-work-units-link"
+            [routerLink]="workUnitsLink"
+            [queryParams]="{ tab: 'work-units' }"
+            (click)="$event.stopPropagation()"
+          >
+            View in Work Units
+          </a>
+        }
+      </div>
+    }
+    @if (chartErrorMessage(); as errorMessage) {
+      <div class="chart-error-message" data-testid="chart-artifact-error" role="alert">
+        <mat-icon class="chart-inline-icon" aria-hidden="true">error_outline</mat-icon>
+        <span>{{ errorMessage }}</span>
+      </div>
+    }
     @if (chartArt.metricNames?.length) {
       <div class="payload-detail-title">Metrics</div>
       <div class="payload-detail-text">{{ chartArt.metricNames.join(', ') }}</div>
