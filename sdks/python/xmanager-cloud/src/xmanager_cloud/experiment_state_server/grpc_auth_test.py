@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# pylint: disable=too-many-lines  # unit tests covering endpoint sanitization, CLI token caching, JWT/ADC identity and gRPC auth interceptors
+
 """Unit tests for xmanager_cloud.experiment_state_server.grpc_auth."""
 
 from __future__ import annotations

@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# pylint: disable=too-many-lines  # unit tests covering experiment/work-unit/resource/JobSet validation and polling assertions
+
 """Unit tests for workload validator module."""
 
 from __future__ import annotations

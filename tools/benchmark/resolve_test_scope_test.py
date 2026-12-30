@@ -13,6 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# pylint: disable=too-many-lines  # unit tests covering CI/local file scoping, rebase patch-id matching, Helm/proto triggers and Bazel rdeps discovery
+
 """Unit tests for tools/resolve_test_scope.py."""
 
 import argparse

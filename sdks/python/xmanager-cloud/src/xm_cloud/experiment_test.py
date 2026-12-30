@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# pylint: disable=too-many-lines  # unit tests covering experiment creation, work-unit lifecycle, scheduling constraints, pagination and study results
+
 """Unit tests for xm_cloud.experiment and xm_cloud public re-exports.
 
 Bazel has no PyPI dependencies (`xmanager`, `attrs`, `termcolor`, compiled

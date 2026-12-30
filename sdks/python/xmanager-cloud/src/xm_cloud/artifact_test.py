@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# pylint: disable=too-many-lines  # unit tests covering Artifact wrapper, create/update/list/delete APIs and legacy payload compatibility
+
 """Unit tests for xm_cloud.artifact against compiled protobuf messages."""
 
 import copy
