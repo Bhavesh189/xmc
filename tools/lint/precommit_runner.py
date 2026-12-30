@@ -366,7 +366,7 @@ def check_python(ctx: gates.RunContext) -> None:
         resolved := gates.resolve_local_or_docker(
             ctx,
             "ruff",
-            docker_image="ghcr.io/astral-sh/ruff:latest",
+            docker_image="ghcr.io/astral-sh/ruff:0.16.4",
             mount="/io",
             missing_label="Python linting skipped.",
             extra_dirs=(Path.home() / ".local/bin",),
