@@ -288,7 +288,11 @@ class HpoDeployer:
         finally:
             run_cmd(["docker", "rmi", push_ref], check=False)
             pf.terminate()
-            pf.wait(timeout=5)
+            try:
+                pf.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pf.kill()
+                pf.wait(timeout=5)
         return f"localhost:{TRIAL_REGISTRY_NODE_PORT}/{local_image}"
 
     def deploy_vizier_fixture(self) -> None:
@@ -309,8 +313,8 @@ class HpoDeployer:
             render_hpo_profile_values() if values_yaml is None else values_yaml,
         )
         chart = os.path.join(self.cfg.workspace_root, "deploy", "profiles", HPO_PREVIEW_PROFILE)
-        cmd = f"helm upgrade --install {PROFILE_RELEASE_NAME} {chart} --kube-context {self.cfg.kube_context} -n {XMC_NAMESPACE}".split()
-        run_cmd([*cmd, "-f", vals])
+        ctx_args = ["--kube-context", self.cfg.kube_context, "-n", XMC_NAMESPACE, "-f", vals]
+        run_cmd(["helm", "upgrade", "--install", PROFILE_RELEASE_NAME, chart, *ctx_args])
 
     def deploy(self, *, include_metrics_pipeline: bool | None = None) -> None:
         """Provisions HPO dependencies, optional metrics ingestion stack, and ``stable-2026b``."""

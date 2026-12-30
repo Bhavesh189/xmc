@@ -187,13 +187,11 @@ def run_bayesian_measured_scenario(ctx: str, grpc_endpoint: str) -> None:
     ch_args = ("exec", "-i", "deployment/clickhouse", "--", "sh", "-c", ch_cmd)
     ch_out = hs.kubectl(ctx, *ch_args, input_text=sql).stdout
     assert_clickhouse_trial_rows(parse_clickhouse_jsonl(ch_out), xid, wus)
-    study = f"{hs.VIZIER_OWNER_PARENT}/studies/study-{xid}"
-    vz_args = ("exec", "deploy/vizier", "-i", "--", "python", "-", study)
-    vz_out = hs.kubectl(ctx, *vz_args, input_text=hs.VIZIER_TRIALS_PROBE_SCRIPT).stdout
-    assert_bayesian_vizier_trials(hs.parse_vizier_trials_json(vz_out), wus)
+    assert_bayesian_vizier_trials(hs.read_vizier_trials(ctx, xid), wus)
     winner = compute_expected_winner(wus)
-    hs.kubectl(ctx, "rollout", "restart", "deployment/xmc-study-controller")
-    hs.kubectl(ctx, "rollout", "status", "deployment/xmc-study-controller", "--timeout=180s")
+    sc = "deployment/xmc-study-controller"
+    hs.kubectl(ctx, "rollout", "restart", sc)
+    hs.kubectl(ctx, "rollout", "status", sc, "--timeout=180s", timeout=190.0)
     res, best_status = read_study_result_fresh_client(xid)
     assert_persisted_winner(res, winner, best_status)
     logger.info("Measured Bayesian study %d passed (wu=%d).", xid, winner.work_unit_id)
