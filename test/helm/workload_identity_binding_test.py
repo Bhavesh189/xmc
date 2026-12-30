@@ -195,6 +195,17 @@ class WorkloadIdentityBindingTest(unittest.TestCase):
             "annotation",
         )
 
+    def test_ingestion_gateway_binding_does_not_use_workload_service_account(self) -> None:
+        """Verifies ingestion-gateway binds to its dedicated least-privilege GSA, not xmc-wl-sa."""
+        ig_block = extract_module_block(self.blueprint_text, "xmc_wi_binding_ingestion_gateway")
+        self.assertNotIn("workload_service_account", ig_block)
+        self.assertIn("ingestion_gateway_service_account.service_account_email", ig_block)
+        sa_block = extract_module_block(self.blueprint_text, "ingestion_gateway_service_account")
+        self.assertRegex(
+            sa_block,
+            re.compile(r"^\s+project_roles:\s*\[\]\s*$", re.MULTILINE),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

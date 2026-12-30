@@ -36,6 +36,7 @@ class SendResult(enum.Enum):
     SUCCESS = "SUCCESS"
     INVALID_PAYLOAD = "INVALID_PAYLOAD"
     UNAUTHORIZED = "UNAUTHORIZED"
+    REDIRECT = "REDIRECT"
     TRANSIENT_FAILURE = "TRANSIENT_FAILURE"
 
 
@@ -266,6 +267,8 @@ class HTTPClient:
         """Maps HTTP status code to SendResult enum."""
         if 200 <= status < 300:
             return SendResult.SUCCESS
+        if 300 <= status < 400:
+            return SendResult.REDIRECT
         if status in (401, 403):
             return SendResult.UNAUTHORIZED
         if 400 <= status < 500:

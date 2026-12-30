@@ -197,6 +197,15 @@ deployment_groups:
       name: xmc-sc-sa
       project_roles: []
 
+  # Dedicated Google service account for the internet-facing ingestion-gateway component. Holds no
+  # project-wide IAM roles: operators using secrets.csi.enabled grant it roles/secretmanager.secretAccessor
+  # only on the JWT signing secret.
+  - id: ingestion_gateway_service_account
+    source: modules/project/service-account
+    settings:
+      name: xmc-ig-sa
+      project_roles: []
+
   - id: db_spanner
     source: ./deploy/ctk_v2/modules/spanner
     settings:
@@ -270,11 +279,11 @@ deployment_groups:
     settings:
       project_id: $(vars.project_id)
       environment: $(vars.environment)
-      domains: '$(concat([
-        "${vars.environment}.${vars.domain_name}",
-        "api.${vars.environment}.${vars.domain_name}",
-        "grpc.${vars.environment}.${vars.domain_name}"
-      ], vars.gateway_metrics_ingest_enabled ? ["metrics-ingest.${vars.environment}.${vars.domain_name}"] : []))'
+      domains:
+      - $(vars.environment).$(vars.domain_name)
+      - api.$(vars.environment).$(vars.domain_name)
+      - grpc.$(vars.environment).$(vars.domain_name)
+      extra_domains: '$(vars.gateway_metrics_ingest_enabled ? ["metrics-ingest.${vars.environment}.${vars.domain_name}"] : [])'
 
 - group: compute
   modules:
@@ -372,7 +381,7 @@ deployment_groups:
   - id: xmc_wi_binding_ingestion_gateway
     source: modules/project/workload_identity_binding
     settings:
-      service_account_email: $(workload_service_account.service_account_email)
+      service_account_email: $(ingestion_gateway_service_account.service_account_email)
       k8s_service_account_name: ingestion-gateway-service-account
 
   - id: compute_cluster

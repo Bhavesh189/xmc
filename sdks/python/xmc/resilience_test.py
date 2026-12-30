@@ -275,6 +275,37 @@ class TestMetricsFlusherResilience(unittest.TestCase):
             self.assertIn("Authentication error (HTTP 401)", log_output)
             self.assertIn("XMC_API_KEY", log_output)
 
+    def test_terminal_301_redirect_discards_batch_and_logs_https_hint(self) -> None:
+        with patch("http.client.HTTPConnection") as mock_http_conn_cls:
+            mock_conn = MagicMock()
+            mock_response = MagicMock()
+            mock_response.status = 301
+            mock_response.read.return_value = b""
+            mock_conn.getresponse.return_value = mock_response
+            mock_http_conn_cls.return_value = mock_conn
+
+            client = HTTPClient(
+                "http://metrics-ingest.example.com",
+                env={"XMC_API_KEY": "secret-token"},
+            )
+            flusher = MetricsFlusher(
+                client=client,
+                flush_interval=60.0,
+                batch_size=1,
+                initial_backoff=0.01,
+            )
+            flusher.buffer.put("train_loss", 0.42, 1)
+
+            with self.assertLogs("xmc.resilience", level="CRITICAL") as cm:
+                flushed_count = flusher.flush()
+
+            self.assertEqual(flushed_count, 0)
+            self.assertEqual(mock_conn.request.call_count, 1)
+            self.assertEqual(flusher.state, ResilienceState.HEALTHY)
+            log_output = "\n".join(cm.output)
+            self.assertIn("HTTP redirect (301)", log_output)
+            self.assertIn("use https://", log_output)
+
 
 if __name__ == "__main__":
     unittest.main()

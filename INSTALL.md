@@ -473,6 +473,7 @@ For direct control over your infrastructure:
    | `health-service-account` | `healthService.gcpServiceAccount` | Health Service GSA | Enabled by default (`healthServiceDeployment.enabled: true`). Needs `roles/spanner.databaseUser` on `ess` and `xid` when using Spanner. |
    | `log-monitor-service-account` | `logMonitor.gcpServiceAccount` | Log Monitor GSA | Enabled by default (`logMonitorDeployment.enabled: true`). Needs `roles/spanner.databaseUser` on `ess` when using Spanner. |
    | `xmc-study-controller` | `parameters.studyControllerServiceAccount` (`xmc-profile`) | Study Controller GSA | Only required when enabling the optional `hpo` component in `stable-2026b`. |
+   | `ingestion-gateway-service-account` | `parameters.gcpServiceAccount` (`xmc-profile`) | Ingestion Gateway GSA (`xmc-ig-sa`, `project_roles: []`) | Only required when enabling `secretsCsiEnabled: true` on `ingestion-gateway` in `stable-2026b` (with `secrets.csi.enabled: true` in `deploy/helm`; the stock CTK blueprint does not turn `secrets.csi.enabled` on). Grant this GSA `roles/secretmanager.secretAccessor` only on the JWT Secret Manager secret (`secrets.csi.jwtSecretName`) so `gcp-jwt-secret-provider` can mount `jwt-secret`. |
 
    Bind every service account enabled by default before installing the chart:
 

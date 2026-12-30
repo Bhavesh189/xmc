@@ -200,24 +200,19 @@ class BlueprintParsingTest(unittest.TestCase):
             blueprint = handle.read()
 
         cert_block = extract_module_block(blueprint, "xmc_cert_manager")
-        domains_match = re.search(
-            r"^\s+domains:\s*'(\$\(concat\(.*?\)\))'",
-            cert_block,
-            re.MULTILINE | re.DOTALL,
-        )
-        self.assertIsNotNone(domains_match, f"domains concat expression missing in:\n{cert_block}")
-        assert domains_match is not None
-        expr = domains_match.group(1)
-
-        # No nested $(vars.*) inside the outer $(concat(...)) expression.
-        self.assertNotIn("$(vars.", expr[2:])
+        self.assertNotIn("$(concat(", cert_block)
         for expected in (
-            '"${vars.environment}.${vars.domain_name}"',
-            '"api.${vars.environment}.${vars.domain_name}"',
-            '"grpc.${vars.environment}.${vars.domain_name}"',
-            'vars.gateway_metrics_ingest_enabled ? ["metrics-ingest.${vars.environment}.${vars.domain_name}"] : []',
+            "$(vars.environment).$(vars.domain_name)",
+            "api.$(vars.environment).$(vars.domain_name)",
+            "grpc.$(vars.environment).$(vars.domain_name)",
+            "extra_domains: '$(vars.gateway_metrics_ingest_enabled ? [\"metrics-ingest.${vars.environment}.${vars.domain_name}\"] : [])'",
         ):
-            self.assertIn(expected, expr)
+            self.assertIn(expected, cert_block)
+        # Ensure extra_domains uses ${vars.*} inside $(...), not literal $(vars.*).
+        extra_match = re.search(r"^\s+extra_domains:\s*'(\$\(.*?\))'", cert_block, re.MULTILINE)
+        self.assertIsNotNone(extra_match)
+        assert extra_match is not None
+        self.assertNotIn("$(vars.", extra_match.group(1)[2:])
 
         gcluster = shutil.which("gcluster")
         if gcluster is None:

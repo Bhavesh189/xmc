@@ -148,6 +148,30 @@ class CertsConfigTest(unittest.TestCase):
                 self.assertIn("name: validator-ca", manifests)
                 self.assertIn("name: self-signed-issuer", manifests)
 
+    def test_csi_renders_dedicated_jwt_secret_provider_class_with_single_entry(self) -> None:
+        """gcp-jwt-secret-provider lists only jwt-secret so ingestion-gateway gets least privilege."""
+        manifests = render_chart(
+            {
+                "secrets.csi.enabled": "true",
+                "secrets.csi.projectNumber": "123456789",
+                "secrets.csi.jwtSecretName": "xmc-jwt-secret",
+                "secrets.csi.oauthClientSecretName": "xmc-oauth-secret",
+                "secrets.csi.clickhousePasswordSecretName": "xmc-ch-password",
+            }
+        )
+        marker = "name: gcp-jwt-secret-provider"
+        self.assertIn(marker, manifests)
+        section = manifests.split(marker, 1)[1].split("---", 1)[0]
+        resource_names = re.findall(r'resourceName:\s*"([^"]+)"', section)
+        paths = re.findall(r'path:\s*"([^"]+)"', section)
+        self.assertEqual(
+            resource_names,
+            ["projects/123456789/secrets/xmc-jwt-secret/versions/latest"],
+        )
+        self.assertEqual(paths, ["jwt-secret"])
+        self.assertNotIn("client-secret", section)
+        self.assertNotIn("clickhouse-password", section)
+
     def test_zero_cert_manager_mode_a_gateway_disabled(self) -> None:
         """Mode (a): gateway.enabled=false + external validator emits zero cert-manager CRDs."""
         values = {

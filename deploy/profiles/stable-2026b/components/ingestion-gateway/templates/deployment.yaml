@@ -134,7 +134,7 @@ spec:
           driver: secrets-store-gke.csi.k8s.io
           readOnly: true
           volumeAttributes:
-            secretProviderClass: "gcp-secrets-provider"
+            secretProviderClass: "gcp-jwt-secret-provider"
         {{- else }}
         secret:
           secretName: {{ ($jwtSecretName | default "backend-oauth-secrets") | quote }}

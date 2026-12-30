@@ -63,6 +63,27 @@ class XMCAPIError(XMCError):
         self.response_body = response_body
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuses HTTP redirects when bearer credentials are configured."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,  # noqa: ARG002
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            f"HTTP {code} redirect to {newurl} not followed; use https://",
+            headers,
+            fp,
+        )
+
+
 class Client:
     """Base HTTP client for interacting with XMC Metrics APIs.
 
@@ -159,6 +180,11 @@ class Client:
         """Returns whether metrics operations are short-circuited/disabled."""
         return self._disabled
 
+    def _open_request(self, req: urllib.request.Request, req_headers: dict[str, str]) -> Any:
+        if "Authorization" in req_headers:
+            return urllib.request.build_opener(_NoRedirectHandler()).open(req, timeout=self.timeout)
+        return urllib.request.urlopen(req, timeout=self.timeout)
+
     def request(
         self,
         method: str,
@@ -209,12 +235,18 @@ class Client:
         )
 
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as response:
+            with self._open_request(req, req_headers) as response:
                 raw_bytes = response.read()
                 if not raw_bytes:
                     return {}
                 return json.loads(raw_bytes.decode("utf-8"))
         except urllib.error.HTTPError as err:
+            if 300 <= err.code < 400:
+                logger.error(
+                    "HTTP %d redirect from %s is not followed when a token is set; use https://",
+                    err.code,
+                    url,
+                )
             err_body = err.read().decode("utf-8", errors="replace")
             raise XMCAPIError(
                 status_code=err.code,

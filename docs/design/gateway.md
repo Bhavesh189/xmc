@@ -118,7 +118,7 @@ All standard stateless services and in-cluster caching workloads run on GKE:
 2. **TLS Termination**: GKE Gateway terminates TLS using certificates managed by Google Managed Certificates or private GTS/Let's Encrypt issuers.
 3. **Path-Based Routing**:
    - Path `/` and other UI routes are matched against `HTTPRoute` rules and forwarded to `ui-service`, which serves the static Angular UI files from the Nginx server in the UI Pod.
-   - Path `/api/v1/metrics` mapped to `metrics-ingest.<domain>` routes to `ingestion-gateway-service`, accepting telemetry from dispatched workers in distributed environments (e.g. MultiKueue).
+   - Path `/api/v1/metrics` mapped to `metrics-ingest.<domain>` routes to `ingestion-gateway-external-service` (selecting only pods with `xmc.google.com/metrics-auth: "true"`), accepting authenticated telemetry from dispatched workers in distributed environments (e.g. MultiKueue).
    - Path `/v1/*` routes API requests to `experiment-state-server-service` (ESS HTTP API) for fetching dynamic experiment lists, user profiles, etc.
 4. **Authentication**:
    - Unauthenticated users are redirected to **Google Accounts** for OAuth2 consent.

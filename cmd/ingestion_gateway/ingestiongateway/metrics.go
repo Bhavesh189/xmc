@@ -155,6 +155,16 @@ func sanitizePath(p string) string {
 	}
 }
 
+// sanitizeMethod normalizes arbitrary HTTP methods to prevent cardinality explosion in Prometheus.
+func sanitizeMethod(m string) string {
+	switch m {
+	case http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodOptions:
+		return m
+	default:
+		return "other"
+	}
+}
+
 // HTTPMiddleware creates a middleware wrapping an http.Handler to instrument HTTP metrics.
 func (m *GatewayMetrics) HTTPMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -166,7 +176,7 @@ func (m *GatewayMetrics) HTTPMiddleware(next http.Handler) http.Handler {
 		next.ServeHTTP(ww, r)
 
 		duration := time.Since(start)
-		m.RecordHTTPRequest(ww.statusCode, sanitizePath(r.URL.Path), r.Method, duration)
+		m.RecordHTTPRequest(ww.statusCode, sanitizePath(r.URL.Path), sanitizeMethod(r.Method), duration)
 	})
 }
 

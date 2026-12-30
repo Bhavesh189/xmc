@@ -17,12 +17,16 @@ package helm
 import (
 	"bytes"
 	"context"
+	"errors"
+	"io"
 	"io/fs"
 	"log/slog"
 	"strings"
 	"testing"
 	"testing/fstest"
 
+	"github.com/google/go-cmp/cmp"
+	"gopkg.in/yaml.v3"
 	"helm.sh/helm/v3/pkg/chart/loader"
 	"helm.sh/helm/v3/pkg/chartutil"
 	"helm.sh/helm/v3/pkg/engine"
@@ -268,28 +272,108 @@ func TestDefaultProfileCharts_Stable2026bIngestionGatewayRendersWorkload(t *test
 		if err != nil {
 			t.Fatalf("render failed: %v", err)
 		}
-		route := rendered["ingestion-gateway/templates/httproute.yaml"]
-		for _, want := range []string{
-			"kind: Service",
-			"name: ingestion-gateway-external-service",
-			`xmc.google.com/metrics-auth: "true"`,
-			"kind: HTTPRoute",
-			"name: metrics-ingest-route",
-			`name: "xmc-gateway"`,
-			`"metrics-ingest.prod.example.com"`,
-			"name: ingestion-gateway-external-service",
-			"kind: HealthCheckPolicy",
-			"name: ingestion-gateway-hc-policy",
-			"kind: NetworkPolicy",
-			"name: ingestion-gateway-external-lb-network-policy",
-		} {
-			if !strings.Contains(route, want) {
-				t.Errorf("httproute.yaml missing %q:\n%s", want, route)
-			}
+		docs := parseRenderedManifests(t, rendered)
+
+		svc := findManifest(t, docs, "Service", "ingestion-gateway-external-service")
+		wantSvcSpec := map[string]any{
+			"type": "ClusterIP",
+			"selector": map[string]any{
+				"app":                         "ingestion-gateway",
+				"xmc.google.com/metrics-auth": "true",
+			},
+			"ports": []any{
+				map[string]any{
+					"port":       8080,
+					"name":       "http-port",
+					"targetPort": "http-port",
+				},
+			},
 		}
-		if strings.Contains(route, "name: ingestion-gateway-service\n") {
-			t.Errorf("httproute.yaml must target ingestion-gateway-external-service, not ingestion-gateway-service:\n%s", route)
+		if diff := cmp.Diff(wantSvcSpec, svc["spec"]); diff != "" {
+			t.Errorf("Service/ingestion-gateway-external-service spec mismatch (-want +got):\n%s", diff)
 		}
+
+		routeObj := findManifest(t, docs, "HTTPRoute", "metrics-ingest-route")
+		wantRouteSpec := map[string]any{
+			"parentRefs": []any{
+				map[string]any{
+					"name":        "xmc-gateway",
+					"sectionName": "https",
+				},
+			},
+			"hostnames": []any{"metrics-ingest.prod.example.com"},
+			"rules": []any{
+				map[string]any{
+					"matches": []any{
+						map[string]any{
+							"path": map[string]any{
+								"type":  "PathPrefix",
+								"value": "/api/v1/metrics",
+							},
+						},
+					},
+					"backendRefs": []any{
+						map[string]any{
+							"name": "ingestion-gateway-external-service",
+							"port": 8080,
+						},
+					},
+				},
+			},
+		}
+		if diff := cmp.Diff(wantRouteSpec, routeObj["spec"]); diff != "" {
+			t.Errorf("HTTPRoute/metrics-ingest-route spec mismatch (-want +got):\n%s", diff)
+		}
+
+		hcObj := findManifest(t, docs, "HealthCheckPolicy", "ingestion-gateway-hc-policy")
+		wantHCSpec := map[string]any{
+			"default": map[string]any{
+				"config": map[string]any{
+					"type": "HTTP",
+					"httpHealthCheck": map[string]any{
+						"port":        8080,
+						"requestPath": "/readyz",
+					},
+				},
+			},
+			"targetRef": map[string]any{
+				"group": "",
+				"kind":  "Service",
+				"name":  "ingestion-gateway-external-service",
+			},
+		}
+		if diff := cmp.Diff(wantHCSpec, hcObj["spec"]); diff != "" {
+			t.Errorf("HealthCheckPolicy/ingestion-gateway-hc-policy spec mismatch (-want +got):\n%s", diff)
+		}
+
+		npObj := findManifest(t, docs, "NetworkPolicy", "ingestion-gateway-external-lb-network-policy")
+		wantNPSpec := map[string]any{
+			"podSelector": map[string]any{
+				"matchLabels": map[string]any{
+					"app":                         "ingestion-gateway",
+					"xmc.google.com/metrics-auth": "true",
+				},
+			},
+			"policyTypes": []any{"Ingress"},
+			"ingress": []any{
+				map[string]any{
+					"from": []any{
+						map[string]any{"ipBlock": map[string]any{"cidr": "130.211.0.0/22"}},
+						map[string]any{"ipBlock": map[string]any{"cidr": "35.191.0.0/16"}},
+					},
+					"ports": []any{
+						map[string]any{
+							"protocol": "TCP",
+							"port":     8080,
+						},
+					},
+				},
+			},
+		}
+		if diff := cmp.Diff(wantNPSpec, npObj["spec"]); diff != "" {
+			t.Errorf("NetworkPolicy/ingestion-gateway-external-lb-network-policy spec mismatch (-want +got):\n%s", diff)
+		}
+
 		dep := rendered["ingestion-gateway/templates/deployment.yaml"]
 		for _, want := range []string{
 			`xmc.google.com/metrics-auth: "true"`,
@@ -410,10 +494,17 @@ func TestDefaultProfileCharts_Stable2026bIngestionGatewayRendersWorkload(t *test
 		if err != nil {
 			t.Fatalf("render(BuildHelmValues) failed: %v", err)
 		}
+		docs := parseRenderedManifests(t, rendered)
+		saObj := findManifest(t, docs, "ServiceAccount", "ingestion-gateway-service-account")
+		saMeta, _ := saObj["metadata"].(map[string]any)
+		saAnn, _ := saMeta["annotations"].(map[string]any)
+		if got := saAnn["iam.gke.io/gcp-service-account"]; got != "xmc-wl-sa@example.iam.gserviceaccount.com" {
+			t.Errorf("ServiceAccount annotation = %v, want xmc-wl-sa@example.iam.gserviceaccount.com", got)
+		}
 		dep := rendered["ingestion-gateway/templates/deployment.yaml"]
 		for _, want := range []string{
 			`driver: secrets-store-gke.csi.k8s.io`,
-			`secretProviderClass: "gcp-secrets-provider"`,
+			`secretProviderClass: "gcp-jwt-secret-provider"`,
 			`serviceAccountName: "ingestion-gateway-service-account"`,
 			`"-require_auth=true"`,
 			`xmc.google.com/metrics-auth: "true"`,
@@ -464,8 +555,8 @@ func TestDefaultProfileCharts_Stable2026bIngestionGatewayRendersWorkload(t *test
 			t.Fatalf("render failed: %v", err)
 		}
 		dep := rendered["ingestion-gateway/templates/deployment.yaml"]
-		if !strings.Contains(dep, `secretProviderClass: "gcp-secrets-provider"`) || !strings.Contains(dep, `driver: secrets-store-gke.csi.k8s.io`) {
-			t.Errorf("deployment.yaml expected gcp-secrets-provider CSI volume with secretsCsiEnabled=true:\n%s", dep)
+		if !strings.Contains(dep, `secretProviderClass: "gcp-jwt-secret-provider"`) || !strings.Contains(dep, `driver: secrets-store-gke.csi.k8s.io`) {
+			t.Errorf("deployment.yaml expected gcp-jwt-secret-provider CSI volume with secretsCsiEnabled=true:\n%s", dep)
 		}
 		if !strings.Contains(dep, `serviceAccountName: "ingestion-gateway-service-account"`) {
 			t.Errorf("deployment.yaml expected ingestion-gateway-service-account with secretsCsiEnabled=true:\n%s", dep)
@@ -501,7 +592,7 @@ func TestDefaultProfileCharts_Stable2026bIngestionGatewayRendersWorkload(t *test
 			t.Fatalf("render failed: %v", err)
 		}
 		dep := rendered["ingestion-gateway/templates/deployment.yaml"]
-		if !strings.Contains(dep, `serviceAccountName: "xid-service"`) || !strings.Contains(dep, `secretProviderClass: "gcp-secrets-provider"`) {
+		if !strings.Contains(dep, `serviceAccountName: "xid-service"`) || !strings.Contains(dep, `secretProviderClass: "gcp-jwt-secret-provider"`) {
 			t.Errorf("deployment.yaml expected explicit serviceAccountName and CSI volume:\n%s", dep)
 		}
 	})
@@ -521,6 +612,49 @@ func TestDefaultProfileCharts_Stable2026bIngestionGatewayRendersWorkload(t *test
 			t.Errorf("deployment.yaml expected custom-jwt-secret:\n%s", dep)
 		}
 	})
+}
+
+func parseRenderedManifests(t *testing.T, rendered map[string]string) []map[string]any {
+	t.Helper()
+	var docs []map[string]any
+	for path, raw := range rendered {
+		dec := yaml.NewDecoder(strings.NewReader(raw))
+		for {
+			var doc map[string]any
+			err := dec.Decode(&doc)
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			if err != nil {
+				t.Fatalf("failed to parse YAML in %s: %v\n%s", path, err, raw)
+			}
+			if len(doc) == 0 {
+				continue
+			}
+			if apiVersion, _ := doc["apiVersion"].(string); apiVersion == "" {
+				t.Fatalf("document in %s missing apiVersion: %+v\n%s", path, doc, raw)
+			}
+			if kind, _ := doc["kind"].(string); kind == "" {
+				t.Fatalf("document in %s missing kind: %+v\n%s", path, doc, raw)
+			}
+			docs = append(docs, doc)
+		}
+	}
+	return docs
+}
+
+func findManifest(t *testing.T, docs []map[string]any, kind, name string) map[string]any {
+	t.Helper()
+	for _, doc := range docs {
+		k, _ := doc["kind"].(string)
+		meta, _ := doc["metadata"].(map[string]any)
+		n, _ := meta["name"].(string)
+		if k == kind && n == name {
+			return doc
+		}
+	}
+	t.Fatalf("manifest %s/%s not found in rendered documents", kind, name)
+	return nil
 }
 
 func TestLoadEmbeddedChart(t *testing.T) {
