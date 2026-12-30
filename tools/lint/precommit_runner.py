@@ -54,6 +54,18 @@ _BAZEL_PATHSPECS = (
 )
 _GOOGLE_BUILDIFIER_WARNINGS = "-LANG_proto_library-single-deps,-inline-deps"
 
+_PYTHON_PATHSPECS = ("*.py", ":(glob)**/*.py")
+_PYTHON_PROD_MAX_LINES = 600
+_PYTHON_TEST_MAX_LINES = 1200
+_PYLINT_SPEC_RE = re.compile(r"^pylint==(\S+)$")
+_PYLINT_LENGTH_FAILURE_MSG = (
+    "Python file length check failed (limit: 600 lines production, 1200 lines tests). "
+    "This limit is a signal to review the design, not an instruction to split: "
+    "check the file for mixed responsibilities (SRP) and duplicated logic (DRY), "
+    "and do not split it just to reduce the line count. "
+    "See .agents/rules/core_engineering.md for design guidance."
+)
+
 
 def check_bazel(ctx: gates.RunContext) -> None:
     """Formats and validates Bazel files via `buildifier`."""
@@ -241,19 +253,6 @@ def check_license(ctx: gates.RunContext) -> None:
             failure_msg="License header check failed.",
             files=files,
         )
-
-
-_PYTHON_PATHSPECS = ("*.py", ":(glob)**/*.py")
-_PYTHON_PROD_MAX_LINES = 600
-_PYTHON_TEST_MAX_LINES = 1200
-_PYLINT_SPEC_RE = re.compile(r"^pylint==(\S+)$")
-_PYLINT_LENGTH_FAILURE_MSG = (
-    "Python file length check failed (limit: 600 lines production, 1200 lines tests). "
-    "This limit is a signal to review the design, not an instruction to split: "
-    "check the file for mixed responsibilities (SRP) and duplicated logic (DRY), "
-    "and do not split it just to reduce the line count. "
-    "See .agents/rules/core_engineering.md for design guidance."
-)
 
 
 def _pinned_pylint_spec() -> tuple[str, str]:
