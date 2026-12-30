@@ -16,88 +16,51 @@ import { WorkUnitStatus } from 'app/protos/experiment_state_server';
 
 import { StatusOption } from './status_chip';
 
-/** Canonical WorkUnitStatus.WorkUnitState enum names in proto order (0..12). */
-export const KNOWN_WORK_UNIT_STATES = [
-  'WORK_UNIT_STATE_UNSPECIFIED',
-  'INITIALIZING',
-  'SCHEDULING',
-  'STARTING',
-  'RUNNING',
-  'PARTIALLY_FAILED',
-  'STOPPING',
-  'RESTARTING',
-  'STOPPED',
-  'DESCHEDULING',
-  'COMPLETED',
-  'FAILED',
-  'SCHEDULING_PAUSED',
-] as const;
+type KnownWorkUnitState =
+  | 'WORK_UNIT_STATE_UNSPECIFIED'
+  | 'INITIALIZING'
+  | 'SCHEDULING'
+  | 'STARTING'
+  | 'RUNNING'
+  | 'PARTIALLY_FAILED'
+  | 'STOPPING'
+  | 'RESTARTING'
+  | 'STOPPED'
+  | 'DESCHEDULING'
+  | 'COMPLETED'
+  | 'FAILED'
+  | 'SCHEDULING_PAUSED';
 
-/** Union of all 13 canonical WorkUnitStatus.WorkUnitState enum names. */
-export type KnownWorkUnitState = (typeof KNOWN_WORK_UNIT_STATES)[number];
-
-/** Semantic category distinguishing terminal, failure, restart, stop, active, and unknown states. */
-export type WorkUnitStatusCategory =
-  | 'active'
-  | 'completed'
-  | 'failed'
-  | 'partially_failed'
-  | 'restarting'
-  | 'stopped'
-  | 'unknown';
-
-/** Mapped status-chip option paired with its semantic work-unit status category. */
-export interface WorkUnitStatusClassification {
-  readonly option: StatusOption;
-  readonly category: WorkUnitStatusCategory;
-}
-
-const UNKNOWN_WORK_UNIT_STATUS: WorkUnitStatusClassification = {
-  option: StatusOption.UNKNOWN,
-  category: 'unknown',
+const WORK_UNIT_STATUS_OPTIONS: Readonly<Record<KnownWorkUnitState, StatusOption>> = {
+  WORK_UNIT_STATE_UNSPECIFIED: StatusOption.UNKNOWN,
+  INITIALIZING: StatusOption.INITIALIZING,
+  SCHEDULING: StatusOption.SCHEDULING,
+  STARTING: StatusOption.STARTING,
+  RUNNING: StatusOption.RUNNING,
+  PARTIALLY_FAILED: StatusOption.FAILED,
+  STOPPING: StatusOption.STOPPING,
+  RESTARTING: StatusOption.RESTARTING,
+  STOPPED: StatusOption.STOPPED,
+  DESCHEDULING: StatusOption.DESCHEDULING,
+  COMPLETED: StatusOption.COMPLETED,
+  FAILED: StatusOption.FAILED,
+  SCHEDULING_PAUSED: StatusOption.SCHEDULING_PAUSED,
 };
 
-const WORK_UNIT_STATUS_CLASSIFICATIONS: Readonly<
-  Record<KnownWorkUnitState, WorkUnitStatusClassification>
-> = {
-  WORK_UNIT_STATE_UNSPECIFIED: UNKNOWN_WORK_UNIT_STATUS,
-  INITIALIZING: { option: StatusOption.INITIALIZING, category: 'active' },
-  SCHEDULING: { option: StatusOption.SCHEDULING, category: 'active' },
-  STARTING: { option: StatusOption.STARTING, category: 'active' },
-  RUNNING: { option: StatusOption.RUNNING, category: 'active' },
-  PARTIALLY_FAILED: { option: StatusOption.FAILED, category: 'partially_failed' },
-  STOPPING: { option: StatusOption.STOPPING, category: 'active' },
-  RESTARTING: { option: StatusOption.RESTARTING, category: 'restarting' },
-  STOPPED: { option: StatusOption.STOPPED, category: 'stopped' },
-  DESCHEDULING: { option: StatusOption.DESCHEDULING, category: 'active' },
-  COMPLETED: { option: StatusOption.COMPLETED, category: 'completed' },
-  FAILED: { option: StatusOption.FAILED, category: 'failed' },
-  SCHEDULING_PAUSED: { option: StatusOption.SCHEDULING_PAUSED, category: 'active' },
-};
-
-const WORK_UNIT_STATUS_MAP: ReadonlyMap<string, WorkUnitStatusClassification> = new Map(
-  Object.entries(WORK_UNIT_STATUS_CLASSIFICATIONS),
+const WORK_UNIT_STATUS_MAP: ReadonlyMap<string, StatusOption> = new Map(
+  Object.entries(WORK_UNIT_STATUS_OPTIONS),
 );
 
 /**
- * Classifies a WorkUnitState string into its StatusOption and semantic category.
- *
- * Unknown, empty, or nullish states safely fall back to UNKNOWN without throwing.
- */
-export function classifyWorkUnitStatus(
-  state: WorkUnitStatus.WorkUnitState | null | undefined,
-): WorkUnitStatusClassification {
-  if (!state) {
-    return UNKNOWN_WORK_UNIT_STATUS;
-  }
-  return WORK_UNIT_STATUS_MAP.get(state) ?? UNKNOWN_WORK_UNIT_STATUS;
-}
-
-/**
  * Maps a WorkUnitState string to its StatusOption for xmc-status-chip rendering.
+ *
+ * Unknown, empty, or nullish states safely fall back to StatusOption.UNKNOWN without throwing.
  */
 export function mapWorkUnitStateToStatusOption(
   state: WorkUnitStatus.WorkUnitState | null | undefined,
 ): StatusOption {
-  return classifyWorkUnitStatus(state).option;
+  if (!state) {
+    return StatusOption.UNKNOWN;
+  }
+  return WORK_UNIT_STATUS_MAP.get(state) ?? StatusOption.UNKNOWN;
 }

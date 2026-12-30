@@ -19,70 +19,38 @@ import { NoopAnimationsModule } from '@angular/platform-browser/animations';
 import { bootstrap, cleanState, setupModule } from 'app/testing/test';
 
 import { StatusChip, StatusOption } from './status_chip';
-import {
-  classifyWorkUnitStatus,
-  KNOWN_WORK_UNIT_STATES,
-  KnownWorkUnitState,
-  mapWorkUnitStateToStatusOption,
-  WorkUnitStatusClassification,
-} from './work_unit_status_chip';
+import { mapWorkUnitStateToStatusOption } from './work_unit_status_chip';
 
-const EXPECTED_CLASSIFICATIONS: ReadonlyArray<{
-  readonly state: KnownWorkUnitState;
-  readonly expected: WorkUnitStatusClassification;
+const EXPECTED_OPTIONS: ReadonlyArray<{
+  readonly state: string;
+  readonly expected: StatusOption;
 }> = [
-  {
-    state: 'WORK_UNIT_STATE_UNSPECIFIED',
-    expected: { option: StatusOption.UNKNOWN, category: 'unknown' },
-  },
-  {
-    state: 'INITIALIZING',
-    expected: { option: StatusOption.INITIALIZING, category: 'active' },
-  },
-  {
-    state: 'SCHEDULING',
-    expected: { option: StatusOption.SCHEDULING, category: 'active' },
-  },
-  {
-    state: 'STARTING',
-    expected: { option: StatusOption.STARTING, category: 'active' },
-  },
-  {
-    state: 'RUNNING',
-    expected: { option: StatusOption.RUNNING, category: 'active' },
-  },
-  {
-    state: 'PARTIALLY_FAILED',
-    expected: { option: StatusOption.FAILED, category: 'partially_failed' },
-  },
-  {
-    state: 'STOPPING',
-    expected: { option: StatusOption.STOPPING, category: 'active' },
-  },
-  {
-    state: 'RESTARTING',
-    expected: { option: StatusOption.RESTARTING, category: 'restarting' },
-  },
-  {
-    state: 'STOPPED',
-    expected: { option: StatusOption.STOPPED, category: 'stopped' },
-  },
-  {
-    state: 'DESCHEDULING',
-    expected: { option: StatusOption.DESCHEDULING, category: 'active' },
-  },
-  {
-    state: 'COMPLETED',
-    expected: { option: StatusOption.COMPLETED, category: 'completed' },
-  },
-  {
-    state: 'FAILED',
-    expected: { option: StatusOption.FAILED, category: 'failed' },
-  },
-  {
-    state: 'SCHEDULING_PAUSED',
-    expected: { option: StatusOption.SCHEDULING_PAUSED, category: 'active' },
-  },
+  { state: 'WORK_UNIT_STATE_UNSPECIFIED', expected: StatusOption.UNKNOWN },
+  { state: 'INITIALIZING', expected: StatusOption.INITIALIZING },
+  { state: 'SCHEDULING', expected: StatusOption.SCHEDULING },
+  { state: 'STARTING', expected: StatusOption.STARTING },
+  { state: 'RUNNING', expected: StatusOption.RUNNING },
+  { state: 'PARTIALLY_FAILED', expected: StatusOption.FAILED },
+  { state: 'STOPPING', expected: StatusOption.STOPPING },
+  { state: 'RESTARTING', expected: StatusOption.RESTARTING },
+  { state: 'STOPPED', expected: StatusOption.STOPPED },
+  { state: 'DESCHEDULING', expected: StatusOption.DESCHEDULING },
+  { state: 'COMPLETED', expected: StatusOption.COMPLETED },
+  { state: 'FAILED', expected: StatusOption.FAILED },
+  { state: 'SCHEDULING_PAUSED', expected: StatusOption.SCHEDULING_PAUSED },
+];
+
+const RENDERING_CASES: ReadonlyArray<{
+  readonly state: string;
+  readonly expectedText: string;
+  readonly expectedClass: string;
+}> = [
+  { state: 'STOPPED', expectedText: 'Stopped', expectedClass: 'black' },
+  { state: 'PARTIALLY_FAILED', expectedText: 'Failed', expectedClass: 'red' },
+  { state: 'RESTARTING', expectedText: 'Restarting', expectedClass: 'yellow' },
+  { state: 'COMPLETED', expectedText: 'Completed', expectedClass: 'green' },
+  { state: 'FAILED', expectedText: 'Failed', expectedClass: 'red' },
+  { state: 'UNRECOGNIZED', expectedText: 'Unknown', expectedClass: 'yellow' },
 ];
 
 describe('work_unit_status_chip', () => {
@@ -93,71 +61,42 @@ describe('work_unit_status_chip', () => {
     return {};
   }, beforeEach);
 
-  it('covers all 13 canonical WorkUnitState values in proto order', () => {
-    expect(KNOWN_WORK_UNIT_STATES).toHaveLength(13);
-    expect(EXPECTED_CLASSIFICATIONS.map((entry) => entry.state)).toEqual([
-      ...KNOWN_WORK_UNIT_STATES,
-    ]);
+  it('covers all 13 canonical WorkUnitState values', () => {
+    expect(EXPECTED_OPTIONS).toHaveLength(13);
   });
 
-  for (const { state, expected } of EXPECTED_CLASSIFICATIONS) {
-    it(`maps ${state} to ${expected.option} (${expected.category})`, () => {
-      expect(classifyWorkUnitStatus(state)).toEqual(expected);
-      expect(mapWorkUnitStateToStatusOption(state)).toBe(expected.option);
+  for (const { state, expected } of EXPECTED_OPTIONS) {
+    it(`maps ${state} to ${expected}`, () => {
+      expect(mapWorkUnitStateToStatusOption(state)).toBe(expected);
     });
   }
 
   it('explicitly maps PARTIALLY_FAILED rather than falling back to UNKNOWN', () => {
-    const partial = classifyWorkUnitStatus('PARTIALLY_FAILED');
-    const failed = classifyWorkUnitStatus('FAILED');
+    const option = mapWorkUnitStateToStatusOption('PARTIALLY_FAILED');
 
-    expect(partial.option).toBe(StatusOption.FAILED);
-    expect(partial.option).not.toBe(StatusOption.UNKNOWN);
-    expect(partial.category).toBe('partially_failed');
-    expect(partial.category).not.toBe(failed.category);
+    expect(option).toBe(StatusOption.FAILED);
+    expect(option).not.toBe(StatusOption.UNKNOWN);
   });
 
   it('uses COMPLETED as terminal success and treats SUCCEEDED and PENDING as unknown', () => {
-    expect(classifyWorkUnitStatus('COMPLETED')).toEqual({
-      option: StatusOption.COMPLETED,
-      category: 'completed',
-    });
-    expect(classifyWorkUnitStatus('SUCCEEDED')).toEqual({
-      option: StatusOption.UNKNOWN,
-      category: 'unknown',
-    });
-    expect(classifyWorkUnitStatus('PENDING')).toEqual({
-      option: StatusOption.UNKNOWN,
-      category: 'unknown',
-    });
+    expect(mapWorkUnitStateToStatusOption('COMPLETED')).toBe(StatusOption.COMPLETED);
+    expect(mapWorkUnitStateToStatusOption('SUCCEEDED')).toBe(StatusOption.UNKNOWN);
+    expect(mapWorkUnitStateToStatusOption('PENDING')).toBe(StatusOption.UNKNOWN);
   });
 
   it('keeps STOPPED neutral and distinct from FAILED, RESTARTING, PARTIALLY_FAILED, and UNKNOWN', () => {
-    const stopped = classifyWorkUnitStatus('STOPPED');
-    const failed = classifyWorkUnitStatus('FAILED');
-    const restarting = classifyWorkUnitStatus('RESTARTING');
-    const partiallyFailed = classifyWorkUnitStatus('PARTIALLY_FAILED');
-    const unknown = classifyWorkUnitStatus('WORK_UNIT_STATE_UNSPECIFIED');
+    const stopped = mapWorkUnitStateToStatusOption('STOPPED');
+    const failed = mapWorkUnitStateToStatusOption('FAILED');
+    const restarting = mapWorkUnitStateToStatusOption('RESTARTING');
+    const partiallyFailed = mapWorkUnitStateToStatusOption('PARTIALLY_FAILED');
+    const unknown = mapWorkUnitStateToStatusOption('WORK_UNIT_STATE_UNSPECIFIED');
 
-    expect(stopped).toEqual({
-      option: StatusOption.STOPPED,
-      category: 'stopped',
-    });
-    expect(stopped.option.toLowerCase()).not.toContain('early stopped');
-
-    const distinctCategories = new Set([
-      stopped.category,
-      failed.category,
-      restarting.category,
-      partiallyFailed.category,
-      unknown.category,
-    ]);
-    expect(distinctCategories.size).toBe(5);
-
-    expect(stopped.option).not.toBe(failed.option);
-    expect(stopped.option).not.toBe(restarting.option);
-    expect(stopped.option).not.toBe(partiallyFailed.option);
-    expect(stopped.option).not.toBe(unknown.option);
+    expect(stopped).toBe(StatusOption.STOPPED);
+    expect(stopped.toLowerCase()).not.toContain('early stopped');
+    expect(stopped).not.toBe(failed);
+    expect(stopped).not.toBe(restarting);
+    expect(stopped).not.toBe(partiallyFailed);
+    expect(stopped).not.toBe(unknown);
   });
 
   it('safely returns UNKNOWN for empty, nullish, unrecognized, and prototype-key inputs', () => {
@@ -174,27 +113,10 @@ describe('work_unit_status_chip', () => {
     ];
 
     for (const input of invalidInputs) {
-      expect(() => classifyWorkUnitStatus(input)).not.toThrow();
-      expect(classifyWorkUnitStatus(input)).toEqual({
-        option: StatusOption.UNKNOWN,
-        category: 'unknown',
-      });
+      expect(() => mapWorkUnitStateToStatusOption(input)).not.toThrow();
       expect(mapWorkUnitStateToStatusOption(input)).toBe(StatusOption.UNKNOWN);
     }
   });
-
-  const RENDERING_CASES: ReadonlyArray<{
-    readonly state: string;
-    readonly expectedText: string;
-    readonly expectedClass: string;
-  }> = [
-    { state: 'STOPPED', expectedText: 'Stopped', expectedClass: 'black' },
-    { state: 'PARTIALLY_FAILED', expectedText: 'Failed', expectedClass: 'red' },
-    { state: 'RESTARTING', expectedText: 'Restarting', expectedClass: 'yellow' },
-    { state: 'COMPLETED', expectedText: 'Completed', expectedClass: 'green' },
-    { state: 'FAILED', expectedText: 'Failed', expectedClass: 'red' },
-    { state: 'UNRECOGNIZED', expectedText: 'Unknown', expectedClass: 'yellow' },
-  ];
 
   for (const tc of RENDERING_CASES) {
     it(`renders mapped ${tc.state} state in StatusChip`, async () => {
