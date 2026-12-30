@@ -454,7 +454,15 @@ def _assert_outside_git_repo() -> None:
         )
 
 
-def submit_study_config(title: str, cfg: Any, build_job: Callable[[Any, Any], Any]) -> int:
+def submit_study_config(
+    title: str,
+    cfg: Any,
+    build_job: Callable[[Any, Any], Any],
+    *,
+    image_path: str = E2E_IMAGE,
+    executable_name: str = "busybox",
+    replicas: int = 1,
+) -> int:
     """Submits a STUDY experiment without side effects outside the cluster and returns its XID.
 
     Two SDK launch steps are avoided. ``experiment.package()`` re-pushes the public trial image to
@@ -469,8 +477,11 @@ def submit_study_config(title: str, cfg: Any, build_job: Callable[[Any, Any], An
     from xmanager import xm
     from xmanager.xm_local import executables
 
-    exe = executables.GoogleContainerRegistryImage(name="busybox", image_path=E2E_IMAGE)
-    ex = xm_cloud.KubernetesJobExecutor(requirements=xm.JobRequirements(cpu=0.1, ram=64 * xm.MiB))
+    exe = executables.GoogleContainerRegistryImage(name=executable_name, image_path=image_path)
+    req_kwargs: dict[str, Any] = {"cpu": 0.1, "ram": 64 * xm.MiB}
+    if replicas != 1:
+        req_kwargs["replicas"] = replicas
+    ex = xm_cloud.KubernetesJobExecutor(requirements=xm.JobRequirements(**req_kwargs))
     settings = xm_cloud.WorkUnitSettings(
         scheduling_constraints=xm_cloud.SchedulingConstraints(queue_name=DEFAULT_QUEUE_NAME)
     )

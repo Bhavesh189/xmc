@@ -61,7 +61,11 @@ class E2EOrchestrator:
         self.cfg = config
         self.spanner = SpannerManager(config)
         self.kind = KindClusterManager(config)
-        self.builder = ImageBuilder(config, include_hpo=config.hpo)
+        self.builder = ImageBuilder(
+            config,
+            include_hpo=config.hpo or config.hpo_bayesian,
+            include_hpo_bayesian=config.hpo_bayesian,
+        )
         self.helm = HelmDeployer(config)
         self.hpo = HpoDeployer(config)
         self.tester = PlaywrightTestExecutor(config)
@@ -160,7 +164,7 @@ class E2EOrchestrator:
 
         with phase_scope(Phase.HELM_DEPLOY):
             self.helm.deploy()
-        if self.cfg.hpo:
+        if self.cfg.hpo or self.cfg.hpo_bayesian:
             with phase_scope(Phase.HPO_DEPLOY):
                 self._deploy_hpo()
         with phase_scope(Phase.TESTS):

@@ -283,6 +283,29 @@ class TestE2EOrchestrator(unittest.TestCase):
         blocked.helm.deploy.assert_not_called()
         blocked.hpo.deploy.assert_not_called()
 
+    def test_hpo_bayesian_mode_enables_bayesian_builder_and_hpo_deploy(self) -> None:
+        cfg = E2EConfig(
+            "p",
+            "i",
+            "c",
+            "kind",
+            "/workspace",
+            "/s",
+            temp_dir=self.tmp_dir.name,
+            db_backend=DatabaseBackend.POSTGRES,
+            hpo_bayesian=True,
+            allow_preview_profile=True,
+        )
+        orch = E2EOrchestrator(cfg)
+        self.assertTrue(orch.builder.include_hpo)
+        self.assertTrue(orch.builder.include_hpo_bayesian)
+        orch.kind, orch.builder, orch.helm, orch.hpo, orch.tester = (MagicMock() for _ in range(5))
+        orch.builder.build_all.return_value = ["ingestion_gateway_image:latest"]
+        with self.assertLogs("xmc_e2e_runner", level="WARNING"):
+            orch.run()
+        orch.hpo.deploy.assert_called_once_with()
+        orch.tester.execute.assert_called_once_with()
+
 
 if __name__ == "__main__":
     unittest.main()

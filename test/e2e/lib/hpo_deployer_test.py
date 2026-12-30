@@ -129,6 +129,72 @@ class TestHpoDeployer(unittest.TestCase):
         )
         self.assertTrue(all(os.path.isfile(p) for p in (ch, oidc, vals)))
 
+    def test_render_metrics_pipeline_manifests(self) -> None:
+        cm = hd.render_clickhouse_format_schema_configmap('syntax = "proto3";')
+        self.assertIn(hd.CLICKHOUSE_FORMAT_SCHEMAS_CM, cm)
+        self.assertIn('"metrics.proto":', cm)
+
+        ch = hd.render_clickhouse_manifest(mount_format_schema=True)
+        self.assertIn("/var/lib/clickhouse/format_schemas/metrics.proto", ch)
+        self.assertIn(hd.CLICKHOUSE_FORMAT_SCHEMAS_CM, ch)
+
+        rp = hd.render_redpanda_manifest()
+        for tok in (hd.REDPANDA_IMAGE, hd.REDPANDA_BROKER_ADDR, "StatefulSet", "clusterIP: None"):
+            self.assertIn(tok, rp)
+
+        gw = hd.render_ingestion_gateway_manifest()
+        for tok in (
+            hd.INGESTION_GATEWAY_IMAGE,
+            "imagePullPolicy: IfNotPresent",
+            f"-redpanda_brokers={hd.REDPANDA_BROKER_ADDR}",
+            f"-topic_name={hd.METRICS_TOPIC_NAME}",
+            "-min_partitions=1",
+            "ingestion-gateway-service",
+        ):
+            self.assertIn(tok, gw)
+
+        reg = hd.render_trial_registry_manifest()
+        for tok in (
+            hd.TRIAL_REGISTRY_IMAGE,
+            "NodePort",
+            f"nodePort: {hd.TRIAL_REGISTRY_NODE_PORT}",
+        ):
+            self.assertIn(tok, reg)
+
+    @patch("test.e2e.lib.hpo_deployer._wait_tcp_port")
+    @patch("test.e2e.lib.hpo_deployer._pick_free_local_port", return_value=41234)
+    @patch("test.e2e.lib.hpo_deployer.subprocess.Popen")
+    @patch("test.e2e.lib.hpo_deployer.run_cmd")
+    def test_deploy_with_metrics_pipeline_order(
+        self,
+        mock_run: unittest.mock.MagicMock,
+        mock_popen: unittest.mock.MagicMock,
+        _mock_port: unittest.mock.MagicMock,
+        mock_wait: unittest.mock.MagicMock,
+    ) -> None:
+        self._write_schema("SELECT 1;")
+        proto = os.path.join(self.tmp.name, hd.METRICS_PROTO_REL)
+        os.makedirs(os.path.dirname(proto))
+        with open(proto, "w", encoding="utf-8") as handle:
+            handle.write('syntax = "proto3";\n')
+
+        self.deployer.deploy(include_metrics_pipeline=True)
+
+        cmds = [" ".join(c.args[0]) for c in mock_run.call_args_list]
+        mock_popen.assert_called_once()
+        mock_wait.assert_called_once_with(41234)
+        self.assertTrue(any("clickhouse_format_schemas.yaml" in c for c in cmds))
+        self.assertTrue(any("statefulset/redpanda" in c for c in cmds))
+        self.assertTrue(any("rpk topic create xmc-metrics" in c for c in cmds))
+        self.assertTrue(any("deployment/ingestion-gateway" in c for c in cmds))
+        self.assertTrue(any("docker push 127.0.0.1:41234/xmc-hpo-trial:e2e" in c for c in cmds))
+        # Redpanda topic creation runs before ClickHouse schema.sql so Kafka engine sees the topic.
+        rp_idx = next(i for i, c in enumerate(cmds) if "rpk topic create" in c)
+        ch_idx = next(i for i, c in enumerate(cmds) if "clickhouse-client" in c)
+        gw_idx = next(i for i, c in enumerate(cmds) if "deployment/ingestion-gateway" in c)
+        self.assertLess(rp_idx, ch_idx)
+        self.assertLess(ch_idx, gw_idx)
+
 
 if __name__ == "__main__":
     unittest.main()

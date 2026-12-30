@@ -84,6 +84,23 @@ class TestImageBuilder(unittest.TestCase):
         self.assertIn("study_controller_image:latest", images)
         self.assertIn("xmc-vizier:0.1.24", images)
 
+    def test_build_all_with_skip_build_and_include_hpo_bayesian(self) -> None:
+        cfg = E2EConfig(
+            project_id="test-proj",
+            spanner_instance="test-inst",
+            cluster_name="test-cluster",
+            kind_bin="kind",
+            workspace_root="/workspace",
+            screenshots_dir="/screenshots",
+            skip_build=True,
+        )
+        builder = ImageBuilder(cfg, include_hpo_bayesian=True)
+        images = builder.build_all()
+        self.assertEqual(len(images), 13)
+        self.assertIn("study_controller_image:latest", images)
+        self.assertIn("ingestion_gateway_image:latest", images)
+        self.assertIn("xmc-vizier:0.1.24", images)
+
     @patch.object(Path, "is_file", return_value=True)
     @patch.object(ImageBuilder, "_maybe_precompile_ui")
     @patch("test.e2e.lib.image_builder.run_cmd")

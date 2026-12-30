@@ -244,5 +244,49 @@ class TestControllerIdentityBoundaries(unittest.TestCase):
             self._run()
 
 
+class TestHpoScenarioSelection(unittest.TestCase):
+    """Tests for --scenario CLI parsing and bayesian scenario dispatch."""
+
+    def test_parse_scenario_defaults_env_and_cli_override(self) -> None:
+        with patch.dict("os.environ", {}, clear=True):
+            self.assertEqual(hpo.parse_scenario([]), hpo.SCENARIO_WALKING_SKELETON)
+        with patch.dict("os.environ", {"XMC_HPO_E2E_SCENARIO": "bayesian"}, clear=True):
+            self.assertEqual(hpo.parse_scenario([]), hpo.SCENARIO_BAYESIAN)
+            self.assertEqual(
+                hpo.parse_scenario(["--scenario", "walking-skeleton"]),
+                hpo.SCENARIO_WALKING_SKELETON,
+            )
+
+    def test_run_hpo_e2e_bayesian_dispatches_without_walking_skeleton(self) -> None:
+        ep_ctx = MagicMock()
+        ep_ctx.__enter__.return_value = "127.0.0.1:50051"
+        ep_ctx.__exit__.return_value = False
+        fake_ess = types.SimpleNamespace(ExperimentStateGRpcApi=MagicMock())
+        fake_proto = types.SimpleNamespace(api_pb2=types.SimpleNamespace())
+        mods = {
+            "xmanager_cloud.experiment_state_server": types.SimpleNamespace(
+                experiment_state_api=fake_ess
+            ),
+            "xmanager_cloud.experiment_state_server.proto": fake_proto,
+        }
+        with (
+            patch.dict(sys.modules, mods),
+            patch.dict("os.environ", {"XMC_AUTH_TOKEN": "tok"}, clear=False),
+            patch.object(hpo, "wait_for_component") as mock_wait,
+            patch.object(hpo, "resolve_grpc_endpoint", return_value=ep_ctx),
+            patch.object(hpo, "assert_cel_rejects_unacknowledged_experimental") as mock_cel,
+            patch.object(hpo, "run_s1_3_scenarios") as mock_s13,
+            patch.object(hpo, "run_bayesian_measured_scenario") as mock_bayes,
+            patch.object(hpo, "verify_s1_1_negative_gates") as mock_neg,
+        ):
+            hpo.run_hpo_e2e(scenario=hpo.SCENARIO_BAYESIAN)
+
+        self.assertEqual(mock_wait.call_count, 3)
+        mock_cel.assert_not_called()
+        mock_s13.assert_not_called()
+        mock_neg.assert_not_called()
+        mock_bayes.assert_called_once_with(hpo.DEFAULT_KUBE_CONTEXT, "127.0.0.1:50051")
+
+
 if __name__ == "__main__":
     unittest.main()
