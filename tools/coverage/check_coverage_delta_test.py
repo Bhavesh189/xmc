@@ -20,6 +20,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from tools.coverage import check_coverage_delta as mod
 
@@ -310,6 +311,38 @@ class CompareCoverageTests(unittest.TestCase):
                 ),
                 1,
             )
+
+    def test_cli_raises_when_per_file_git_diff_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base_lcov = root / "base.lcov"
+            head_lcov = root / "head.lcov"
+            base_lcov.write_text("SF:pkg/a.go\nDA:1,1\nend_of_record\n", encoding="utf-8")
+            head_lcov.write_text("SF:pkg/a.go\nDA:1,1\nend_of_record\n", encoding="utf-8")
+            responses = [
+                subprocess.CompletedProcess([], 0, stdout="M\tpkg/a.go\n", stderr=""),
+                subprocess.CompletedProcess([], 128, stdout="", stderr="fatal: bad object"),
+            ]
+            with (
+                mock.patch.object(mod, "run_git", side_effect=responses),
+                self.assertRaisesRegex(RuntimeError, "pkg/a.go"),
+            ):
+                mod.main(
+                    [
+                        "--scope",
+                        "backend",
+                        "--repo-root",
+                        str(root),
+                        "--base-ref",
+                        "main",
+                        "--head-ref",
+                        "HEAD",
+                        "--base-lcov",
+                        str(base_lcov),
+                        "--head-lcov",
+                        str(head_lcov),
+                    ]
+                )
 
 
 if __name__ == "__main__":

@@ -518,8 +518,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             ["diff", "-M", "-U0", f"{args.base_ref}...{args.head_ref}", "--", base_path, head_path],
             cwd=repo_root,
         )
-        if diff_res.returncode == 0:
-            hunks_by_base[base_path] = parse_u0_hunks(diff_res.stdout)
+        if diff_res.returncode != 0:
+            raise RuntimeError(
+                f"git diff failed for {base_path} -> {head_path}: {diff_res.stderr.strip()}"
+            )
+        hunks_by_base[base_path] = parse_u0_hunks(diff_res.stdout)
     payload = compare_coverage(
         scope=args.scope,
         base_cov=base_cov,
