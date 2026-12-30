@@ -22,9 +22,10 @@ import (
 
 const (
 	// Default timeouts and payload constraints.
-	DefaultReadTimeout       = 5 * time.Second
-	DefaultWriteTimeout      = 10 * time.Second
-	DefaultIdleTimeout       = 30 * time.Second
+	DefaultReadTimeout  = 5 * time.Second
+	DefaultWriteTimeout = 10 * time.Second
+	// Exceeds GKE/GCP External HTTP(S) Load Balancer's 600s keepalive timeout (Google recommends 620s) to prevent race-condition 502s.
+	DefaultIdleTimeout       = 620 * time.Second
 	DefaultReadHeaderTimeout = 5 * time.Second
 	DefaultMaxHeaderBytes    = 1 * 1024 * 1024  // 1MB
 	DefaultMaxBodyBytes      = 10 * 1024 * 1024 // 10MB
@@ -42,6 +43,7 @@ type ServerConfig struct {
 	Producer          MetricProducer
 	TopicName         string
 	Metrics           *GatewayMetrics
+	AuthMiddleware    func(http.Handler) http.Handler
 }
 
 // DefaultServerConfig creates baseline server settings for a given port.
@@ -88,7 +90,12 @@ func NewHTTPServer(cfg ServerConfig) *http.Server {
 	mux.HandleFunc("/healthz", healthzHandler)
 	mux.HandleFunc("/readyz", healthzHandler)
 	mux.Handle("/metrics", cfg.Metrics.MetricsHandler())
-	mux.HandleFunc("/api/v1/metrics", NewMetricsIngestionHandler(cfg.Producer, cfg.TopicName, cfg.Metrics))
+
+	var ingestionHandler http.Handler = http.HandlerFunc(NewMetricsIngestionHandler(cfg.Producer, cfg.TopicName, cfg.Metrics))
+	if cfg.AuthMiddleware != nil {
+		ingestionHandler = cfg.AuthMiddleware(ingestionHandler)
+	}
+	mux.Handle("/api/v1/metrics", ingestionHandler)
 
 	var handler http.Handler = mux
 	handler = cfg.Metrics.HTTPMiddleware(handler)

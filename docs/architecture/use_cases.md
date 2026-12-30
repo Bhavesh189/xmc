@@ -177,9 +177,11 @@ Each optional component is gated by a Helm value.
 A single GKE Gateway API `Gateway` fronts everything user-facing, with `HTTPRoute` and `GRPCRoute`
 resources per service and cert-manager issuing certificates through Google Trust Services.
 
-The exception is the Ingestion Gateway: `ClusterIP`, no `HTTPRoute`, guarded by a `NetworkPolicy`
-that admits only in-cluster pods. Its clients are training jobs, and a high-throughput unauthenticated
-ingest endpoint has no business being on the public internet.
+The Ingestion Gateway defaults to `ClusterIP` with no `HTTPRoute`, guarded by a `NetworkPolicy` that
+admits only in-cluster pods. When MultiKueue remote workers need external access, `stable-2026b`
+provides an opt-in external `HTTPRoute` (`metrics-ingest-route`) that fails closed unless Bearer
+JWT authentication (`requireAuth=true`) and `gatewayHostname` are configured, routing only to
+auth-enabled pods via `ingestion-gateway-external-service`.
 
 Authentication is OIDC, validated identically in production, CI, and local development — the
 **Zero-Bypass Authentication Invariant**. Ephemeral environments run CNCF Dex rather than a mock,

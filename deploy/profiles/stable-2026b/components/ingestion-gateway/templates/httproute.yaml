@@ -1,0 +1,139 @@
+{{- /*
+Copyright 2026 Google LLC
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/}}
+{{- $ig := .Values.ingestionGatewayDeployment | default dict -}}
+{{- if or .Values.deployWorkload $ig.enabled }}
+{{- $params := .Values.parameters | default dict -}}
+{{- $port := $ig.port | default $params.port | default 8080 -}}
+{{- $managedBy := .Release.Service | default "Helm" | quote -}}
+{{- $ns := ((.Values.namespace | toString | trim) | default (ternary .Release.Namespace "xmc" (and (ne .Release.Namespace "") (ne .Release.Namespace "default")))) | toString }}
+{{- $gatewayEnabledRaw := "false" -}}
+{{- if and (hasKey $ig "gatewayEnabled") (not (kindIs "invalid" $ig.gatewayEnabled)) (ne ($ig.gatewayEnabled | toString | trim) "") -}}
+  {{- $gatewayEnabledRaw = ($ig.gatewayEnabled | toString | lower | trim) -}}
+{{- else if and (hasKey $params "gatewayEnabled") (not (kindIs "invalid" $params.gatewayEnabled)) (ne ($params.gatewayEnabled | toString | trim) "") -}}
+  {{- $gatewayEnabledRaw = ($params.gatewayEnabled | toString | lower | trim) -}}
+{{- end -}}
+{{- $gatewayEnabled := or (eq $gatewayEnabledRaw "true") (eq $gatewayEnabledRaw "1") -}}
+{{- $gatewayName := (($ig.gatewayName | default $params.gatewayName | default "xmc-gateway") | toString | trim) | default "xmc-gateway" -}}
+{{- $gatewayHostname := ($ig.gatewayHostname | default $params.gatewayHostname | default "") | toString | trim -}}
+{{- if $gatewayEnabled }}
+{{- $requireAuth := eq (include "ingestion-gateway.requireAuth" .) "true" -}}
+{{- if not $requireAuth }}
+{{- fail "ingestion-gateway: gatewayEnabled=true requires requireAuth=true to prevent unauthenticated public metrics ingestion" }}
+{{- end }}
+{{- if eq $gatewayHostname "" }}
+{{- fail "ingestion-gateway: gatewayEnabled=true requires a valid gatewayHostname to prevent exposing the route on all gateway domains" }}
+{{- end }}
+{{- $cidrStr := "130.211.0.0/22,35.191.0.0/16" -}}
+{{- if and (hasKey $ig "gatewayLbProxyCidrs") (not (kindIs "invalid" $ig.gatewayLbProxyCidrs)) -}}
+  {{- $cidrStr = ($ig.gatewayLbProxyCidrs | toString) -}}
+{{- else if and (hasKey $params "gatewayLbProxyCidrs") (not (kindIs "invalid" $params.gatewayLbProxyCidrs)) -}}
+  {{- $cidrStr = ($params.gatewayLbProxyCidrs | toString) -}}
+{{- end -}}
+{{- $lbProxyCidrs := list -}}
+{{- range $cidr := splitList "," $cidrStr -}}
+  {{- $trimmed := $cidr | trim -}}
+  {{- if ne $trimmed "" -}}
+    {{- $lbProxyCidrs = append $lbProxyCidrs $trimmed -}}
+  {{- end -}}
+{{- end -}}
+{{- if eq (len $lbProxyCidrs) 0 }}
+{{- fail "ingestion-gateway: gatewayLbProxyCidrs must contain at least one valid CIDR when gatewayEnabled=true" }}
+{{- end }}
+# Dedicated backend Service for the public GKE Gateway route. Selecting
+# xmc.google.com/metrics-auth="true" guarantees pods without requireAuth=true
+# (for example during a rolling update when a JWT Secret is missing) can never
+# serve traffic behind metrics-ingest-route.
+apiVersion: v1
+kind: Service
+metadata:
+  name: ingestion-gateway-external-service
+  namespace: {{ $ns | quote }}
+  annotations:
+    cloud.google.com/neg: '{"ingress": true}'
+  labels:
+    app: ingestion-gateway
+    app.kubernetes.io/name: ingestion-gateway
+    app.kubernetes.io/managed-by: {{ $managedBy }}
+spec:
+  type: ClusterIP
+  selector:
+    app: ingestion-gateway
+    xmc.google.com/metrics-auth: "true"
+  ports:
+    - port: {{ $port }}
+      name: http-port
+      targetPort: http-port
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: metrics-ingest-route
+  namespace: {{ $ns | quote }}
+spec:
+  parentRefs:
+    - name: {{ $gatewayName | quote }}
+      sectionName: https
+  hostnames:
+    - {{ $gatewayHostname | quote }}
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /api/v1/metrics
+      backendRefs:
+        - name: ingestion-gateway-external-service
+          port: {{ $port }}
+---
+apiVersion: networking.gke.io/v1
+kind: HealthCheckPolicy
+metadata:
+  name: ingestion-gateway-hc-policy
+  namespace: {{ $ns | quote }}
+spec:
+  default:
+    config:
+      type: HTTP
+      httpHealthCheck:
+        port: {{ $port }}
+        requestPath: /readyz
+  targetRef:
+    group: ""
+    kind: Service
+    name: ingestion-gateway-external-service
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ingestion-gateway-external-lb-network-policy
+  namespace: {{ $ns | quote }}
+spec:
+  podSelector:
+    matchLabels:
+      app: ingestion-gateway
+      xmc.google.com/metrics-auth: "true"
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        {{- range $cidr := $lbProxyCidrs }}
+        - ipBlock:
+            cidr: {{ $cidr | quote }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ $port }}
+{{- end }}
+{{- end }}
