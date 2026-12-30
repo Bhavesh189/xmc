@@ -317,6 +317,10 @@ class LanguageChecksTest(unittest.TestCase):
             with mock.patch.object(gates, "REPO_ROOT", repo):
                 self.assertEqual(runner._pinned_pylint_spec(), ("", ""))
 
+            pyproject.write_text('dependency-groups = "invalid"\n', encoding="utf-8")
+            with mock.patch.object(gates, "REPO_ROOT", repo):
+                self.assertEqual(runner._pinned_pylint_spec(), ("", ""))
+
             pyproject.write_text('[dependency-groups]\nlint = ["ruff==0.16.4"]\n', encoding="utf-8")
             with mock.patch.object(gates, "REPO_ROOT", repo):
                 self.assertEqual(runner._pinned_pylint_spec(), ("", ""))
@@ -407,6 +411,31 @@ class LanguageChecksTest(unittest.TestCase):
             self.assertEqual(
                 install_exec.call_args_list[-1].args[0],
                 [str(venv_py), "-m", "pip", "install", "--quiet", "pylint==4.2.1"],
+            )
+
+            # Corrupted venv (directory exists without python) recreates venv with --clear.
+            venv_pylint.unlink()
+            venv_py.unlink()
+            with (
+                mock.patch.object(gates, "REPO_ROOT", repo),
+                mock.patch.object(gates, "resolve_binary", return_value=None),
+                mock.patch.object(
+                    gates,
+                    "exec_cmd",
+                    side_effect=[
+                        subprocess.CompletedProcess([], 1, "", ""),
+                        subprocess.CompletedProcess([], 0, "", ""),
+                    ],
+                ) as clear_exec,
+                mock.patch("sys.stdout", new_callable=io.StringIO),
+            ):
+                self.assertEqual(
+                    runner._resolve_python_tool_cmd("pylint", "pylint==4.2.1", "4.2.1"),
+                    [],
+                )
+            self.assertEqual(
+                clear_exec.call_args_list[-1].args[0],
+                [sys.executable, "-m", "venv", "--clear", str(repo / "tools/common/venv")],
             )
 
     def test_partition_python_files(self):

@@ -259,9 +259,9 @@ _PYLINT_LENGTH_FAILURE_MSG = (
 def _pinned_pylint_spec() -> tuple[str, str]:
     try:
         data = tomllib.loads((gates.REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    except (OSError, tomllib.TOMLDecodeError):
+        lint_group = data.get("dependency-groups", {}).get("lint", ())
+    except (OSError, tomllib.TOMLDecodeError, AttributeError):
         return ("", "")
-    lint_group = data.get("dependency-groups", {}).get("lint", ())
     for entry in lint_group if isinstance(lint_group, list) else ():
         if isinstance(entry, str) and (match := _PYLINT_SPEC_RE.match(entry.strip())):
             return (match.group(0), match.group(1))
@@ -302,9 +302,13 @@ def _resolve_python_tool_cmd(
         return mod
     print(f"--> {install_spec} not found; installing into ./tools/common/venv...")
     venv = gates.REPO_ROOT / "tools/common/venv"
-    if not venv.exists():
-        gates.exec_cmd([sys.executable, "-m", "venv", str(venv)], quiet_out=True, quiet_err=True)
     py = venv / ("Scripts/python.exe" if (venv / "Scripts/python.exe").is_file() else "bin/python")
+    if not py.is_file():
+        venv_args = ["--clear", str(venv)] if venv.exists() else [str(venv)]
+        gates.exec_cmd([sys.executable, "-m", "venv", *venv_args], quiet_out=True, quiet_err=True)
+        py = venv / (
+            "Scripts/python.exe" if (venv / "Scripts/python.exe").is_file() else "bin/python"
+        )
     install_cmd = [str(py), "-m", "pip", "install", "--quiet", install_spec]
     if py.is_file() and gates.exec_cmd(install_cmd, quiet_out=True, quiet_err=True).returncode == 0:
         return [str(py), "-m", tool]
