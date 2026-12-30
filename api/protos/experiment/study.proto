@@ -16,6 +16,7 @@ syntax = "proto3";
 package cloud.xmanager.v1;
 
 import "google/api/field_behavior.proto";
+import "google/api/resource.proto";
 import "xmanager_cloud/experiment_state_server/proto/priority.proto";
 import "xmanager_cloud/experiment_state_server/proto/work_unit.proto";
 
@@ -39,8 +40,9 @@ message StudyConfig {
   // stored and a WARNING status message is recorded.
   int32 max_trial_budget = 3 [(google.api.field_behavior) = REQUIRED];
   // The search algorithm, named as in the OSS Vizier StudySpec. Supported
-  // values: "RANDOM_SEARCH", "QUASI_RANDOM_SEARCH" and "GRID_SEARCH". The
-  // DEFAULT algorithm is not supported yet.
+  // values: "DEFAULT" (Bayesian search), "RANDOM_SEARCH",
+  // "QUASI_RANDOM_SEARCH" and "GRID_SEARCH". "GAUSSIAN_PROCESS_BANDIT",
+  // "ALGORITHM_UNSPECIFIED" and empty string are rejected.
   string algorithm = 4 [(google.api.field_behavior) = REQUIRED];
 
   // Field 5 is reserved for a future automated stopping configuration.
@@ -83,8 +85,9 @@ message MetricSpec {
     MINIMIZE = 2;
   }
 
-  // The name of the metric that trials report. At most 256 bytes, not blank,
-  // without leading or trailing whitespace or non-printable characters.
+  // The name of the metric that trials report. Must match
+  // `^[a-zA-Z0-9_.\-/]{1,255}$` (1 to 255 ASCII bytes: letters, digits, `_`,
+  // `.`, `-`, `/`), matching metrics ingestion validation.
   string metric_id = 1 [(google.api.field_behavior) = REQUIRED];
   // The optimization goal of the metric.
   GoalType goal = 2 [(google.api.field_behavior) = REQUIRED];
@@ -159,4 +162,29 @@ message DiscreteValueSpec {
   // The feasible values: between 1 and 1000, finite and unique. Their order
   // does not matter.
   repeated double values = 1 [(google.api.field_behavior) = REQUIRED];
+}
+
+// The final outcome of a hyperparameter optimization study.
+message StudyResult {
+  // Outcome of selecting a winning trial for the study.
+  enum Outcome {
+    OUTCOME_UNSPECIFIED = 0;
+    BEST_TRIAL_FOUND = 1;
+    NO_ELIGIBLE_TRIAL = 2;
+  }
+
+  // Winning trial of a study. Read parameters from the referenced WorkUnit.
+  message BestTrial {
+    // Format: experiments/{xid}/workUnits/{wid}
+    string work_unit = 1 [(google.api.resource_reference) = {
+      type: "cloud.xmanager.googleapis.com/WorkUnit"
+    }];
+    string trial_id = 2;
+    double objective_value = 3;
+    int64 step = 4;
+  }
+
+  Outcome outcome = 1;
+  // Set if and only if outcome is BEST_TRIAL_FOUND.
+  BestTrial best_trial = 2;
 }

@@ -315,7 +315,7 @@ their sub-paths before the ESS catch-all sees them. Full routing, TLS, and IAM d
 | **Cloud Spanner (default) or BYO PostgreSQL 16+** (XID database) | Experiment ID allocation and authorization records. | XID Service | XID Service, Health Service |
 | **Redis** (Memorystore or in-cluster) | Actuation task stream (`xmc-tasks-stream`), dead-letter stream (`xmc-dlq-stream`), pause broadcast stream (`xmc-pause-stream`), resumption trigger stream (`xmc-scheduling-resume-stream`), study reconcile tick stream (`xmc-study-reconcile-stream`), its dead-letter stream (`xmc-study-reconcile-dlq-stream`), and delayed tick ZSET/payload/dedup keys (`delayed:<stream>:zset`, `delayed:<stream>:payload:<dedupKey>`, `delayed:<stream>:dedup:<dedupKey>`), OAuth2 session cache. | ESS, Actuator, Health Service, Study Controller | Actuator, ESS, Health Service, Study Controller |
 | **Redpanda / Kafka** | Durable buffer for the metrics firehose (topic `xmc-metrics`). Cloud Pub/Sub is a supported alternative backend, chosen with the Ingestion Gateway's `-message_bus` flag. | Ingestion Gateway | ClickHouse |
-| **ClickHouse** | Analytical store for time-series metrics (`xmc_metrics` table). | ClickHouse Kafka engine + materialized view | Dashboard Service |
+| **ClickHouse** | Analytical store for time-series metrics (`xmc_metrics` table). | ClickHouse Kafka engine + materialized view | Dashboard Service, Study Controller |
 | **Pub/Sub** | Transport for workload log entries exported from Cloud Logging. | Cloud Logging sink | Log Monitor |
 | **Google Cloud Storage** | Managed profiling (`xprof`) artifacts written by training jobs. | Training job pods | Users, profiling tooling |
 
@@ -364,18 +364,23 @@ hints, delivered at least once. A tick only names a study (`StudyReconcilePayloa
 Study Controller derives every action from the study's state, which it reads from ESS with its own
 identity, so a forged tick can at most cause an extra reconcile of an existing study. Tick fields
 must never carry intent or state; a field that does needs a signed envelope like the
-`ActuatorPayload`'s.
+`ActuatorPayload`'s. To read trial objective metrics from ClickHouse without granting broad Secret
+access, the Study Controller's namespaced `Role` (`xmc-study-controller-components-reader`) grants
+`get` only (no `list` or `watch`) on `Component` `resourceNames: ["vizier", "clickhouse"]` and
+`Secret` `resourceNames: ["clickhouse-secret"]` (reusing the Dashboard Service credential).
 
 ### 7.3 Identifier propagation
 
 The `xid` / `wid` / `eid` triple is stamped onto every Kubernetes object XMC creates, as labels
 (`xmc.google.com/experiment-id`, `xmc.google.com/work-unit-id`, `xmc.google.com/execution-id`) and
-injected into containers as environment variables (`XMC_EXPERIMENT_ID`, `XMC_WORK_UNIT_ID`,
-`XMC_EXECUTION_ID`, and others). This is what lets the Reconciler map an arbitrary cluster event
-back to a database row, and what lets the `xmc` SDK tag metrics without configuration.
+injected into containers as environment variables (`XMC_EXPERIMENT_ID`, `XMC_XID`,
+`XMC_WORK_UNIT_ID`, `XMC_EXECUTION_ID`, and others). This is what lets the Reconciler map an
+arbitrary cluster event back to a database row, and what lets the `xmc` SDK tag metrics without
+hardcoding experiment identity.
 
 These are reserved system keys: user-supplied labels, annotations, and environment variables can
-never overwrite them. The full table is in
+never overwrite them (any user-supplied `XMC_XID` entry is stripped before injecting the
+downward-API field reference so no duplicates are emitted). The full table is in
 [Execution Model §5](execution_model.md#5-identifier-and-metadata-contract).
 
 ### 7.4 Configuration

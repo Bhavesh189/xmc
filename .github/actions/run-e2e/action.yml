@@ -1,0 +1,161 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: 'Run KinD & Playwright Headless E2E'
+description: 'Prepares runner caches and tooling, runs the KinD & Playwright headless E2E suite, and uploads diagnostic artifacts.'
+
+inputs:
+  db-backend:
+    description: 'Database backend to test (spanner or postgres)'
+    required: true
+  has-gcp-auth:
+    description: "Whether GCP Workload Identity Federation auth is configured ('true' or 'false')"
+    required: false
+    default: 'false'
+  gcp-project-id:
+    description: 'GCP project ID for Artifact Registry mirror and Cloud Spanner'
+    required: false
+    default: ''
+  spanner-instance:
+    description: 'Cloud Spanner instance name (required when db-backend is spanner)'
+    required: false
+    default: ''
+
+runs:
+  using: 'composite'
+  steps:
+    - name: 'Reclaim Unused Runner Disk Space'
+      shell: bash
+      run: |
+        sudo bash -c 'for d in "$@"; do [[ -d "$d" ]] && ionice -c 3 nice -n 19 rm -rf "$d"; done' _ \
+          /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/share/boost </dev/null >/dev/null 2>&1 &
+        df -h /
+
+    - name: 'Set up Bazel'
+      uses: 'bazelbuild/setup-bazelisk@b39c379c82683a5f25d34f0d062761f62693e0b2' # v3.0.0
+
+    - name: 'Restore Bazel Repository Cache'
+      id: 'cache-bazel-repo-restore'
+      uses: 'actions/cache/restore@d4323d4df104b026a6aa633fdb11d772146be0bf' # v4.2.2
+      with:
+        path: ~/.cache/bazel-repo
+        key: bazel-repo-${{ runner.os }}-${{ hashFiles('MODULE.bazel', 'MODULE.bazel.lock', 'go.mod', 'go.sum') }}
+        restore-keys: |
+          bazel-repo-${{ runner.os }}-
+
+    - name: 'Restore Bazel Disk Cache'
+      id: 'cache-bazel-disk-restore'
+      uses: 'actions/cache/restore@d4323d4df104b026a6aa633fdb11d772146be0bf' # v4.2.2
+      with:
+        path: ~/.cache/bazel-disk
+        key: bazel-disk-v4-${{ runner.os }}-${{ github.sha }}
+        restore-keys: |
+          bazel-disk-v4-${{ runner.os }}-
+
+    - name: 'Configure Bazel Cache Settings'
+      shell: bash
+      run: |
+        mkdir -p ~/.cache/bazel-repo ~/.cache/bazel-disk
+        cat << EOF_BAZEL >> ~/.bazelrc
+        common --config=ci
+        common --disk_cache=${HOME}/.cache/bazel-disk
+        common --repository_cache=${HOME}/.cache/bazel-repo
+        common --experimental_repository_cache_hardlinks
+        EOF_BAZEL
+
+    - name: 'Cache UI Node Modules'
+      id: 'cache-ui-node-modules'
+      uses: 'actions/cache@d4323d4df104b026a6aa633fdb11d772146be0bf' # v4.2.2
+      with:
+        path: cmd/ui/node_modules
+        key: ui-node-modules-${{ runner.os }}-${{ hashFiles('cmd/ui/package-lock.json') }}
+
+    - name: 'Mark UI Node Modules Sentinel on Cache Hit'
+      if: steps.cache-ui-node-modules.outputs.cache-hit == 'true'
+      shell: bash
+      run: |
+        mkdir -p cmd/ui/node_modules
+        printf 'ok' > cmd/ui/node_modules/.install-success
+
+    - name: 'Set up Python'
+      uses: 'actions/setup-python@42375524e23c412d93fb67b49958b491fce71c38' # v5.4.0
+      with:
+        python-version: '3.13'
+
+    - name: 'Install Kubectl, KinD, and Helm'
+      shell: bash
+      run: |
+        mkdir -p "${HOME}/.local/bin"
+        echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
+        export PATH="${HOME}/.local/bin:${PATH}"
+
+        if ! command -v kubectl &>/dev/null; then
+          curl -fsSL --retry 5 --retry-connrefused --retry-delay 5 "https://dl.k8s.io/release/v1.32.2/bin/linux/amd64/kubectl" -o "${HOME}/.local/bin/kubectl"
+          chmod +x "${HOME}/.local/bin/kubectl"
+        fi
+
+        if ! command -v kind &>/dev/null; then
+          curl -fsSL --retry 5 --retry-connrefused --retry-delay 5 "https://kind.sigs.k8s.io/dl/v0.29.0/kind-linux-amd64" -o "${HOME}/.local/bin/kind"
+          chmod +x "${HOME}/.local/bin/kind"
+        fi
+
+        if ! command -v helm &>/dev/null; then
+          HELM_VERSION="v3.20.1"
+          curl -fsSL --retry 5 --retry-connrefused --retry-delay 5 "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz" -o /tmp/helm.tar.gz
+          tar -zxvf /tmp/helm.tar.gz -C /tmp linux-amd64/helm
+          mv /tmp/linux-amd64/helm "${HOME}/.local/bin/helm"
+          rm -rf /tmp/helm.tar.gz /tmp/linux-amd64
+        fi
+
+        kubectl version --client
+        kind --version
+        helm version --template '{{.Version}}'
+
+    - name: 'Run E2E Test Suite'
+      shell: bash
+      env:
+        DB_BACKEND: '${{ inputs.db-backend }}'
+        HAS_GCP_AUTH: '${{ inputs.has-gcp-auth }}'
+        GCP_PROJECT_ID: '${{ inputs.gcp-project-id }}'
+        SPANNER_INSTANCE: '${{ inputs.spanner-instance }}'
+        XMC_SCREENSHOTS_DIR: '${{ github.workspace }}/e2e-screenshots'
+        PLAYWRIGHT_HOST_PLATFORM_OVERRIDE: 'ubuntu24.04-x64'
+      run: |
+        mkdir -p "${XMC_SCREENSHOTS_DIR}"
+        if [ "${HAS_GCP_AUTH}" = "true" ] && [ -n "${GCP_PROJECT_ID}" ]; then
+          export XMC_KIND_NODE_IMAGE="us-docker.pkg.dev/${GCP_PROJECT_ID}/xmc/kindest-node:v1.33.1"
+        fi
+        exec python3 test/e2e/runner.py \
+          --db-backend "${DB_BACKEND}" \
+          --screenshots-dir "${XMC_SCREENSHOTS_DIR}"
+
+    - name: 'Save Bazel Repository Cache'
+      uses: 'actions/cache/save@d4323d4df104b026a6aa633fdb11d772146be0bf' # v4.2.2
+      if: inputs.db-backend == 'spanner' && (github.ref == 'refs/heads/main' || steps.cache-bazel-repo-restore.outputs.cache-matched-key == '') && steps.cache-bazel-repo-restore.outputs.cache-hit != 'true'
+      with:
+        path: ~/.cache/bazel-repo
+        key: bazel-repo-${{ runner.os }}-${{ hashFiles('MODULE.bazel', 'MODULE.bazel.lock', 'go.mod', 'go.sum') }}
+
+    # Do not save bazel-disk here: run-backend-tests owns bazel-disk-v4 on main.
+    # Saving from both E2E matrix jobs raced on the same key and polluted the unit-test cache
+    # with multi-GB OCI image layers, pushing repo cache usage over GitHub's 10 GB cap.
+
+    - name: 'Upload E2E Screenshots & Diagnostic Logs'
+      if: always()
+      uses: 'actions/upload-artifact@4cec3d8aa04e39d1a68397de0c4cd6fb9dce8ec1' # v4.6.1
+      with:
+        name: 'e2e-artifacts-${{ inputs.db-backend }}'
+        path: '${{ github.workspace }}/e2e-screenshots/'
+        if-no-files-found: ignore
+        retention-days: 14

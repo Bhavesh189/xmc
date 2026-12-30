@@ -147,3 +147,34 @@ func TestNilMetric_IsValid(t *testing.T) {
 		t.Errorf("expected error for Metric with nil inner proto, got nil")
 	}
 }
+
+func TestIsValidMetricName(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+		want  bool
+	}{
+		{name: "ascii_letters_and_digits", input: "aZ09", want: true},
+		{name: "underscore", input: "_", want: true},
+		{name: "dot", input: ".", want: true},
+		{name: "hyphen", input: "-", want: true},
+		{name: "slash", input: "/", want: true},
+		{name: "combined_allowed_chars", input: "eval/loss-v1_2.0", want: true},
+		{name: "max_length_255", input: strings.Repeat("a", MaxMetricNameLen), want: true},
+		{name: "over_max_length_256", input: strings.Repeat("a", MaxMetricNameLen+1), want: false},
+		{name: "empty", input: "", want: false},
+		{name: "inner_space", input: "eval loss", want: false},
+		{name: "leading_space", input: " loss", want: false},
+		{name: "trailing_space", input: "loss ", want: false},
+		{name: "multibyte_utf8", input: "eval/精度", want: false},
+		{name: "colon", input: "eval:loss", want: false},
+		{name: "control_char", input: "acc\x00uracy", want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := IsValidMetricName(tt.input); got != tt.want {
+				t.Errorf("IsValidMetricName(%q) = %v, want %v", tt.input, got, tt.want)
+			}
+		})
+	}
+}

@@ -57,6 +57,30 @@ type batchStorage struct {
 	fatalWhenStopped map[int64]bool
 }
 
+type batchOpsTx struct {
+	s *batchStorage
+}
+
+func (o *batchOpsTx) AddWorkUnitOperation(ctx context.Context, xid, wid int64, metadata *msgpb.OperationMetadata) (*lropb.Operation, error) {
+	o.s.operations = append(o.s.operations, metadata)
+	if err := o.s.operationErrs[metadata.GetTarget()]; err != nil {
+		return nil, err
+	}
+	return &lropb.Operation{Name: validator.ConstructOperationName(xid, wid, fmt.Sprintf("%08d-0000-0000-0000-000000000000", wid))}, nil
+}
+
+func (o *batchOpsTx) AddWorkUnitOperations(ctx context.Context, inputs []storage.WorkUnitOperationInput) ([]*lropb.Operation, error) {
+	ops := make([]*lropb.Operation, len(inputs))
+	for i, input := range inputs {
+		op, err := o.AddWorkUnitOperation(ctx, input.XID, input.WID, input.Metadata)
+		if err != nil {
+			return nil, err
+		}
+		ops[i] = op
+	}
+	return ops, nil
+}
+
 func (s *batchStorage) RunInTransaction(ctx context.Context, fn func(ctx context.Context, tx *storage.Transaction) error) error {
 	s.txCalls++
 	if err := ctx.Err(); err != nil {
@@ -64,6 +88,7 @@ func (s *batchStorage) RunInTransaction(ctx context.Context, fn func(ctx context
 	}
 	return s.MockStorage.RunInTransaction(ctx, func(ctx context.Context, tx *storage.Transaction) error {
 		tx.WorkUnits = s
+		tx.Operations = &batchOpsTx{s: s}
 		return fn(ctx, tx)
 	})
 }
@@ -108,11 +133,7 @@ func (s *batchStorage) UpdateWorkUnitOperation(ctx context.Context, update *stor
 }
 
 func (s *batchStorage) AddWorkUnitOperation(ctx context.Context, xid, wid int64, metadata *msgpb.OperationMetadata) (*lropb.Operation, error) {
-	s.operations = append(s.operations, metadata)
-	if err := s.operationErrs[metadata.GetTarget()]; err != nil {
-		return nil, err
-	}
-	return &lropb.Operation{Name: validator.ConstructOperationName(xid, wid, fmt.Sprintf("%08d-0000-0000-0000-000000000000", wid))}, nil
+	return nil, errors.New("standalone post-commit AddWorkUnitOperation must not be called by BatchCreateWorkUnits")
 }
 
 // newBatchStorage returns storage holding the LAUNCHING STUDY experiment 123, whose next work unit
@@ -266,6 +287,12 @@ func TestBatchCreateWorkUnits_Rejections(t *testing.T) {
 		}), wantCode: codes.InvalidArgument, wantErrSub: "requests[1]"},
 		{name: "missing trial ID", req: batchRequest(1, func(r *msgpb.BatchCreateWorkUnitsRequest) { r.Requests[0].WorkUnit.TrialId = "" }), wantCode: codes.InvalidArgument},
 		{name: "unknown execution environment", opts: []testServerOpt{withConfig(&config.Config{DefaultExecutionEnvironment: "unknown"})}, wantCode: codes.Internal, wantErrSub: "requests[0]"},
+		{name: "preemption protection while the flag is off", req: batchRequest(2, func(r *msgpb.BatchCreateWorkUnitsRequest) {
+			r.Requests[1].WorkUnit.Executable = protectedExecutable(1)
+		}), wantCode: codes.FailedPrecondition, wantErrSub: "requests[1]: preemption_protection is disabled on this cluster"},
+		{name: "preemption protection on an ineligible spec", opts: []testServerOpt{withConfig(preemptionProtectionConfig(true))}, req: batchRequest(2, func(r *msgpb.BatchCreateWorkUnitsRequest) {
+			r.Requests[1].WorkUnit.Executable = protectedExecutable(0)
+		}), wantCode: codes.InvalidArgument, wantErrSub: "requests[1]: preemption_protection cannot be enabled"},
 		{name: "storage failure", storage: func() *batchStorage {
 			st := newBatchStorage("test@example.com")
 			st.InsertWorkUnitsErr = errors.New("insert failed")
@@ -323,6 +350,26 @@ func TestBatchCreateWorkUnits_Rejections(t *testing.T) {
 				t.Errorf("rejected request inserted %d work units and made %d enqueue calls, want none", len(st.InsertedWorkUnits), actuator.EnqueueBatchCalls)
 			}
 		})
+	}
+}
+
+func TestBatchCreateWorkUnits_AcceptsEligiblePreemptionProtection(t *testing.T) {
+	st := newBatchStorage("test@example.com")
+	server := newBatchServer(t, st, &tq.FakeClient{}, withConfig(preemptionProtectionConfig(true)))
+	req := batchRequest(2, func(r *msgpb.BatchCreateWorkUnitsRequest) {
+		r.Requests[1].WorkUnit.Executable = protectedExecutable(1)
+	})
+
+	if _, err := server.BatchCreateWorkUnits(context.Background(), req); err != nil {
+		t.Fatalf("BatchCreateWorkUnits() failed: %v", err)
+	}
+
+	var got []bool
+	for _, wu := range st.InsertedWorkUnits {
+		got = append(got, wu.GetExecutable().GetJobset().GetJobs()[0].GetPreemptionProtection())
+	}
+	if diff := cmp.Diff([]bool{false, true}, got); diff != "" {
+		t.Errorf("inserted preemption_protection values mismatch (-want +got):\n%s", diff)
 	}
 }
 
@@ -426,15 +473,6 @@ func TestBatchCreateWorkUnits_PartialSchedulingFailure(t *testing.T) {
 			wantFATAL:  []int64{5, 6}, wantStopped: 2, wantStoppedWID: 6,
 		},
 		{
-			name: "operation fails for one work unit",
-			mutate: func(st *batchStorage, _ *tq.FakeClient) {
-				st.operationErrs = map[string]error{"experiments/123/workUnits/6": errors.New("operation write failed")}
-			},
-			wantTasks:  2,
-			wantFailed: "1 of 3 work units were created but could not be scheduled: experiments/123/workUnits/6:",
-			wantFATAL:  []int64{6}, wantStopped: 0,
-		},
-		{
 			name: "created work unit name cannot be parsed",
 			mutate: func(st *batchStorage, _ *tq.FakeClient) {
 				st.NextWorkUnitID = -5
@@ -461,6 +499,22 @@ func TestBatchCreateWorkUnits_PartialSchedulingFailure(t *testing.T) {
 			}
 			checkCompensation(t, st, tt.wantFATAL, tt.wantStopped, tt.wantStoppedWID)
 		})
+	}
+}
+
+func TestBatchCreateWorkUnits_OperationInsertFailureAbortsBeforeEnqueue(t *testing.T) {
+	st := newBatchStorage("test@example.com")
+	st.operationErrs = map[string]error{"experiments/123/workUnits/6": errors.New("operation write failed")}
+	actuator := &tq.FakeClient{}
+	resp, err := newBatchServer(t, st, actuator).BatchCreateWorkUnits(context.Background(), batchRequest(3, nil))
+	if resp != nil || status.Code(err) != codes.Internal || actuator.EnqueueBatchCalls != 0 || st.UpdateWorkUnitOperationCalls != 0 {
+		t.Fatalf("got (%v, %v, enqueues=%d, stopped=%d), want Internal with 0 enqueues and 0 stops", resp, err, actuator.EnqueueBatchCalls, st.UpdateWorkUnitOperationCalls)
+	}
+
+	if err := newBatchServer(t, newBatchStorage("test@example.com"), actuator).WorkUnitHandler.actuateCreatedWorkUnits(
+		context.Background(), 123, msgpb.Priority_HIGH, []*msgpb.WorkUnit{{Name: "experiments/123/workUnits/1"}}, nil, "test@example.com",
+	); !errors.Is(err, grpcerr.ErrInternal) {
+		t.Errorf("actuateCreatedWorkUnits(mismatched ops) = %v, want %v", err, grpcerr.ErrInternal)
 	}
 }
 

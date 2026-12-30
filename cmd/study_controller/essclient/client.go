@@ -163,12 +163,25 @@ func (c *Client) UpdateExperimentLaunchState(ctx context.Context, name string, l
 	})
 }
 
-// CompleteStudyFinalization clears study_finalization_pending for a finalized STUDY experiment in ESS.
-func (c *Client) CompleteStudyFinalization(ctx context.Context, name string) (*spb.Experiment, error) {
+// CompleteStudyFinalization clears study_finalization_pending and persists result for a finalized
+// STUDY experiment in ESS.
+func (c *Client) CompleteStudyFinalization(ctx context.Context, name string, result *spb.StudyResult) (*spb.Experiment, error) {
 	if c == nil || c.ess == nil {
 		return nil, errors.New("ess client is not initialized")
 	}
-	return c.ess.CompleteStudyFinalization(ctx, &spb.CompleteStudyFinalizationRequest{Name: name})
+	return c.ess.CompleteStudyFinalization(ctx, &spb.CompleteStudyFinalizationRequest{
+		Name:        name,
+		StudyResult: result,
+	})
+}
+
+// RecordStudyReconcileHeartbeat records the latest healthy reconcile heartbeat for a STUDY experiment in ESS.
+func (c *Client) RecordStudyReconcileHeartbeat(ctx context.Context, name string) error {
+	if c == nil || c.ess == nil {
+		return errors.New("ess client is not initialized")
+	}
+	_, err := c.ess.RecordStudyReconcileHeartbeat(ctx, &spb.RecordStudyReconcileHeartbeatRequest{Name: name})
+	return err
 }
 
 // Close closes the underlying gRPC connection.

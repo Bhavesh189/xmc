@@ -182,6 +182,7 @@ py_test(
         "//deploy/ctk_v2:blueprint",
         "//deploy/helm:chart",
         "//deploy/profiles/stable-2026b/components/hpo:chart",
+        "//deploy/profiles/stable-2026b/components/ingestion-gateway:chart",
     ],
     imports = [
         ".",
@@ -486,6 +487,22 @@ py_test(
         "../..",
     ],
     main = "redis_in_cluster_test.py",
+    tags = [
+        "local",
+        "manual",
+    ],
+    deps = [":chart_test_lib"],
+)
+
+py_test(
+    name = "local_limit_range_test",
+    srcs = ["local_limit_range_test.py"],
+    data = ["//deploy/helm:chart"],
+    imports = [
+        ".",
+        "../..",
+    ],
+    main = "local_limit_range_test.py",
     tags = [
         "local",
         "manual",

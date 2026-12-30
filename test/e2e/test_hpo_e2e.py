@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Opt-in HPO KinD E2E Suite covering walking-skeleton scenarios S1.1 and S1.2."""
+"""Opt-in HPO KinD E2E Suite covering walking-skeleton scenarios S1.1, S1.2, and S1.3."""
 
 from __future__ import annotations
 
@@ -33,7 +33,8 @@ from test.e2e.lib.config import (
 )
 from test.e2e.lib.dev_token import fetch_dex_oidc_token
 from test.e2e.lib.hpo_deployer import CLICKHOUSE_SERVICE_HOST, PROFILE_RELEASE_NAME, XMC_NAMESPACE
-from test.e2e.lib.jobset_verifier import DEFAULT_KUBE_CONTEXT, DEFAULT_QUEUE_NAME, E2E_IMAGE
+from test.e2e.lib.hpo_s1_3 import run_s1_3_scenarios, stop_study_launch, submit_study_config
+from test.e2e.lib.jobset_verifier import DEFAULT_KUBE_CONTEXT, E2E_IMAGE
 from test.e2e.lib.polling import TransientProbeError, poll_until
 
 logger = logging.getLogger("xmc_hpo_e2e")
@@ -217,24 +218,12 @@ def _submit_study_via_sdk(title: str, max_trial_budget: int) -> int:
         max_parallel_trials=1,
         algorithm="RANDOM_SEARCH",
     )
-    with xm_cloud.create_experiment(experiment_title=title) as experiment:
-        spec = xm_cloud.KubernetesJobExecutor.Spec()
-        [exe] = experiment.package([xm.container(image_path=E2E_IMAGE, executor_spec=spec)])
-        executor = xm_cloud.KubernetesJobExecutor(
-            requirements=xm.JobRequirements(cpu=0.1, ram=64 * xm.MiB)
-        )
-        job = xm.Job(
-            executable=exe,
-            executor=executor,
-            args=["sh", "-c", f"echo lr={xm_cloud.param('lr')}; sleep 30"],
-        )
-        settings = xm_cloud.WorkUnitSettings(
-            scheduling_constraints=xm_cloud.SchedulingConstraints(queue_name=DEFAULT_QUEUE_NAME)
-        )
-        experiment.add_and_wait(
-            xm_cloud.study(job=job, study_config=study_proto, settings=settings)
-        )
-        return int(experiment.experiment_id)
+    cmd = f"echo lr={xm_cloud.param('lr')}; sleep 30"
+    return submit_study_config(
+        title,
+        study_proto,
+        lambda exe, ex: xm.Job(executable=exe, executor=ex, args=["sh", "-c", cmd]),
+    )
 
 
 def assert_controller_identity_boundaries(ctx: str, grpc_endpoint: str, xid: int) -> None:
@@ -242,7 +231,12 @@ def assert_controller_identity_boundaries(ctx: str, grpc_endpoint: str, xid: int
     import grpc
     from google.protobuf import struct_pb2
     from xmanager_cloud.experiment_state_server import experiment_state_api, grpc_auth
-    from xmanager_cloud.experiment_state_server.proto import api_pb2, api_pb2_grpc, work_unit_pb2
+    from xmanager_cloud.experiment_state_server.proto import (
+        api_pb2,
+        api_pb2_grpc,
+        status_pb2,
+        work_unit_pb2,
+    )
 
     deploy_json = json.loads(
         _kubectl(ctx, "get", "deployment/experiment-state-server-deployment", "-o", "json").stdout
@@ -253,14 +247,27 @@ def assert_controller_identity_boundaries(ctx: str, grpc_endpoint: str, xid: int
 
     parent = f"experiments/{xid}"
     with experiment_state_api.ExperimentStateGRpcApi(endpoint=grpc_endpoint) as ess:
+        # Request validation runs before the STUDY check, so send an otherwise valid work unit.
+        study = ess.get_experiment(api_pb2.GetExperimentRequest(name=parent), timeout=15.0)
         req = api_pb2.CreateWorkUnitRequest(
             parent=parent,
-            work_unit=work_unit_pb2.WorkUnit(work_unit_type=work_unit_pb2.WorkUnit.STANDARD),
+            work_unit=work_unit_pb2.WorkUnit(
+                work_unit_type=work_unit_pb2.WorkUnit.STANDARD,
+                executable=study.study_config.trial_template.executable,
+            ),
         )
         _assert_grpc_error(
             lambda: ess.create_work_unit(req, timeout=15.0),
             grpc.StatusCode.FAILED_PRECONDITION,
             "CreateWorkUnit(STUDY)",
+        )
+        complete_req = api_pb2.UpdateExperimentLaunchStateRequest(
+            name=parent, launch_state=status_pb2.ExperimentStatus.COMPLETED
+        )
+        _assert_grpc_error(
+            lambda: ess.update_experiment_launch_state(complete_req, timeout=15.0),
+            grpc.StatusCode.FAILED_PRECONDITION,
+            "UpdateExperimentLaunchState(STUDY, COMPLETED)",
         )
 
     raw_channel = grpc_auth.create_grpc_channel(grpc_endpoint)
@@ -357,7 +364,7 @@ def verify_s1_1_negative_gates(ctx: str, workspace_root: str) -> None:
 
 
 def run_hpo_e2e() -> None:
-    """Executes the full S1.1 + S1.2 HPO walking-skeleton E2E suite."""
+    """Executes the full S1.1 + S1.2 + S1.3 HPO walking-skeleton E2E suite."""
     from xmanager_cloud.experiment_state_server import experiment_state_api
     from xmanager_cloud.experiment_state_server.proto import api_pb2
 
@@ -383,6 +390,8 @@ def run_hpo_e2e() -> None:
         assert_study_persisted(exp)
         assert_controller_identity_boundaries(ctx, ep, xid)
         verify_s1_2_vizier_and_restart_idempotency(ctx, xid)
+        stop_study_launch(ep, xid)
+        run_s1_3_scenarios(ctx, ep)
         verify_s1_1_negative_gates(ctx, workspace_root)
 
 
@@ -390,7 +399,7 @@ def main() -> int:
     """Entrypoint for the HPO KinD E2E test suite."""
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
     run_hpo_e2e()
-    logger.info("HPO KinD E2E suite (S1.1 + S1.2) passed.")
+    logger.info("HPO KinD E2E suite (S1.1 + S1.2 + S1.3) passed.")
     return 0
 
 

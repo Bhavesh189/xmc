@@ -16,9 +16,11 @@
 """Tool for analyzing git diff size against repository PR thresholds."""
 
 import argparse
+import io
 import re
 import subprocess
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO
 
@@ -33,6 +35,13 @@ from tools.common.tool_utils import HandledError, run_tool  # noqa: E402
 PROD_THRESHOLD = 400
 TOTAL_CODE_THRESHOLD = 1000
 DOC_THRESHOLD = 1000
+
+# Non-blocking per-file length warning limits (lines) and growth threshold.
+FILE_LENGTH_WARNING_LIMITS: dict[str, int] = {
+    "prod": 400,
+    "test": 800,
+}
+FILE_LENGTH_GROWTH_THRESHOLD = 25
 
 # Prefix git inspects for NUL bytes when deciding whether a file is binary.
 _BINARY_SNIFF_BYTES = 8000
@@ -180,9 +189,190 @@ def get_diff_entries(diff_spec: str | None = None) -> list[tuple[int, str]]:
     return entries + get_untracked_entries(diff_paths, repo_root)
 
 
+@dataclass(frozen=True)
+class ChangedFile:
+    """A non-deleted changed file with its pre-PR path (None for new/copied files)."""
+
+    new_path: str
+    old_path: str | None
+
+
+@dataclass(frozen=True)
+class FileLengthWarning:
+    """A non-blocking warning for a file exceeding its length threshold."""
+
+    path: str
+    category: str
+    limit: int
+    before_lines: int
+    current_lines: int
+    growth: int
+
+    @property
+    def message(self) -> str:
+        """Returns the human-readable warning message for CI annotations."""
+        return (
+            f"{self.path} is {self.current_lines} lines "
+            f"(+{self.growth}; {self.category} warning limit: {self.limit}). "
+            "Large files often hide SRP or DRY problems: check this one for mixed "
+            "responsibilities and duplicated logic. Don't split it just to reduce "
+            "the line count. See .agents/rules/core_engineering.md."
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializes the warning into a JSON-compatible dictionary."""
+        return {
+            "path": self.path,
+            "category": self.category,
+            "limit": self.limit,
+            "before_lines": self.before_lines,
+            "current_lines": self.current_lines,
+            "growth": self.growth,
+            "message": self.message,
+        }
+
+
+def _run_name_status_z(diff_spec: str | None, repo_root: Path) -> str:
+    """Returns NUL-separated stdout of `git diff --name-status -M -z [diff_spec]`."""
+    cmd = ["git", "-c", "core.quotePath=false", "diff", "--name-status", "-M", "-z"]
+    if diff_spec:
+        cmd.append(diff_spec)
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, check=True, cwd=repo_root)
+    except subprocess.CalledProcessError as e:
+        raise HandledError(
+            f"Failed to list changed files: {e.stderr.strip()}",
+            "Verify that you are inside a valid git workspace and base ref exists.",
+        ) from e
+    return res.stdout
+
+
+def _parse_name_status_z(output: str) -> tuple[list[ChangedFile], set[str]]:
+    """Parses NUL-separated `git diff --name-status -M -z` output.
+
+    Returns non-deleted ChangedFile entries and all destination paths seen in the diff
+    (including deleted paths) so untracked files are not duplicated.
+    """
+    tokens = [tok for tok in output.split("\0") if tok]
+    changed: list[ChangedFile] = []
+    seen_paths: set[str] = set()
+    idx = 0
+    while idx < len(tokens):
+        code = tokens[idx][:1]
+        if code in ("R", "C"):
+            if idx + 2 >= len(tokens):
+                break
+            old_path, new_path = tokens[idx + 1], tokens[idx + 2]
+            idx += 3
+            seen_paths.add(new_path)
+            changed.append(
+                ChangedFile(new_path=new_path, old_path=old_path if code == "R" else None)
+            )
+            continue
+        if idx + 1 >= len(tokens):
+            break
+        path = tokens[idx + 1]
+        idx += 2
+        seen_paths.add(path)
+        if code == "D":
+            continue
+        changed.append(ChangedFile(new_path=path, old_path=None if code == "A" else path))
+    return changed, seen_paths
+
+
+def _resolve_base_revision(diff_spec: str | None, repo_root: Path) -> str:
+    """Resolves the git revision representing pre-PR file contents for diff_spec."""
+    if not diff_spec:
+        return ""
+    if "..." in diff_spec:
+        left, right = diff_spec.split("...", 1)
+        cmd = ["git", "merge-base", left or "HEAD", right or "HEAD"]
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True, check=True, cwd=repo_root)
+        except subprocess.CalledProcessError as e:
+            raise HandledError(
+                f"Failed to resolve merge-base for '{diff_spec}': {e.stderr.strip()}",
+                "Verify that you are inside a valid git workspace and base ref exists.",
+            ) from e
+        return res.stdout.strip()
+    if ".." in diff_spec:
+        left, _ = diff_spec.split("..", 1)
+        return left or "HEAD"
+    return diff_spec
+
+
+def _count_base_lines(base_rev: str, old_path: str, repo_root: Path) -> int:
+    """Returns the line count of old_path at base_rev (or the index if base_rev is empty)."""
+    spec = f"{base_rev}:{old_path}"
+    try:
+        res = subprocess.run(["git", "show", spec], capture_output=True, check=True, cwd=repo_root)
+    except subprocess.CalledProcessError as e:
+        stderr = e.stderr.decode("utf-8", errors="replace").strip() if e.stderr else ""
+        raise HandledError(
+            f"Failed to read base file '{spec}': {stderr}",
+            "Verify that the base revision exists locally (e.g. run `git fetch origin`).",
+        ) from e
+    return _count_stream_lines(io.BytesIO(res.stdout))
+
+
+def evaluate_file_length_warning(
+    path: str,
+    category: str,
+    before_lines: int,
+    current_lines: int,
+) -> FileLengthWarning | None:
+    """Evaluates whether a changed file triggers a non-blocking file-length warning."""
+    limit = FILE_LENGTH_WARNING_LIMITS.get(category)
+    if limit is None or current_lines <= limit:
+        return None
+    growth = current_lines - before_lines
+    if before_lines > limit and growth <= FILE_LENGTH_GROWTH_THRESHOLD:
+        return None
+    return FileLengthWarning(
+        path=path,
+        category=category,
+        limit=limit,
+        before_lines=before_lines,
+        current_lines=current_lines,
+        growth=growth,
+    )
+
+
+def collect_file_length_warnings(diff_spec: str | None, repo_root: Path) -> list[dict[str, Any]]:
+    """Collects non-blocking file-length warnings for changed and untracked files."""
+    changed, seen_paths = _parse_name_status_z(_run_name_status_z(diff_spec, repo_root))
+    for path in list_untracked_files(repo_root):
+        if path not in seen_paths:
+            changed.append(ChangedFile(new_path=path, old_path=None))
+
+    base_rev: str | None = None
+    warnings: list[FileLengthWarning] = []
+    for entry in sorted(changed, key=lambda item: item.new_path):
+        category = classify_file(entry.new_path)
+        limit = FILE_LENGTH_WARNING_LIMITS.get(category)
+        if limit is None:
+            continue
+        current_lines = count_added_lines(repo_root / entry.new_path)
+        if current_lines <= limit:
+            continue
+        if entry.old_path is None:
+            before_lines = 0
+        else:
+            if base_rev is None:
+                base_rev = _resolve_base_revision(diff_spec, repo_root)
+            before_lines = _count_base_lines(base_rev, entry.old_path, repo_root)
+        warning = evaluate_file_length_warning(
+            entry.new_path, category, before_lines, current_lines
+        )
+        if warning is not None:
+            warnings.append(warning)
+    return [warning.to_dict() for warning in warnings]
+
+
 def analyze_diff_size(args: argparse.Namespace) -> dict[str, Any]:
     """Evaluates diff size against mandatory PR sizing thresholds."""
     entries = get_diff_entries(args.base_ref)
+    file_length_warnings = collect_file_length_warnings(args.base_ref, _find_repo_root())
 
     prod, test, doc, gen = 0, 0, 0, 0
     for added, path in entries:
@@ -228,6 +418,12 @@ def analyze_diff_size(args: argparse.Namespace) -> dict[str, Any]:
         "threshold_exceeded": should_split,
         "exceeded_reasons": exceeded_reasons,
         "should_trigger_split_verifier": should_split,
+        "file_length_thresholds": {
+            "prod_lines": FILE_LENGTH_WARNING_LIMITS["prod"],
+            "test_lines": FILE_LENGTH_WARNING_LIMITS["test"],
+            "growth_lines": FILE_LENGTH_GROWTH_THRESHOLD,
+        },
+        "file_length_warnings": file_length_warnings,
     }
 
 

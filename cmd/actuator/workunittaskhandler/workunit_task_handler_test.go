@@ -11,6 +11,9 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+
+//revive:disable:file-length-limit -- comprehensive WorkUnit task handler unit tests; TODO: split by scenario
+
 package workunittaskhandler
 
 import (
@@ -23,6 +26,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/tink-crypto/tink-go/v2/jwt"
 	"google.golang.org/api/googleapi"
@@ -36,7 +40,9 @@ import (
 	"k8s.io/utils/ptr"
 	essmsgpb "xmanager_cloud/api/protos/experiment"
 	actuatortaskpb "xmanager_cloud/api/protos/task_queue"
+	"xmanager_cloud/cmd/actuator/actuationerrors"
 	"xmanager_cloud/cmd/actuator/pausescheduling"
+	"xmanager_cloud/internal/grpcerr"
 	"xmanager_cloud/internal/security/securitytest"
 )
 
@@ -1313,9 +1319,9 @@ func TestIsRetryableError(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := isRetryableError(tc.err)
+			got := actuationerrors.IsRetryable(tc.err)
 			if got != tc.want {
-				t.Errorf("isRetryableError(%v) = %v, want %v", tc.err, got, tc.want)
+				t.Errorf("actuationerrors.IsRetryable(%v) = %v, want %v", tc.err, got, tc.want)
 			}
 		})
 	}
@@ -1455,5 +1461,42 @@ func TestHandleActuatorPayload_PauseHandler_ResumedOnResumptionTime(t *testing.T
 	}
 	if k8sClient.createCalls != 1 {
 		t.Errorf("k8sClient.CreateWorkUnit called %d times, want 1", k8sClient.createCalls)
+	}
+}
+
+func TestHandleWorkUnitRedisTask_DatabaseErrorRetryability(t *testing.T) {
+	testCases := []struct {
+		name        string
+		k8sErr      error
+		wantRetried bool
+	}{
+		{name: "spanner_unavailable", k8sErr: fmt.Errorf("read: %w", grpcerr.ErrUnavailable), wantRetried: true},
+		{name: "spanner_aborted", k8sErr: fmt.Errorf("tx: %w", grpcerr.ErrAborted), wantRetried: true},
+		{name: "postgres_serialization_failure", k8sErr: fmt.Errorf("pg: %w", &pgconn.PgError{Code: "40001"}), wantRetried: true},
+		{name: "postgres_connection_exception", k8sErr: fmt.Errorf("pg: %w", &pgconn.PgError{Code: "08006"}), wantRetried: true},
+		{name: "permanent_invalid_argument", k8sErr: fmt.Errorf("invalid: %w", grpcerr.ErrInvalidArgument), wantRetried: false},
+	}
+
+	payload := []byte(`{
+		"kind": "WORK_UNIT_ACTUATION_REQUEST",
+		"target": "experiments/12345/workUnits/678/executions/1",
+		"action": {"create": {}},
+		"metadata": {},
+		"createTime": "2025-10-29T10:00:00Z"
+	}`)
+	signature := issueTestJWT(t, validJWTOptions(payload, testAudience, testServiceAccount))
+	redisMsg := fmt.Sprintf(`{"payload": %q, "signature": %q, "oidcToken": "valid-token"}`, base64.StdEncoding.EncodeToString(payload), signature)
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			handler := newTestTaskHandler(t, withK8sClient(&mockK8sClient{err: tc.k8sErr}))
+			result := handler.HandleWorkUnitRedisTask(context.Background(), "test-worker", redisMsg)
+			if result.WasRunSuccessful {
+				t.Errorf("WasRunSuccessful = true, want false")
+			}
+			if result.ShouldBeRetried != tc.wantRetried {
+				t.Errorf("ShouldBeRetried = %v, want %v (err=%v)", result.ShouldBeRetried, tc.wantRetried, result.Error)
+			}
+		})
 	}
 }

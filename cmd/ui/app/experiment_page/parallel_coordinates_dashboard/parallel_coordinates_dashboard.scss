@@ -1,0 +1,85 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+.study-dashboard-container {
+  min-width: 0;
+  width: 100%;
+}
+.parallel-chart-scroll {
+  width: 100%;
+  overflow-x: auto;
+}
+.parallel-chart-canvas {
+  min-width: 520px;
+}
+.bar-row {
+  min-width: 0;
+  padding: 0 12px;
+}
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+}
+.refresh-btn {
+  margin-left: auto;
+  flex-shrink: 0;
+}
+.trajectories-table {
+  th.mat-mdc-header-cell,
+  td.mat-mdc-cell {
+    white-space: nowrap;
+  }
+}
+.pin-col {
+  width: 56px;
+  white-space: nowrap;
+}
+.pin-btn {
+  color: #9aa0a6;
+  opacity: 0.6;
+}
+.pin-btn-active {
+  color: #174ea6;
+  opacity: 1;
+}
+.trajectory-row {
+  cursor: pointer;
+  &:focus-visible {
+    outline: 2px solid #1a73e8;
+    outline-offset: -2px;
+  }
+}
+.trajectory-row-hovered {
+  background: #f1f6fe;
+}
+.trajectory-row-pinned {
+  background: #e8f0fe;
+  box-shadow: inset 4px 0 0 #174ea6;
+}
+@media (max-width: 960px) {
+  .bar-row {
+    gap: 6px;
+    padding: 0 8px;
+  }
+  .trajectories-table-scroll {
+    overflow-x: auto;
+    max-width: 100%;
+  }
+  .paginator {
+    justify-content: flex-start;
+  }
+}

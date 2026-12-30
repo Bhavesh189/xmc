@@ -250,6 +250,7 @@ class ExperimentStateGRpcApiTest(unittest.TestCase):
             "GetCurrentWorkUnitExecution",
             "GetExperimentStatus",
             "ListWorkUnitExecutions",
+            "RecordStudyReconcileHeartbeat",
             "RestartWorkUnit",
             "StopWorkUnit",
         }

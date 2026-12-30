@@ -42,17 +42,24 @@ from tools.common.tool_utils import (
     _bootstrap_venv,
     _resolve_profile_chart,
     build_and_push_images,
+    captured_text,
+    clean_str,
     component_profile_status,
     configure_docker_auth,
     deploy_component_profile,
     ensure_venv,
     extract_migration_version,
+    kube_context_for_cluster,
     load_and_validate_config,
     log_info,
     parse_bool_flag,
+    parse_optional_bool,
     parse_positive_int,
     parse_yaml_vars,
     positive_int_arg,
+    read_profile_release_status,
+    resolve_bool_option,
+    resolve_str_option,
     run_command,
     run_tool,
     schema_version_label,
@@ -871,6 +878,32 @@ class TestComponentProfileAndFlags(unittest.TestCase):
         self.assertFalse(parse_bool_flag("false"))
         self.assertFalse(parse_bool_flag("0"))
         self.assertFalse(parse_bool_flag(None))
+
+    def test_shared_option_and_subprocess_helpers(self):
+        self.assertTrue(parse_optional_bool(True))
+        self.assertTrue(parse_optional_bool(1))
+        self.assertFalse(parse_optional_bool(0))
+        self.assertTrue(parse_optional_bool(" on "))
+        self.assertFalse(parse_optional_bool("off"))
+        self.assertIsNone(parse_optional_bool("maybe"))
+        self.assertIsNone(parse_optional_bool(None))
+        self.assertEqual(clean_str("  abc  "), "abc")
+        self.assertIsNone(clean_str("   "))
+        self.assertIsNone(clean_str(None))
+        self.assertTrue(resolve_bool_option(None, "maybe", "yes", default=False))
+        self.assertFalse(resolve_bool_option(None, "unknown", default=False))
+        self.assertEqual(resolve_str_option(None, "  ", "picked", default="d"), "picked")
+        self.assertEqual(resolve_str_option(None, "", default="d"), "d")
+        self.assertEqual(kube_context_for_cluster("xmc-dev"), "kind-xmc-dev")
+        self.assertEqual(captured_text(b"hi \xff"), "hi \ufffd")
+        self.assertEqual(captured_text("ok"), "ok")
+        self.assertEqual(captured_text(None), "")
+        with tempfile.TemporaryDirectory() as tmp:
+            pyaml = Path(tmp) / "profile.yaml"
+            pyaml.write_text("name: p\nstatus: preview\n", encoding="utf-8")
+            self.assertEqual(read_profile_release_status(pyaml), PROFILE_STATUS_PREVIEW)
+            pyaml.write_text("name: p\n", encoding="utf-8")
+            self.assertEqual(read_profile_release_status(pyaml), PROFILE_STATUS_STABLE)
 
     @patch("tools.common.tool_utils.run_command")
     def test_deploy_component_profile_default(self, mock_run):

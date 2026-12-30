@@ -103,7 +103,10 @@ func (s *Storage) newTransaction(spannerTx *spanner.ReadWriteTransaction) *stora
 	return &storage.Transaction{
 		WorkUnits:      s.WorkUnitRepository.WithTx(spannerTx),
 		Experiments:    s.ExperimentRepository.WithTx(spannerTx),
+		Artifacts:      s.ArtifactRepository.WithTx(spannerTx),
+		Charts:         s.DashboardRepository.WithTx(spannerTx),
 		XIDs:           s.XIDRepository.WithTx(spannerTx),
+		Operations:     s.OperationRepository.WithTx(spannerTx),
 		StatusMessages: s.StatusMessageRepository.WithTx(spannerTx),
 		StatusHistory:  s.StatusHistoryRepository.WithTx(spannerTx),
 		PauseState:     s.pauseStateRepository.WithTx(spannerTx),

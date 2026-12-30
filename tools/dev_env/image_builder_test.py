@@ -82,7 +82,7 @@ class ImageBuilderTest(unittest.TestCase):
                 "experiment_state_server_image:latest",
             ),
         )
-        self.assertEqual(specs[1], ("cmd/ui", "ui_image_tarball", "ui_image:latest"))
+        self.assertEqual(specs[1], ("cmd/ui", "ui_image_tarball", "ui-image:latest"))
         self.assertEqual(
             specs[2],
             ("cmd/custom_svc", "custom_svc_image_tarball", "custom_svc_image:latest"),
@@ -91,7 +91,7 @@ class ImageBuilderTest(unittest.TestCase):
     def test_get_service_specs_deduplicates(self) -> None:
         specs = self.builder.get_service_specs(services=["ui", "ui", "actuator"])
         self.assertEqual(len(specs), 2)
-        self.assertEqual(specs[0], ("cmd/ui", "ui_image_tarball", "ui_image:latest"))
+        self.assertEqual(specs[0], ("cmd/ui", "ui_image_tarball", "ui-image:latest"))
         self.assertEqual(
             specs[1], ("cmd/actuator", "actuator_image_tarball", "actuator_image:latest")
         )
@@ -126,7 +126,7 @@ class ImageBuilderTest(unittest.TestCase):
             images,
             [
                 "experiment_state_server_image:latest",
-                "ui_image:latest",
+                "ui-image:latest",
                 "custom_svc_image:latest",
             ],
         )
@@ -168,8 +168,11 @@ class ImageBuilderTest(unittest.TestCase):
             with self.assertRaises(FileNotFoundError):
                 self.builder._resolve_tarball_path(Path("/fake/bazel-bin"), "cmd/ui", "ui_tar")
 
-    @mock.patch.object(ImageBuilder, "_resolve_tarball_path", return_value=Path("/fake/tar.tar"))
-    @mock.patch("tools.dev_env.image_builder.run_command")
+    @mock.patch(
+        "test.e2e.lib.image_builder.resolve_tarball_path",
+        return_value=Path("/fake/tar.tar"),
+    )
+    @mock.patch("test.e2e.lib.image_builder.run_cmd")
     def test_build_images_execute(
         self, mock_run: mock.MagicMock, mock_resolve: mock.MagicMock
     ) -> None:
@@ -185,18 +188,28 @@ class ImageBuilderTest(unittest.TestCase):
             subprocess.CompletedProcess(args=["docker", "load"], returncode=0),
         ]
         images = self.builder.build_images(skip_build=False)
-        self.assertEqual(len(images), 3)
+        self.assertEqual(
+            images,
+            [
+                "experiment_state_server_image:latest",
+                "ui-image:latest",
+                "custom_svc_image:latest",
+            ],
+        )
         self.assertTrue(mock_run.called)
         self.assertEqual(mock_resolve.call_count, 3)
 
-    @mock.patch("tools.dev_env.image_builder.run_command")
+    @mock.patch("test.e2e.lib.image_builder.run_cmd")
     def test_build_images_empty_specs(self, mock_run: mock.MagicMock) -> None:
         images = self.builder.build_images(services=[])
         self.assertEqual(images, [])
         mock_run.assert_not_called()
 
-    @mock.patch.object(ImageBuilder, "_resolve_tarball_path", return_value=Path("/fake/tar.tar"))
-    @mock.patch("tools.dev_env.image_builder.run_command")
+    @mock.patch(
+        "test.e2e.lib.image_builder.resolve_tarball_path",
+        return_value=Path("/fake/tar.tar"),
+    )
+    @mock.patch("test.e2e.lib.image_builder.run_cmd")
     def test_build_images_bytes_stdout(
         self, mock_run: mock.MagicMock, mock_resolve: mock.MagicMock
     ) -> None:
@@ -215,7 +228,7 @@ class ImageBuilderTest(unittest.TestCase):
         self.assertEqual(len(images), 3)
         self.assertEqual(mock_resolve.call_count, 3)
 
-    @mock.patch("tools.dev_env.image_builder.run_command")
+    @mock.patch("test.e2e.lib.image_builder.run_cmd")
     def test_build_images_empty_bazel_bin(self, mock_run: mock.MagicMock) -> None:
         mock_run.side_effect = [
             subprocess.CompletedProcess(args=["bazel", "build"], returncode=0),
@@ -228,7 +241,7 @@ class ImageBuilderTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.builder.build_images(skip_build=False)
 
-    @mock.patch("tools.dev_env.image_builder.run_command")
+    @mock.patch("test.e2e.lib.kind.run_cmd")
     def test_load_images_into_kind(self, mock_run: mock.MagicMock) -> None:
         self.builder.load_images_into_kind(["img1:latest", "img2:latest"])
         mock_run.assert_called_once_with(
@@ -240,10 +253,11 @@ class ImageBuilderTest(unittest.TestCase):
                 "img2:latest",
                 "--name",
                 "test-kind",
-            ]
+            ],
+            timeout=300.0,
         )
 
-    @mock.patch("tools.dev_env.image_builder.run_command")
+    @mock.patch("test.e2e.lib.kind.run_cmd")
     def test_load_images_into_kind_empty(self, mock_run: mock.MagicMock) -> None:
         self.builder.load_images_into_kind([])
         mock_run.assert_not_called()

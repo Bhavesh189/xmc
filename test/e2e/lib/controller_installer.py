@@ -19,9 +19,9 @@ from __future__ import annotations
 import dataclasses
 import logging
 import os
+from typing import Protocol
 
 from test.e2e.lib.command import run_cmd
-from test.e2e.lib.config import E2EConfig
 from test.e2e.lib.polling import poll_until
 
 logger = logging.getLogger("xmc_e2e_runner")
@@ -104,12 +104,48 @@ KUEUE_RELEASE = ControllerRelease(
 CONTROLLER_RELEASES = (JOBSET_RELEASE, KUEUE_RELEASE)
 
 
+class ControllerTarget(Protocol):
+    """Minimal cluster and workspace configuration needed to install controllers."""
+
+    @property
+    def cluster_name(self) -> str:
+        """KinD cluster name without the 'kind-' kubectl context prefix."""
+        ...
+
+    @property
+    def workspace_root(self) -> str:
+        """Absolute path to the repository root for resolving Bazel manifests."""
+        ...
+
+
+@dataclasses.dataclass(frozen=True)
+class ClusterControllerTarget:
+    """Concrete target pairing a KinD cluster name with its workspace root."""
+
+    cluster_name: str
+    workspace_root: str
+
+
 class ControllerInstaller:
     """Installs the controller releases that XMC work units depend on."""
 
-    def __init__(self, config: E2EConfig) -> None:
+    def __init__(self, config: ControllerTarget) -> None:
         self.cfg = config
         self.context = f"kind-{config.cluster_name}"
+
+    @classmethod
+    def for_cluster(
+        cls,
+        cluster_name: str,
+        workspace_root: str | os.PathLike[str],
+    ) -> ControllerInstaller:
+        """Creates a ControllerInstaller directly from a cluster name and workspace root."""
+        return cls(
+            ClusterControllerTarget(
+                cluster_name=cluster_name,
+                workspace_root=os.fspath(workspace_root),
+            )
+        )
 
     def install_all(self) -> None:
         """Applies every release in order, then waits until all of them serve.

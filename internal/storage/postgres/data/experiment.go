@@ -45,6 +45,7 @@ type ExperimentRow struct {
 	ExperimentType           int64              `db:"experimenttype"`
 	StudyConfig              []byte             `db:"studyconfig"`
 	StudyFinalizationPending bool               `db:"studyfinalizationpending"`
+	StudyResult              []byte             `db:"studyresult"`
 }
 
 // GetInsertArgs returns the strict named arguments required by the Experiments INSERT statement.
@@ -67,6 +68,7 @@ func (r ExperimentRow) GetInsertArgs() pgx.StrictNamedArgs {
 		"experimenttype":           r.ExperimentType,
 		"studyconfig":              r.StudyConfig,
 		"studyfinalizationpending": r.StudyFinalizationPending,
+		"studyresult":              r.StudyResult,
 	}
 }
 
@@ -93,6 +95,7 @@ func (r ExperimentRow) GetStatusUpdateArgs() pgx.StrictNamedArgs {
 		"updatetime":               r.UpdateTime,
 		"completetime":             r.CompleteTime,
 		"studyfinalizationpending": r.StudyFinalizationPending,
+		"studyresult":              r.StudyResult,
 	}
 }
 
@@ -148,6 +151,13 @@ func ExperimentRowToProto(row ExperimentRow) (*essmsgpb.Experiment, error) {
 		}
 		exp.TypeConfig = &essmsgpb.Experiment_StudyConfig{StudyConfig: studyConfig}
 	}
+	if row.StudyResult != nil {
+		studyResult, err := UnmarshalProto[essmsgpb.StudyResult](row.StudyResult)
+		if err != nil {
+			return nil, fmt.Errorf("failed to unmarshal StudyResult: %w", err)
+		}
+		exp.StudyResult = studyResult
+	}
 	return exp, nil
 }
 
@@ -172,6 +182,10 @@ func ExperimentProtoToRow(exp *essmsgpb.Experiment) (ExperimentRow, error) {
 	studyConfig, err := MarshalNullableProto(exp.GetStudyConfig())
 	if err != nil {
 		return ExperimentRow{}, fmt.Errorf("failed to marshal StudyConfig: %w", err)
+	}
+	studyResult, err := MarshalNullableProto(exp.GetStudyResult())
+	if err != nil {
+		return ExperimentRow{}, fmt.Errorf("failed to marshal StudyResult: %w", err)
 	}
 	tags := slices.Clone(exp.GetTags())
 	if tags == nil {
@@ -199,6 +213,7 @@ func ExperimentProtoToRow(exp *essmsgpb.Experiment) (ExperimentRow, error) {
 		ExperimentType:           int64(exp.GetExperimentType()),
 		StudyConfig:              studyConfig,
 		StudyFinalizationPending: exp.GetStatus().GetStudyFinalizationPending(),
+		StudyResult:              studyResult,
 	}, nil
 }
 

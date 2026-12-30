@@ -26,21 +26,47 @@ data:
       resolver 10.96.0.10 valid=5s ipv6=off;
       server {
         listen 8080;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Authorization $http_authorization;
+
         location /api/ {
           set $ess_backend http://http-service.xmc.svc.cluster.local:8080;
           proxy_pass $ess_backend;
-          proxy_set_header Host $host;
-          proxy_set_header X-Real-IP $remote_addr;
-          proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-          proxy_set_header X-Forwarded-Proto $scheme;
+        }
+        location /v1/health {
+          set $health_backend http://health-service.xmc.svc.cluster.local:8080;
+          proxy_pass $health_backend;
+        }
+        location /v1/dashboards {
+          set $dashboard_backend http://dashboard-service.xmc.svc.cluster.local:8080;
+          proxy_pass $dashboard_backend;
+        }
+        location /v1/charts {
+          set $dashboard_backend http://dashboard-service.xmc.svc.cluster.local:8080;
+          proxy_pass $dashboard_backend;
+        }
+        location ~ ^/v1/experiments/[a-zA-Z0-9_-]+/workUnits/[a-zA-Z0-9_-]+/charts.* {
+          set $dashboard_backend http://dashboard-service.xmc.svc.cluster.local:8080;
+          proxy_pass $dashboard_backend;
+        }
+        location ~ ^/v1/experiments/[a-zA-Z0-9_-]+/charts.* {
+          set $dashboard_backend http://dashboard-service.xmc.svc.cluster.local:8080;
+          proxy_pass $dashboard_backend;
+        }
+        location = /v1/clusterqueues:batchGetSecondaryData {
+          set $rod_backend http://rod-data-provider-service.xmc.svc.cluster.local:8080;
+          proxy_pass $rod_backend;
+        }
+        location /v1/clusterqueues {
+          set $rod_backend http://rod-data-provider-service.xmc.svc.cluster.local:8080;
+          proxy_pass $rod_backend;
         }
         location /v1/ {
           set $ess_backend http://http-service.xmc.svc.cluster.local:8080;
           proxy_pass $ess_backend;
-          proxy_set_header Host $host;
-          proxy_set_header X-Real-IP $remote_addr;
-          proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-          proxy_set_header X-Forwarded-Proto $scheme;
         }
         location /healthz {
           set $ess_backend http://http-service.xmc.svc.cluster.local:8080;
@@ -53,10 +79,14 @@ data:
         location / {
           set $ui_backend http://ui-service.xmc.svc.cluster.local:80;
           proxy_pass $ui_backend;
-          proxy_set_header Host $host;
-          proxy_set_header X-Real-IP $remote_addr;
-          proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-          proxy_set_header X-Forwarded-Proto $scheme;
+        }
+      }
+      server {
+        listen 50051;
+        http2 on;
+        location / {
+          set $grpc_backend grpc://grpc-service.xmc.svc.cluster.local:50051;
+          grpc_pass $grpc_backend;
         }
       }
     }
@@ -83,7 +113,10 @@ spec:
         image: nginx:alpine
         imagePullPolicy: IfNotPresent
         ports:
-        - containerPort: 8080
+        - name: http
+          containerPort: 8080
+        - name: grpc
+          containerPort: 50051
         volumeMounts:
         - name: config
           mountPath: /etc/nginx/nginx.conf
@@ -101,8 +134,14 @@ metadata:
 spec:
   type: NodePort
   ports:
-  - port: 8080
+  - name: http
+    port: 8080
     targetPort: 8080
     nodePort: 30080
+  # Expose HTTP/2 gRPC proxy in-cluster without claiming nodePort 30051,
+  # which grpc-service already binds when isDevEnvironment is true.
+  - name: grpc
+    port: 50051
+    targetPort: 50051
   selector:
     app: gateway-proxy

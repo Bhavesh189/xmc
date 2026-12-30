@@ -23,6 +23,7 @@ import (
 	"time"
 
 	k8sclient "xmanager_cloud/cmd/actuator/k8s_client"
+	"xmanager_cloud/internal/auth"
 	"xmanager_cloud/internal/configutil"
 	"xmanager_cloud/internal/featureflags"
 	"xmanager_cloud/internal/kubernetes/common/constants"
@@ -146,13 +147,7 @@ func Load() Config {
 	}
 
 	resolvedJWKSURL := jwksURL
-	resolvedIssuer := oidcIssuerURL
-	if resolvedIssuer == "" {
-		resolvedIssuer = os.Getenv("IAP_EXPECTED_ISSUER")
-	}
-	if resolvedIssuer == "" {
-		resolvedIssuer = os.Getenv("OIDC_ISSUER_URL")
-	}
+	resolvedIssuer := auth.ResolveConfiguredIssuer(oidcIssuerURL)
 	if resolvedJWKSURL == "" && resolvedIssuer != "" {
 		resolvedJWKSURL = fmt.Sprintf("%s/keys", strings.TrimSuffix(resolvedIssuer, "/"))
 	}

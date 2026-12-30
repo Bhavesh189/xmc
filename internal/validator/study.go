@@ -20,17 +20,15 @@ import (
 	"regexp"
 	"slices"
 	"strings"
-	"unicode"
 
 	essmsgpb "xmanager_cloud/api/protos/experiment"
 	"xmanager_cloud/internal/grpcerr"
+	"xmanager_cloud/pkg/apis/metrics"
 )
 
 const (
 	// maxStudyParameterIDLen is the maximum length of a study parameter ID.
 	maxStudyParameterIDLen = 128
-	// maxStudyMetricIDLen is the maximum length of a study metric ID, in bytes.
-	maxStudyMetricIDLen = 256
 	// maxStudyParameters is the maximum number of parameters in a study.
 	maxStudyParameters = 100
 	// maxStudyFeasibleValues is the maximum number of values of a categorical or discrete parameter.
@@ -40,7 +38,7 @@ const (
 var (
 	// supportedStudyAlgorithms lists the search algorithms that studies may use, named as in the
 	// OSS Vizier StudySpec.
-	supportedStudyAlgorithms = []string{"RANDOM_SEARCH", "QUASI_RANDOM_SEARCH", "GRID_SEARCH"}
+	supportedStudyAlgorithms = []string{"DEFAULT", "RANDOM_SEARCH", "QUASI_RANDOM_SEARCH", "GRID_SEARCH"}
 	// studyParameterIDRegex matches parameter IDs that are safe to pass to trials as command-line
 	// flag names.
 	studyParameterIDRegex = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_.-]*$`)
@@ -99,14 +97,10 @@ func validateStudyMetrics(metrics []*essmsgpb.MetricSpec) error {
 	}
 }
 
-// validateMetricID requires a non-blank ID of at most maxStudyMetricIDLen bytes, without surrounding
-// whitespace or non-printable runes.
+// validateMetricID requires a metric ID accepted by metrics ingestion.
 func validateMetricID(id string) error {
-	if id == "" || len(id) > maxStudyMetricIDLen || strings.TrimSpace(id) != id {
-		return fmt.Errorf("metric_id %q must be set, at most %d bytes long, and have no surrounding whitespace: %w", id, maxStudyMetricIDLen, grpcerr.ErrInvalidArgument)
-	}
-	if strings.ContainsFunc(id, func(r rune) bool { return !unicode.IsPrint(r) }) {
-		return fmt.Errorf("metric_id %q cannot contain non-printable characters: %w", id, grpcerr.ErrInvalidArgument)
+	if !metrics.IsValidMetricName(id) {
+		return fmt.Errorf("metric_id %q must match %s: %w", id, metrics.MetricNamePattern, grpcerr.ErrInvalidArgument)
 	}
 	return nil
 }

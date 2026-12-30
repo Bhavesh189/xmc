@@ -30,6 +30,7 @@ import (
 	"xmanager_cloud/cmd/experiment_state_server/config"
 	"xmanager_cloud/cmd/experiment_state_server/resumption"
 	"xmanager_cloud/cmd/experiment_state_server/retentionsweep"
+	"xmanager_cloud/cmd/experiment_state_server/studysweep"
 	"xmanager_cloud/cmd/experiment_state_server/toollibs"
 	authz "xmanager_cloud/internal/auth"
 	commonhealth "xmanager_cloud/internal/common/health"
@@ -282,12 +283,12 @@ func NewProd(ctx context.Context, cfg *config.Config, oauthCfg *oauth.Config, ad
 	srv, err := New(Params{
 		Config: cfg, Storage: st, Authorizer: auth,
 		XidClient: xidClient, WorkUnitActuator: taskQueueClient, ArtifactObservers: observers,
-		StudyReconcilePublisher: studyReconcilePublisher, BackgroundTasks: &bgTaskWG,
+		StudyReconcilePublisher: studyReconcilePublisher,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to create server: %w", err)
 	}
-	workerCleanups, err := startBackgroundWorkers(ctx, cfg, taskQueueClient, st)
+	workerCleanups, err := startBackgroundWorkers(ctx, cfg, taskQueueClient, st, studyReconcilePublisher)
 	if err != nil {
 		return nil, err
 	}
@@ -299,10 +300,10 @@ func NewProd(ctx context.Context, cfg *config.Config, oauthCfg *oauth.Config, ad
 	}, nil
 }
 
-// startBackgroundWorkers starts the resumption consumer (when pause scheduling is enabled) and the
-// expired row sweeper, and returns their cleanups in start order. On error it stops whatever it
-// already started.
-func startBackgroundWorkers(ctx context.Context, cfg *config.Config, taskQueue resumption.TaskQueue, storageClient storage.Storage) ([]func() error, error) {
+// startBackgroundWorkers starts the resumption consumer (when pause scheduling is enabled), the
+// expired row sweeper, and the study liveness sweeper (when studyReconcilePublisher is non-nil),
+// and returns their cleanups in start order. On error it stops whatever it already started.
+func startBackgroundWorkers(ctx context.Context, cfg *config.Config, taskQueue resumption.TaskQueue, storageClient storage.Storage, studyReconcilePublisher *redisclient.PublisherClient) ([]func() error, error) {
 	var cleanups []func() error
 	if cfg.FeatureFlags.PauseSchedulingEnabled {
 		consumer, err := startResumptionConsumer(ctx, cfg, taskQueue, storageClient)
@@ -319,7 +320,19 @@ func startBackgroundWorkers(ctx context.Context, cfg *config.Config, taskQueue r
 		_ = runCleanups(cleanups)
 		return nil, fmt.Errorf("failed to start expired row sweeper: %w", err)
 	}
-	return append(cleanups, sweeper.Close), nil
+	cleanups = append(cleanups, sweeper.Close)
+
+	if studyReconcilePublisher != nil {
+		studySweeper, err := studysweep.StartFromRedisPublisher(ctx, storageClient, studyReconcilePublisher)
+		if err != nil {
+			_ = runCleanups(cleanups)
+			return nil, fmt.Errorf("failed to start study liveness sweeper: %w", err)
+		}
+		if studySweeper != nil {
+			cleanups = append(cleanups, studySweeper.Close)
+		}
+	}
+	return cleanups, nil
 }
 
 // startResumptionConsumer wires the resumption worker to the Redis trigger stream.

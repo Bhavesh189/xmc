@@ -46,12 +46,14 @@ REQUIRED_SECTIONS = (
 )
 NONE_BULLET = "None — requirements were fully specified."
 SEPARATOR = " — "
+MAX_BODY_CHARS = 1 << 20
 
+# PR bodies are untrusted, so every pattern here must scan hostile text in linear time.
+CODE_SPAN_RE = re.compile(r"(?<!`)(`{1,3})(?!`)[^\n]{1,1000}?(?<!`)\1(?!`)")
 _FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
-_HEADING_RE = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.*?)[ \t#]*$")
+_HEADING_RE = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.*)$")
 _TAG_RE = re.compile(r"^TAG=agy\s*$")
 _BULLET_RE = re.compile(r"^(?P<indent>[ \t]*)[-*+][ \t]+(?P<text>.*)$")
-_CODE_SPAN_RE = re.compile(r"(`+)(.+?)\1")
 
 
 @dataclass
@@ -102,7 +104,8 @@ def parse_body(text: str) -> _Body:
             continue
         heading = _HEADING_RE.match(line)
         if heading and len(heading.group(1)) <= 2:
-            current = heading.group(2) if len(heading.group(1)) == 2 else None
+            title = heading.group(2).rstrip(" \t#")
+            current = title if len(heading.group(1)) == 2 else None
             if current is not None:
                 body.sections.setdefault(current, [])
             continue
@@ -156,7 +159,7 @@ def assumption_violation(text: str) -> str | None:
     """
     if text == NONE_BULLET:
         return None
-    parts = _CODE_SPAN_RE.sub("code", text).split(SEPARATOR)
+    parts = CODE_SPAN_RE.sub("code", text).split(SEPARATOR)
     if len(parts) < 3:
         return (
             f"has {len(parts) - 1} ' — ' separator(s) outside code spans; expected "
@@ -222,18 +225,38 @@ def check_body(text: str) -> dict[str, Any]:
     }
 
 
-def _read_body(body_file: str) -> str:
-    """Reads the PR body from a file path, or stdin when body_file is '-'."""
-    if body_file == "-":
-        return sys.stdin.read()
+def read_body(body_file: str) -> str:
+    """Reads the PR body from a file path, or stdin when body_file is '-'.
+
+    Args:
+        body_file: Path of a UTF-8 markdown file, or '-'.
+
+    Returns:
+        PR body text.
+
+    Raises:
+        HandledError: If the input cannot be read as UTF-8 or exceeds MAX_BODY_CHARS.
+    """
     try:
-        return Path(body_file).read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as e:
+        if body_file == "-":
+            if sys.stdin is None:  # Python sets this when the process starts without stdin.
+                raise OSError("stdin is closed")
+            text = sys.stdin.read(MAX_BODY_CHARS + 1)
+        else:
+            with Path(body_file).open(encoding="utf-8") as body:
+                text = body.read(MAX_BODY_CHARS + 1)
+    except (OSError, ValueError) as e:  # ValueError covers bad UTF-8 and NUL in the path.
         raise HandledError(
             f"Cannot read PR body file {body_file}: {e}",
             "Write the PR body to a UTF-8 markdown file (e.g. pr_body.md) and pass it "
             "via --body-file.",
         ) from e
+    if len(text) > MAX_BODY_CHARS:
+        raise HandledError(
+            f"PR body file {body_file} exceeds {MAX_BODY_CHARS} characters.",
+            "Pass the PR description itself via --body-file; GitHub limits it to 65536 characters.",
+        )
+    return text
 
 
 def check_pr_body(args: argparse.Namespace) -> dict[str, Any]:
@@ -245,7 +268,7 @@ def check_pr_body(args: argparse.Namespace) -> dict[str, Any]:
     Returns:
         Result of check_body.
     """
-    return check_body(_read_body(args.body_file))
+    return check_body(read_body(args.body_file))
 
 
 def build_parser() -> argparse.ArgumentParser:

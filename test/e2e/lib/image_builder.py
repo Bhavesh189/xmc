@@ -19,46 +19,157 @@ from __future__ import annotations
 import logging
 import os
 import shutil
+from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from typing import ClassVar
 
-from test.e2e.lib.command import run_cmd
+from test.e2e.lib.command import captured_text, run_cmd
 from test.e2e.lib.config import E2EConfig
 from test.e2e.lib.controller_installer import CONTROLLER_RELEASES
 
 logger = logging.getLogger("xmc_e2e_runner")
 
-_HPO_SERVICE_SPEC: tuple[str, str, str] = (
-    "cmd/study_controller",
-    "study_controller_image_tarball",
-    "study_controller_image:latest",
+_POSTGRES_MIGRATOR_PACKAGE = "internal/storage/postgres/migrations"
+_DEFAULT_E2E_SERVICES: tuple[str, ...] = (
+    "experiment_state_server",
+    "xid_service",
+    "health_service",
+    "dashboard_service",
+    "rod_data_provider",
+    "actuator",
+    "reconciler",
+    "xmc_bridge",
+    "ui",
+    "postgres_migrator",
 )
 _VIZIER_IMAGE_TAG = "xmc-vizier:0.1.24"
 _VIZIER_DOCKERFILE_DIR = os.path.join("test", "e2e", "testdata", "vizier")
 
 
+def resolve_service_spec(service: str) -> tuple[str, str, str]:
+    """Resolves a service name into ``(bazel_package, bazel_target, docker_tag)``.
+
+    Args:
+        service: Service name or alias (e.g. ``"ui"``, ``"components"``, ``"actuator"``).
+
+    Returns:
+        Tuple of ``(bazel_package, bazel_target, docker_image_tag)``.
+
+    Raises:
+        ValueError: If ``service`` is empty or contains unsafe characters.
+    """
+    if not service or not all(c.isalnum() or c in "_-" for c in service):
+        raise ValueError(
+            f"Invalid service name '{service}'. Service names must only contain "
+            "alphanumeric characters, underscores, or dashes."
+        )
+    target_svc = "xmc_bridge" if service == "components" else service
+    pkg = _POSTGRES_MIGRATOR_PACKAGE if target_svc == "postgres_migrator" else f"cmd/{target_svc}"
+    # UI frontend builder tags its image as ui-image:latest (cmd/ui/build_ui_oci.py).
+    tag = "ui-image:latest" if target_svc.lower() == "ui" else f"{target_svc.lower()}_image:latest"
+    return (pkg, f"{target_svc}_image_tarball", tag)
+
+
+def resolve_service_specs(services: Sequence[str]) -> list[tuple[str, str, str]]:
+    """Resolves and deduplicates service image specs while preserving order."""
+    specs: list[tuple[str, str, str]] = []
+    seen_pkgs: set[str] = set()
+    for service in dict.fromkeys(services):
+        spec = resolve_service_spec(service)
+        if spec[0] in seen_pkgs:
+            continue
+        seen_pkgs.add(spec[0])
+        specs.append(spec)
+    return specs
+
+
+def resolve_bazel_bin(workspace_root: str | os.PathLike[str]) -> Path:
+    """Queries Bazel for the ``bazel-bin`` output directory path.
+
+    Raises:
+        RuntimeError: If Bazel returns an empty path.
+    """
+    bazel_bin_res = run_cmd(
+        ["bazel", "info", "bazel-bin"],
+        cwd=os.fspath(workspace_root),
+        capture_output=True,
+    )
+    raw_bazel_bin = captured_text(bazel_bin_res.stdout).strip()
+    if not raw_bazel_bin:
+        raise RuntimeError("Failed to resolve bazel-bin path from Bazel.")
+    return Path(raw_bazel_bin)
+
+
+def resolve_tarball_path(
+    bazel_bin: str | os.PathLike[str],
+    pkg: str,
+    target: str,
+    *,
+    workspace_root: str | os.PathLike[str] | None = None,
+) -> Path:
+    """Locates a built OCI tarball under ``bazel-bin`` or ``bazel-out`` fallback.
+
+    Raises:
+        FileNotFoundError: If the tarball cannot be found in either tree.
+    """
+    tar_path = Path(bazel_bin) / pkg / f"{target}.tar"
+    if tar_path.is_file():
+        return tar_path
+
+    # Fallback: search under bazel-out/<config>/bin to handle platform transitions.
+    if workspace_root is not None:
+        bazel_out = Path(workspace_root) / "bazel-out"
+        if bazel_out.is_dir():
+            candidates = list(bazel_out.glob(f"*/bin/{pkg}/{target}.tar"))
+            if candidates:
+                return candidates[0]
+
+    raise FileNotFoundError(
+        f"Could not find built image tarball for {pkg}:{target}. "
+        f"Expected at {tar_path} or under bazel-out/."
+    )
+
+
+def build_and_load_service_images(
+    specs: Sequence[tuple[str, str, str]],
+    workspace_root: str | os.PathLike[str],
+    *,
+    extra_targets: Sequence[str] = (),
+    parallel_load: bool = False,
+) -> list[str]:
+    """Builds Bazel OCI image tarballs and loads them into the local Docker daemon."""
+    if not specs and not extra_targets:
+        return []
+    root = os.fspath(workspace_root)
+    bazel_targets = [f"//{pkg}:{target}" for pkg, target, _ in specs] + list(extra_targets)
+    run_cmd(["bazel", "build", *bazel_targets], cwd=root)
+    if not specs:
+        return []
+
+    bazel_bin = resolve_bazel_bin(root)
+
+    def _load_one(spec: tuple[str, str, str]) -> None:
+        pkg, target, _ = spec
+        tar_path = resolve_tarball_path(bazel_bin, pkg, target, workspace_root=root)
+        run_cmd(["docker", "load", "-i", str(tar_path)])
+
+    if parallel_load:
+        with ThreadPoolExecutor() as executor:
+            list(executor.map(_load_one, specs))
+    else:
+        for spec in specs:
+            _load_one(spec)
+
+    return [tag for _, _, tag in specs]
+
+
+_HPO_SERVICE_SPEC: tuple[str, str, str] = resolve_service_spec("study_controller")
+
+
 def _get_service_specs() -> list[tuple[str, str, str]]:
     """Generates Bazel package, target, and image tag specifications."""
-    standard_services = [
-        "experiment_state_server",
-        "xid_service",
-        "actuator",
-        "reconciler",
-        "xmc_bridge",
-    ]
-    specs = [
-        (f"cmd/{name}", f"{name}_image_tarball", f"{name}_image:latest")
-        for name in standard_services
-    ]
-    # UI frontend builder produces ui-image:latest
-    specs.append(("cmd/ui", "ui_image_tarball", "ui-image:latest"))
-    specs.append(
-        (
-            "internal/storage/postgres/migrations",
-            "postgres_migrator_image_tarball",
-            "postgres_migrator_image:latest",
-        )
-    )
-    return specs
+    return resolve_service_specs(_DEFAULT_E2E_SERVICES)
 
 
 class ImageBuilder:
@@ -236,25 +347,14 @@ class ImageBuilder:
         # Step 1: Pre-compile Angular UI bundle on the host (if Node.js is present).
         self._maybe_precompile_ui()
 
-        # Step 2: Build all backend services, prerequisites, and UI OCI image tarballs in parallel.
+        # Step 2 & 3: Build OCI images and prerequisites in parallel, then load tarballs into Docker.
         services = self._active_services()
         logger.info("=== [Bazel] Building OCI images and test prerequisites in parallel ===")
-        bazel_targets = [
-            f"//{pkg}:{target}" for pkg, target, _ in services
-        ] + self._EXTRA_BUILD_TARGETS
-        run_cmd(["bazel", "build", *bazel_targets], cwd=self.cfg.workspace_root)
-
-        bazel_bin_res = run_cmd(
-            ["bazel", "info", "bazel-bin"], cwd=self.cfg.workspace_root, capture_output=True
+        images = build_and_load_service_images(
+            services,
+            self.cfg.workspace_root,
+            extra_targets=self._EXTRA_BUILD_TARGETS,
         )
-        bazel_bin = bazel_bin_res.stdout.strip()
-
-        # Step 3: Load all produced OCI tarballs into Docker daemon.
-        images: list[str] = []
-        for pkg, target, tag in services:
-            tar_path = os.path.join(bazel_bin, pkg, f"{target}.tar")
-            run_cmd(["docker", "load", "-i", tar_path])
-            images.append(tag)
 
         # Step 4: Build dev-only Vizier fixture via Docker when HPO is enabled.
         if self.include_hpo:

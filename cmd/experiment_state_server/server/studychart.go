@@ -16,100 +16,50 @@ package server
 
 import (
 	"context"
-	"sync"
-	"time"
+	"fmt"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	msgpb "xmanager_cloud/api/protos/experiment"
+	"xmanager_cloud/internal/experiment"
+	"xmanager_cloud/internal/grpcerr"
 	"xmanager_cloud/internal/logging"
 	"xmanager_cloud/internal/validator"
 )
 
-const (
-	// studyChartProvisionTimeout bounds study chart artifact creation so a hung XID/DB call caps delay.
-	studyChartProvisionTimeout = 10 * time.Second
-	studyChartTitle            = "Parallel Coordinates"
-	studyChartStageArtifact    = "artifact"
-	studyChartStageChart       = "chart"
-)
+const studyChartStageArtifact = "artifact"
 
 var studyChartProvisioningFailuresTotal = promauto.NewCounterVec(prometheus.CounterOpts{
 	Name: "xmc_ess_study_chart_provisioning_failures_total",
-	Help: "Number of created STUDY experiments whose parallel coordinates chart could not be provisioned, by stage: artifact (chart artifact creation) or chart (Dashboard CreateChart or status write-back).",
+	Help: "Number of STUDY experiment creations whose parallel coordinates chart artifact XID could not be provisioned, by stage: artifact (child XID allocation).",
 }, []string{"stage"})
 
 func init() {
-	for _, stage := range []string{studyChartStageArtifact, studyChartStageChart} {
-		studyChartProvisioningFailuresTotal.WithLabelValues(stage)
+	studyChartProvisioningFailuresTotal.WithLabelValues(studyChartStageArtifact)
+}
+
+// provisionStudyChartArtifactXID allocates the child artifact XID for a STUDY's parallel
+// coordinates chart before the creation transaction when a Dashboard Service is configured.
+// Failures increment the artifact-stage counter and fail CreateExperiment before commit.
+func (h *ExperimentHandler) provisionStudyChartArtifactXID(ctx context.Context, creator string, rootXID int64, exp *msgpb.Experiment) ([]experiment.CreateOption, error) {
+	if exp.GetExperimentType() != msgpb.Experiment_STUDY {
+		return nil, nil
 	}
-}
-
-// studyChartProvisioner creates a ChartArtifact for every committed STUDY so artifact observers
-// provision its parallel coordinates chart on Dashboard Service and persist the outcome. When wg is
-// set, provisioning runs on a goroutine tracked by wg so CreateExperiment returns right after commit.
-type studyChartProvisioner struct {
-	artifacts *ArtifactHandler
-	wg        *sync.WaitGroup
-}
-
-// newStudyChartProvisioner constructs a studyChartProvisioner backed by artifacts and tracked by wg.
-func newStudyChartProvisioner(artifacts *ArtifactHandler, wg *sync.WaitGroup) *studyChartProvisioner {
-	return &studyChartProvisioner{artifacts: artifacts, wg: wg}
-}
-
-// start provisions exp's chart artifact in the background when wg is set, and inline otherwise.
-// A slow XID or DB call then cannot delay the CreateExperiment response past commit, which would
-// make clients with short deadlines retry and create duplicate studies.
-func (p *studyChartProvisioner) start(ctx context.Context, creator string, exp *msgpb.Experiment) {
-	if p == nil || exp.GetExperimentType() != msgpb.Experiment_STUDY {
-		return
-	}
-	if p.wg == nil {
-		p.provision(ctx, creator, exp)
-		return
-	}
-	p.wg.Add(1)
-	go func() {
-		defer p.wg.Done()
-		defer func() {
-			if r := recover(); r != nil {
-				studyChartProvisioningFailuresTotal.WithLabelValues(studyChartStageArtifact).Inc()
-				logging.Error(ctx, "Panic during study chart provisioning", "experiment_name", exp.GetName(), "panic", r)
-			}
-		}()
-		p.provision(ctx, creator, exp)
-	}()
-}
-
-// provision creates the chart artifact of exp on behalf of creator.
-func (p *studyChartProvisioner) provision(ctx context.Context, creator string, exp *msgpb.Experiment) {
-	if p == nil || p.artifacts == nil || !p.artifacts.hasDashboardObserver() {
+	if !h.hasDashboardObserver {
 		logging.Info(ctx, "No Dashboard Service configured; skipping study chart provisioning", "experiment_name", exp.GetName())
-		return
+		return nil, nil
 	}
-	xid, err := validator.ValidateExperimentName(exp.GetName())
+	childEntry, err := h.createXid(ctx, creator, h.cfg.EndpointURL, nil, validator.ConstructXIDName(rootXID))
 	if err != nil {
 		studyChartProvisioningFailuresTotal.WithLabelValues(studyChartStageArtifact).Inc()
-		logging.Error(ctx, "Failed to parse the name of a created study", "experiment_name", exp.GetName(), "error", err)
-		return
+		logging.Error(ctx, "Failed to provision study chart artifact XID", "experiment_name", exp.GetName(), "error", err)
+		return nil, xidProvisionError(err)
 	}
-	provisionCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), studyChartProvisionTimeout)
-	defer cancel()
-	if _, err := p.artifacts.persistArtifact(provisionCtx, createArtifactContext{creator: creator, parentXID: xid}, exp.GetName(), studyChartArtifact(exp, xid)); err != nil {
+	artifactID, err := validator.ValidateXIDName(childEntry.GetName())
+	if err != nil {
 		studyChartProvisioningFailuresTotal.WithLabelValues(studyChartStageArtifact).Inc()
-		logging.Error(ctx, "Failed to create the study chart artifact; the study was created without a chart", "experiment_name", exp.GetName(), "error", err)
+		logging.Error(ctx, "Failed to validate study chart artifact XID name", "experiment_name", exp.GetName(), "xid_name", childEntry.GetName(), "error", err)
+		return nil, fmt.Errorf("failed to validate study chart artifact XID name %s: %v: %w", childEntry.GetName(), err, grpcerr.ErrInternal)
 	}
-}
-
-// studyChartArtifact builds study xid's ChartArtifact with the chart's REST path as Url.Url.
-func studyChartArtifact(exp *msgpb.Experiment, xid int64) *msgpb.Artifact {
-	var metricNames []string
-	for _, metric := range exp.GetStudyConfig().GetMetrics() {
-		metricNames = append(metricNames, metric.GetMetricId())
-	}
-	return validator.FillArtifactNullValues(&msgpb.Artifact{
-		Url: &msgpb.Url{Url: "/v1/" + validator.ConstructExperimentChartName(xid, validator.StudyChartID(xid)), DisplayName: studyChartTitle}, Tags: []string{"study", "parallel-coordinates"}, LifecyclePhase: msgpb.Artifact_OUTPUT,
-		Payload: &msgpb.ArtifactPayload{Type: &msgpb.ArtifactPayload_Chart{Chart: &msgpb.ChartArtifact{Title: studyChartTitle, MetricNames: metricNames, Status: msgpb.ChartArtifact_PROVISIONING}}},
-	})
+	return []experiment.CreateOption{experiment.WithStudyChartArtifactID(artifactID)}, nil
 }

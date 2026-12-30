@@ -14,9 +14,12 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
+	"strings"
 	"testing"
 	"time"
 
@@ -29,6 +32,7 @@ import (
 	"xmanager_cloud/cmd/experiment_state_server/config"
 	"xmanager_cloud/internal/auth"
 	"xmanager_cloud/internal/grpcerr"
+	"xmanager_cloud/internal/logging"
 	"xmanager_cloud/internal/storage"
 	"xmanager_cloud/internal/storage/spanner"
 	"xmanager_cloud/internal/storage/spanner/emulator"
@@ -549,6 +553,145 @@ func TestListWorkUnits_StudyControllerAuthz(t *testing.T) {
 			}
 			if diff := cmp.Diff(tc.wantResp, got, protocmp.Transform()); diff != "" {
 				t.Errorf("response mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestListAndSearchWorkUnits_LoggingLevels(t *testing.T) {
+	const payloadSentinel = "sentinel-work-unit-payload"
+	storedWUs := []*apipb.WorkUnit{
+		{Name: "experiments/123/workUnits/1", Notes: payloadSentinel},
+	}
+
+	testCases := []struct {
+		name            string
+		search          bool
+		level           slog.Level
+		nextPageToken   string
+		listErr         error
+		wantSubstrings  []string
+		forbidSubstring []string
+	}{
+		{
+			name:          "list at info logs summary without payload",
+			level:         slog.LevelInfo,
+			nextPageToken: "next-page-token",
+			wantSubstrings: []string{
+				`"Fetch work units"`,
+				`"Fetched work units"`,
+				`"parent":"experiments/123"`,
+				`"count":1`,
+				`"has_next_page_token":true`,
+			},
+			forbidSubstring: []string{
+				`"Fetched work units response"`,
+				payloadSentinel,
+			},
+		},
+		{
+			name:          "list at debug logs full response",
+			level:         slog.LevelDebug,
+			nextPageToken: "next-page-token",
+			wantSubstrings: []string{
+				`"Fetched work units"`,
+				`"Fetched work units response"`,
+				payloadSentinel,
+			},
+		},
+		{
+			name:   "search at info logs summary without payload",
+			search: true,
+			level:  slog.LevelInfo,
+			wantSubstrings: []string{
+				`"Search work units"`,
+				`"Searched work units"`,
+				`"parent":"experiments/123"`,
+				`"count":1`,
+				`"has_next_page_token":false`,
+			},
+			forbidSubstring: []string{
+				`"Searched work units response"`,
+				payloadSentinel,
+			},
+		},
+		{
+			name:   "search at debug logs full response",
+			search: true,
+			level:  slog.LevelDebug,
+			wantSubstrings: []string{
+				`"Searched work units"`,
+				`"Searched work units response"`,
+				payloadSentinel,
+			},
+		},
+		{
+			name:    "list error skips completion log",
+			level:   slog.LevelDebug,
+			listErr: errors.New("storage failure"),
+			wantSubstrings: []string{
+				`"Fetch work units"`,
+				`"Storage layer returned a non-gRPC error for listing WorkUnits`,
+			},
+			forbidSubstring: []string{
+				`"Fetched work units"`,
+				`"Fetched work units response"`,
+			},
+		},
+		{
+			name:    "search error skips completion log",
+			search:  true,
+			level:   slog.LevelDebug,
+			listErr: errors.New("storage failure"),
+			wantSubstrings: []string{
+				`"Search work units"`,
+				`"Storage layer returned a non-gRPC error for listing WorkUnits`,
+			},
+			forbidSubstring: []string{
+				`"Searched work units"`,
+				`"Searched work units response"`,
+			},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			ctx := logging.WithLogger(t.Context(), slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: tc.level})))
+
+			srv := newTestServer(t,
+				withStorage(&storage.MockStorage{
+					ListWorkUnitsResp: storedWUs,
+					NextPageToken:     tc.nextPageToken,
+					ListWorkUnitsErr:  tc.listErr,
+				}),
+				withAuthorizer(&mockAuthenticator{email: "alice@example.com"}),
+				withXidClient(&mockXidClient{
+					checkUserAuthorizationResp: &xidapipb.CheckUserAuthorizationResponse{Authorized: proto.Bool(true)},
+				}),
+			)
+
+			req := &apipb.ListWorkUnitsRequest{Parent: "experiments/123", PageSize: 10}
+			var err error
+			if tc.search {
+				_, err = srv.SearchWorkUnits(ctx, req)
+			} else {
+				_, err = srv.ListWorkUnits(ctx, req)
+			}
+			if (tc.listErr != nil) != (err != nil) {
+				t.Fatalf("err = %v, wantErr = %v", err, tc.listErr != nil)
+			}
+
+			gotLogs := logs.String()
+			for _, want := range tc.wantSubstrings {
+				if !strings.Contains(gotLogs, want) {
+					t.Errorf("logs missing %q:\n%s", want, gotLogs)
+				}
+			}
+			for _, forbid := range tc.forbidSubstring {
+				if strings.Contains(gotLogs, forbid) {
+					t.Errorf("logs unexpectedly contained %q:\n%s", forbid, gotLogs)
+				}
 			}
 		})
 	}

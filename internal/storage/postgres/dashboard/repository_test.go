@@ -595,3 +595,27 @@ func TestRepository_ValidationAndNotFoundErrors(t *testing.T) {
 		t.Errorf("ListCharts(bad pageToken) = %v, want ErrInvalidArgument", err)
 	}
 }
+
+func TestTxRepository_InsertChart(t *testing.T) {
+	ctx := t.Context()
+	repo, pool := setupDashboardRepository(ctx, t)
+	chart := storagetest.ExperimentChartProto("tx-pg-chart-1", 100)
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("Begin() failed: %v", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err := repo.WithTx(tx).InsertChart(ctx, chart); err != nil {
+		t.Fatalf("InsertChart() failed: %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("Commit() failed: %v", err)
+	}
+	got, err := repo.GetChart(ctx, "tx-pg-chart-1")
+	if err != nil || got.GetTitle() != chart.GetTitle() {
+		t.Fatalf("GetChart() = (%v, %v), want title %q", got, err, chart.GetTitle())
+	}
+	if err := (*TxRepository)(nil).InsertChart(ctx, chart); !errors.Is(err, grpcerr.ErrFailedPrecondition) {
+		t.Errorf("nil TxRepository.InsertChart() = %v, want ErrFailedPrecondition", err)
+	}
+}

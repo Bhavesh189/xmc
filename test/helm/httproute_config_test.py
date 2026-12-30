@@ -102,6 +102,30 @@ class HTTPRouteConfigTest(unittest.TestCase):
             r"backendRefs:\s*\n\s+-\s+name:\s+dashboard-service\s*\n\s+port:\s+8080",
         )
 
+    def test_redirect_route_gates_metrics_ingest_hostname(self) -> None:
+        """redirect-route omits metricsIngestHostname unless gateway.metricsIngestEnabled=true."""
+        default_manifest = render_template(
+            "templates/ess/httproute.yaml",
+            {
+                "gateway.enabled": "true",
+                "gateway.uiHostname": "ui.example.com",
+                "gateway.apiHostname": "api.example.com",
+                "gateway.grpcHostname": "grpc.example.com",
+            },
+        )
+        self.assertNotIn("YOUR_METRICS_INGEST_HOSTNAME", default_manifest)
+        self.assertNotIn("metrics-ingest", default_manifest)
+
+        enabled_manifest = render_template(
+            "templates/ess/httproute.yaml",
+            {
+                "gateway.enabled": "true",
+                "xmcUrl": "prod.example.com",
+                "gateway.metricsIngestEnabled": "true",
+            },
+        )
+        self.assertIn('"metrics-ingest.prod.example.com"', enabled_manifest)
+
 
 if __name__ == "__main__":
     unittest.main()

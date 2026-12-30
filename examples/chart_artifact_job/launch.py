@@ -199,8 +199,10 @@ def build_worker_env(xid: int, seed: str) -> list[work_unit_pb2.EnvVar]:
     """Resolves the environment the worker container runs with.
 
     The pod never sees `worker.env` or `.env`, so every knob the worker reads has to be
-    forwarded explicitly. The actuator injects `XMC_WORK_UNIT_ID` and `XMC_EXECUTION_ID`,
-    but not `XMC_XID`, so the launcher supplies it alongside the gateway address.
+    forwarded explicitly. The actuator injects `XMC_XID`, `XMC_WORK_UNIT_ID`, and
+    `XMC_EXECUTION_ID` from pod labels with platform precedence (stripping any duplicate
+    user `XMC_XID`); `launch.py` still passes `XMC_XID` alongside `XMC_GATEWAY_URL` for
+    backwards compatibility with older clusters.
 
     Args:
         xid: Experiment ID the worker tags its metrics with.

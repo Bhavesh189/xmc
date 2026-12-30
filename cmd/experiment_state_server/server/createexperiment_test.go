@@ -30,6 +30,7 @@ import (
 	"xmanager_cloud/internal/auth"
 	"xmanager_cloud/internal/experiment/experimenttest"
 	"xmanager_cloud/internal/grpcerr"
+	"xmanager_cloud/internal/kubernetes/common/hibernaut"
 	"xmanager_cloud/internal/prototest"
 	"xmanager_cloud/internal/storage"
 	"xmanager_cloud/internal/validator"
@@ -393,6 +394,9 @@ func TestCreateExperiment_StudyConfig(t *testing.T) {
 	multiObjective := prototest.Modify(experimenttest.StudyConfig(), func(cfg *msgpb.StudyConfig) {
 		cfg.Metrics = append(cfg.Metrics, &msgpb.MetricSpec{MetricId: "loss", Goal: msgpb.MetricSpec_MINIMIZE})
 	})
+	invalidMetricID := prototest.Modify(experimenttest.StudyConfig(), func(cfg *msgpb.StudyConfig) {
+		cfg.Metrics[0].MetricId = "eval loss"
+	})
 	tests := []struct {
 		name        string
 		expType     msgpb.Experiment_ExperimentType
@@ -402,6 +406,7 @@ func TestCreateExperiment_StudyConfig(t *testing.T) {
 		{name: "study with config is persisted", expType: msgpb.Experiment_STUDY, studyConfig: experimenttest.StudyConfig(), wantCode: codes.OK},
 		{name: "study without config", expType: msgpb.Experiment_STUDY, wantCode: codes.InvalidArgument},
 		{name: "multi-objective study", expType: msgpb.Experiment_STUDY, studyConfig: multiObjective, wantCode: codes.InvalidArgument},
+		{name: "study with uningestible metric_id", expType: msgpb.Experiment_STUDY, studyConfig: invalidMetricID, wantCode: codes.InvalidArgument},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -433,6 +438,62 @@ func TestCreateExperiment_StudyConfig(t *testing.T) {
 				if diff := cmp.Diff(tc.studyConfig, exp.GetStudyConfig(), protocmp.Transform()); diff != "" {
 					t.Errorf("CreateExperiment() %s study_config diff (-want +got):\n%s", desc, diff)
 				}
+			}
+		})
+	}
+}
+
+func TestCreateExperiment_StudyTrialTemplatePreemptionProtection(t *testing.T) {
+	ctx := context.Background()
+	labelled := prototest.Modify(testExecutable, func(e *msgpb.Executable) {
+		e.GetJobset().GetJobs()[0].Labels = map[string]string{hibernaut.LabelEnabled: "true"}
+	})
+	otherOwner := &xidmsgpb.XidAcls{Owners: []*xidmsgpb.XidAcls_Role{userRole("other@example.com")}}
+	tests := []struct {
+		name        string
+		flagEnabled bool
+		executable  *msgpb.Executable
+		acls        *xidmsgpb.XidAcls
+		wantCode    codes.Code
+		wantErrSub  string
+	}{
+		{name: "flag off rejects a template that requests protection", executable: protectedExecutable(1), wantCode: codes.FailedPrecondition, wantErrSub: "experiment.study_config.trial_template: preemption_protection is disabled on this cluster; ask your cluster administrator to enable it"},
+		{name: "flag off leaves the raw label alone", executable: labelled, wantCode: codes.OK},
+		{name: "flag on rejects an ineligible template", flagEnabled: true, executable: protectedExecutable(0), wantCode: codes.InvalidArgument, wantErrSub: `experiment.study_config.trial_template: preemption_protection cannot be enabled: primary container "test-job" must request at least 1 NVIDIA GPU`},
+		{name: "flag on rejects the raw label", flagEnabled: true, executable: labelled, wantCode: codes.InvalidArgument, wantErrSub: `experiment.study_config.trial_template: do not set label "hibernaut.gke.io/enabled" directly`},
+		{name: "flag on accepts an eligible template", flagEnabled: true, executable: protectedExecutable(1), wantCode: codes.OK},
+		// The creator is authorized before the flag is consulted, so a denied creator learns nothing about it.
+		{name: "denied creator is rejected before the flag is checked", executable: protectedExecutable(1), acls: otherOwner, wantCode: codes.PermissionDenied},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			xidClient := &mockXidClient{createXidEntryResp: &xidmsgpb.XidEntry{Name: proto.String("xids/123")}}
+			st := &storage.MockStorage{ComponentRepository: &storage.MockComponentRepository{Records: readyHPOCatalog()}}
+			server := newTestServer(t,
+				withConfig(preemptionProtectionConfig(tc.flagEnabled)),
+				withXidClient(xidClient),
+				withStorage(st),
+			)
+			studyConfig := prototest.Modify(experimenttest.StudyConfig(), func(cfg *msgpb.StudyConfig) { cfg.TrialTemplate.Executable = tc.executable })
+			req := &msgpb.CreateExperimentRequest{Experiment: &msgpb.Experiment{
+				Title: "study", ExperimentType: msgpb.Experiment_STUDY, Acls: tc.acls,
+				TypeConfig: &msgpb.Experiment_StudyConfig{StudyConfig: studyConfig},
+			}}
+
+			_, err := server.CreateExperiment(ctx, req)
+
+			if status.Code(err) != tc.wantCode || !strings.Contains(fmt.Sprint(err), tc.wantErrSub) {
+				t.Fatalf("CreateExperiment() = %v, want code %v with a message containing %q", err, tc.wantCode, tc.wantErrSub)
+			}
+			if tc.wantCode != codes.OK {
+				// A rejected template leaves neither an XID entry nor an experiment behind.
+				if xidClient.createXidEntryCalls != 0 || st.Experiment != nil {
+					t.Errorf("rejected CreateExperiment() made %d CreateXidEntry calls and stored %v, want neither", xidClient.createXidEntryCalls, st.Experiment)
+				}
+				return
+			}
+			if diff := cmp.Diff(studyConfig, st.Experiment.GetStudyConfig(), protocmp.Transform()); diff != "" {
+				t.Errorf("CreateExperiment() persisted study_config diff (-want +got):\n%s", diff)
 			}
 		})
 	}
@@ -582,6 +643,29 @@ func TestCreateExperiment_StudyLimits(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestCreateExperiment_StripsCallerStudyResult(t *testing.T) {
+	ctx := context.Background()
+	st := &storage.MockStorage{}
+	srv := newTestServer(t,
+		withAuthorizer(&mockAuthenticator{email: "test@example.com"}),
+		withConfig(&config.Config{DefaultExecutionEnvironment: "gke"}),
+		withXidClient(&mockXidClient{createXidEntryResp: &xidmsgpb.XidEntry{Name: proto.String("xids/42")}}),
+		withStorage(st),
+	)
+	got, err := srv.CreateExperiment(ctx, &msgpb.CreateExperimentRequest{
+		Experiment: &msgpb.Experiment{
+			Title:       "exp",
+			StudyResult: &msgpb.StudyResult{Outcome: msgpb.StudyResult_NO_ELIGIBLE_TRIAL},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateExperiment() failed: %v", err)
+	}
+	if got.GetStudyResult() != nil || st.Experiment.GetStudyResult() != nil {
+		t.Errorf("StudyResult was not stripped: returned=%v persisted=%v", got.GetStudyResult(), st.Experiment.GetStudyResult())
 	}
 }
 

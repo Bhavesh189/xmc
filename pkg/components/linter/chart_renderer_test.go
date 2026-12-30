@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//revive:disable:file-length-limit -- Helm chart renderer test matrix; TODO: split by template scenario
+
 package linter_test
 
 import (
@@ -20,6 +22,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -579,6 +582,65 @@ func TestIngestionGatewaySubChartRendering(t *testing.T) {
 	verifySubChartOverridesAndGuards(t, igDir)
 	verifyUmbrellaChartIntegration(t, helmDir)
 	verifyGatewayNetworkPolicy(t, igDir)
+	ig2026bDir := resolveRepoPath(t, filepath.Join("deploy", "profiles", "stable-2026b", "components", "ingestion-gateway"))
+	verifyGatewayNetworkPolicy(t, ig2026bDir)
+}
+
+// TestStable2026b_IngestionGatewayDefaultWorkloadMatchesStable2026a guards against
+// drift between the GA-locked stable-2026a chart and the forked stable-2026b chart
+// when all opt-in features (requireAuth, gatewayEnabled) are left at their defaults.
+func TestStable2026b_IngestionGatewayDefaultWorkloadMatchesStable2026a(t *testing.T) {
+	t.Parallel()
+	vals := map[string]any{
+		"ingestionGatewayDeployment": map[string]any{"enabled": true},
+	}
+	dirA := resolveRepoPath(t, filepath.Join("deploy", "profiles", "stable-2026a", "components", "ingestion-gateway"))
+	dirB := resolveRepoPath(t, filepath.Join("deploy", "profiles", "stable-2026b", "components", "ingestion-gateway"))
+
+	renderedA, err := renderChartWithValues(dirA, "xmc-cmp-ingestion-gateway", vals)
+	if err != nil {
+		t.Fatalf("renderChartWithValues(stable-2026a) failed: %v", err)
+	}
+	renderedB, err := renderChartWithValues(dirB, "xmc-cmp-ingestion-gateway", vals)
+	if err != nil {
+		t.Fatalf("renderChartWithValues(stable-2026b) failed: %v", err)
+	}
+
+	docsA := decodeAllYAMLDocs(t, renderedA)
+	docsB := decodeAllYAMLDocs(t, renderedB)
+	if diff := cmp.Diff(docsA, docsB); diff != "" {
+		t.Errorf("stable-2026b default ingestion-gateway workload drifted from stable-2026a (-2026a +2026b):\n%s", diff)
+	}
+}
+
+// decodeAllYAMLDocs decodes every non-empty YAML document across all rendered chart templates
+// in deterministic template-path order (ignoring comments and empty templates).
+func decodeAllYAMLDocs(t *testing.T, rendered map[string]string) []map[string]any {
+	t.Helper()
+	keys := make([]string, 0, len(rendered))
+	for k := range rendered {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+
+	var docs []map[string]any
+	for _, k := range keys {
+		dec := yaml.NewDecoder(strings.NewReader(rendered[k]))
+		for {
+			var doc map[string]any
+			err := dec.Decode(&doc)
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				t.Fatalf("yaml decode failed for %s: %v", k, err)
+			}
+			if len(doc) > 0 {
+				docs = append(docs, doc)
+			}
+		}
+	}
+	return docs
 }
 
 func verifySubChartOverridesAndGuards(t *testing.T, igDir string) {

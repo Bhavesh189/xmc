@@ -38,6 +38,7 @@ type GatewayMetrics struct {
 	HTTPRequestDurationSeconds *prometheus.HistogramVec
 	ActiveConnections          prometheus.Gauge
 	DroppedPayloadsTotal       *prometheus.CounterVec
+	AuthFailuresTotal          *prometheus.CounterVec
 
 	// Franz-Go Telemetry Metrics
 	BrokersConnections     prometheus.Gauge
@@ -59,6 +60,7 @@ func NewGatewayMetrics(reg *prometheus.Registry) *GatewayMetrics {
 		m.HTTPRequestDurationSeconds,
 		m.ActiveConnections,
 		m.DroppedPayloadsTotal,
+		m.AuthFailuresTotal,
 		m.BrokersConnections,
 		m.ProduceRecordSizeBytes,
 		m.ProduceRecordsTotal,
@@ -81,6 +83,10 @@ func newGatewayMetricCollectors(reg *prometheus.Registry) *GatewayMetrics {
 		ActiveConnections: prometheus.NewGauge(prometheus.GaugeOpts{Name: "xmc_ingestion_active_connections", Help: "Number of active HTTP connections."}),
 		DroppedPayloadsTotal: prometheus.NewCounterVec(
 			prometheus.CounterOpts{Name: "xmc_ingestion_dropped_payloads_total", Help: "Total number of dropped metric payloads."},
+			[]string{"reason"},
+		),
+		AuthFailuresTotal: prometheus.NewCounterVec(
+			prometheus.CounterOpts{Name: "xmc_ingestion_auth_failures_total", Help: "Total number of authentication failures."},
 			[]string{"reason"},
 		),
 		BrokersConnections: prometheus.NewGauge(prometheus.GaugeOpts{Name: "franz_go_brokers_connections", Help: "Number of active Franz-Go broker connections."}),
@@ -107,6 +113,13 @@ func (m *GatewayMetrics) RecordHTTPRequest(status int, path, method string, dura
 // RecordDroppedPayload increments dropped payloads counter with a specific reason.
 func (m *GatewayMetrics) RecordDroppedPayload(reason string) {
 	m.DroppedPayloadsTotal.WithLabelValues(reason).Inc()
+}
+
+// RecordAuthFailure increments auth failure counter with a specific reason.
+func (m *GatewayMetrics) RecordAuthFailure(reason string) {
+	if m != nil && m.AuthFailuresTotal != nil {
+		m.AuthFailuresTotal.WithLabelValues(reason).Inc()
+	}
 }
 
 // RecordProducedRecord records the payload size and outcome of a single publish attempt.
@@ -142,6 +155,16 @@ func sanitizePath(p string) string {
 	}
 }
 
+// sanitizeMethod normalizes arbitrary HTTP methods to prevent cardinality explosion in Prometheus.
+func sanitizeMethod(m string) string {
+	switch m {
+	case http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodOptions:
+		return m
+	default:
+		return "other"
+	}
+}
+
 // HTTPMiddleware creates a middleware wrapping an http.Handler to instrument HTTP metrics.
 func (m *GatewayMetrics) HTTPMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -153,7 +176,7 @@ func (m *GatewayMetrics) HTTPMiddleware(next http.Handler) http.Handler {
 		next.ServeHTTP(ww, r)
 
 		duration := time.Since(start)
-		m.RecordHTTPRequest(ww.statusCode, sanitizePath(r.URL.Path), r.Method, duration)
+		m.RecordHTTPRequest(ww.statusCode, sanitizePath(r.URL.Path), sanitizeMethod(r.Method), duration)
 	})
 }
 

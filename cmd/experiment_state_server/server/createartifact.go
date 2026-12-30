@@ -118,9 +118,7 @@ func (h *ArtifactHandler) provisionArtifactXID(ctx context.Context, idCtx create
 }
 
 // persistArtifact provisions an artifact XID under idCtx.parentXID on behalf of idCtx.creator,
-// stores the validated artifact under parent, and notifies the artifact observers. Callers
-// validate the artifact first: user requests through validateAndPrepareArtifactCreation, and
-// server-built artifacts by construction.
+// stores the validated artifact under parent, and notifies the artifact observers.
 func (h *ArtifactHandler) persistArtifact(ctx context.Context, idCtx createArtifactContext, parent string, artifact *msgpb.Artifact) (*msgpb.Artifact, error) {
 	artifactXID, artifactXIDEntry, err := h.provisionArtifactXID(ctx, idCtx, artifact)
 	if err != nil {

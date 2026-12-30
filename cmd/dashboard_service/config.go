@@ -22,7 +22,6 @@ import (
 	"xmanager_cloud/cmd/dashboard_service/server"
 	"xmanager_cloud/internal/auth"
 	"xmanager_cloud/internal/configutil"
-	"xmanager_cloud/internal/logging"
 )
 
 // Config holds the configuration for the dashboard service.
@@ -64,11 +63,6 @@ func loadEnvConfig() {
 
 // LoadConfig loads and returns the configuration.
 func LoadConfig() *server.Config {
-	iapEnv := os.Getenv("IAP_EXPECTED_ISSUER")
-	oidcEnv := os.Getenv("OIDC_ISSUER_URL")
-	if iapEnv == "" && oidcEnv == "" {
-		logging.Warn(context.Background(), "IAP_EXPECTED_ISSUER and OIDC_ISSUER_URL are not set or empty, using default issuer")
-	}
 	return &server.Config{
 		Port:                cfg.Port,
 		GRPCPort:            cfg.GRPCPort,
@@ -76,7 +70,7 @@ func LoadConfig() *server.Config {
 		XidServiceAddr:      cfg.XidServiceAddr,
 		MetricsStore:        cfg.MetricsStore,
 		ComponentsNamespace: cfg.ComponentsNamespace,
-		IAPIssuer:           auth.ResolveIAPIssuer(iapEnv, oidcEnv),
+		IAPIssuer:           auth.LoadIAPIssuer(context.Background()),
 		JWKSURL:             cfg.JWKSURL,
 	}
 }

@@ -34,6 +34,8 @@ CLICKHOUSE_SECRET_NAME = "clickhouse-secret"
 CLICKHOUSE_SECRET_PASSWORD_KEY = "clickhouse-password"
 CLICKHOUSE_PASSWORD = "xmc-clickhouse-e2e-pass"
 CLICKHOUSE_SERVICE_HOST = "clickhouse.xmc.svc.cluster.local"
+CLICKHOUSE_SCHEMA_REL = os.path.join("deploy", "clickhouse", "schema.sql")
+CLICKHOUSE_SCHEMA_TIMEOUT_SECONDS = 60.0
 STUDY_CONTROLLER_OIDC_SECRET = "study-controller-oidc"
 VIZIER_MANIFEST_REL = os.path.join("test", "e2e", "testdata", "vizier", "vizier.yaml")
 
@@ -116,6 +118,20 @@ class HpoDeployer:
         self._kubectl("apply", "-f", path)
         self._kubectl("rollout", "status", "deployment/clickhouse", "--timeout=180s")
 
+    def apply_clickhouse_schema(self) -> None:
+        """Applies ``deploy/clickhouse/schema.sql`` so ``xmc_metrics`` exists for objective queries."""
+        path = os.path.join(self.cfg.workspace_root, CLICKHOUSE_SCHEMA_REL)
+        with open(path, encoding="utf-8") as handle:
+            schema = handle.read()
+        # The container's own CLICKHOUSE_PASSWORD keeps the credential out of the logged command.
+        client = 'clickhouse-client --password "$CLICKHOUSE_PASSWORD" --multiquery'
+        cmd = ["kubectl", "--context", self.cfg.kube_context, "-n", XMC_NAMESPACE]
+        run_cmd(
+            [*cmd, "exec", "-i", "deployment/clickhouse", "--", "sh", "-c", client],
+            timeout=CLICKHOUSE_SCHEMA_TIMEOUT_SECONDS,
+            input_text=schema,
+        )
+
     def deploy_vizier_fixture(self) -> None:
         """Deploys the dev-only Vizier fixture in namespace ``xmc`` and waits for rollout."""
         self._kubectl("apply", "-f", os.path.join(self.cfg.workspace_root, VIZIER_MANIFEST_REL))
@@ -139,6 +155,7 @@ class HpoDeployer:
     def deploy(self) -> None:
         """Provisions ClickHouse, Vizier, the controller OIDC Secret, and ``stable-2026b``."""
         self.deploy_clickhouse()
+        self.apply_clickhouse_schema()
         self.deploy_vizier_fixture()
         self.create_study_controller_oidc_secret()
         self.install_profile()

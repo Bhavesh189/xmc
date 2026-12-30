@@ -33,6 +33,10 @@ vars:
 
   namespace: xmc
   environment:
+  # Main XMC Helm release (deploy/helm) name. Defaults to
+  # xmc-$(vars.deployment_name)-$(vars.environment) to preserve in-place upgrades for
+  # existing deployments; new deployments may opt into a shorter name (e.g., "xmc-<environment>").
+  helm_release_name: "xmc-$(vars.deployment_name)-$(vars.environment)"
   gcp_public_cidrs_access_enabled: false
   authorized_cidr: 0.0.0.0/0
   deletion_protection: false
@@ -87,6 +91,7 @@ vars:
   health_service_deployment_enabled: true
   admin_panel_observability_url: "" # External dashboard URL displayed on the admin panel to redirect to custom monitoring tool
   dashboard_service_deployment_enabled: false
+  gateway_metrics_ingest_enabled: false
   rod_deployment_enabled: true
   log_monitor_deployment_enabled: true
   health_status_cache_ttl: 15s
@@ -192,6 +197,15 @@ deployment_groups:
       name: xmc-sc-sa
       project_roles: []
 
+  # Dedicated Google service account for the internet-facing ingestion-gateway component. Holds no
+  # project-wide IAM roles: operators using secrets.csi.enabled grant it roles/secretmanager.secretAccessor
+  # only on the JWT signing secret.
+  - id: ingestion_gateway_service_account
+    source: modules/project/service-account
+    settings:
+      name: xmc-ig-sa
+      project_roles: []
+
   - id: db_spanner
     source: ./deploy/ctk_v2/modules/spanner
     settings:
@@ -266,9 +280,10 @@ deployment_groups:
       project_id: $(vars.project_id)
       environment: $(vars.environment)
       domains:
-      - "$(vars.environment).$(vars.domain_name)"
-      - "api.$(vars.environment).$(vars.domain_name)"
-      - "grpc.$(vars.environment).$(vars.domain_name)"
+      - $(vars.environment).$(vars.domain_name)
+      - api.$(vars.environment).$(vars.domain_name)
+      - grpc.$(vars.environment).$(vars.domain_name)
+      extra_domains: '$(vars.gateway_metrics_ingest_enabled ? ["metrics-ingest.${vars.environment}.${vars.domain_name}"] : [])'
 
 - group: compute
   modules:
@@ -359,6 +374,15 @@ deployment_groups:
     settings:
       service_account_email: $(study_controller_service_account.service_account_email)
       k8s_service_account_name: xmc-study-controller
+
+  # Created unconditionally alongside the other optional workload bindings so operators enabling
+  # ingestion-gateway CSI auth in stable-2026b can configure gcpServiceAccount without editing
+  # the blueprint.
+  - id: xmc_wi_binding_ingestion_gateway
+    source: modules/project/workload_identity_binding
+    settings:
+      service_account_email: $(ingestion_gateway_service_account.service_account_email)
+      k8s_service_account_name: ingestion-gateway-service-account
 
   - id: compute_cluster
     source: modules/scheduler/gke-cluster
@@ -456,7 +480,7 @@ deployment_groups:
     source: community/modules/management/direct-helm-install
     use: [compute_cluster, redis]
     settings:
-      release_name: xmc-$(vars.deployment_name)-$(vars.environment)
+      release_name: $(vars.helm_release_name)
       chart_name: $(ghpc_stage("../helm"))
       values_yaml:
       - $(ghpc_stage("../helm/values.yaml"))
@@ -557,6 +581,9 @@ deployment_groups:
         value: "$(vars.environment).$(vars.domain_name)"
       - name: gateway.certMap
         value: $(xmc_cert_manager.certificate_map_name)
+      - name: gateway.metricsIngestEnabled
+        value: $(vars.gateway_metrics_ingest_enabled)
+        type: auto
       - name: experimentStateServer.spannerDatabaseName
         value: "projects/$(vars.project_id)/instances/xmc-$(vars.environment)/databases/$(db_spanner.database_ids.ess)"
       - name: gcpServiceAccount

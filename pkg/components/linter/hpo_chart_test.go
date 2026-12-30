@@ -178,9 +178,23 @@ func TestHPOChart_BridgeReleaseRendersWorkload(t *testing.T) {
 		t.Errorf("expected a plain ServiceAccount without a Workload Identity annotation, got:\n%s", sa)
 	}
 	rbac := rendered[hpoRBACFile]
-	for _, wantSub := range []string{"kind: Role", "name: xmc-study-controller-components-reader", `resourceNames: ["vizier"]`, "kind: RoleBinding", "name: xmc-study-controller-components-reader-binding"} {
+	for _, wantSub := range []string{
+		"kind: Role",
+		"name: xmc-study-controller-components-reader",
+		`resourceNames: ["vizier", "clickhouse"]`,
+		`resources: ["secrets"]`,
+		`resourceNames: ["clickhouse-secret"]`,
+		`verbs: ["get"]`,
+		"kind: RoleBinding",
+		"name: xmc-study-controller-components-reader-binding",
+	} {
 		if !strings.Contains(rbac, wantSub) {
 			t.Errorf("expected %q in rendered rbac.yaml, got:\n%s", wantSub, rbac)
+		}
+	}
+	for _, forbidden := range []string{"list", "watch"} {
+		if strings.Contains(rbac, forbidden) {
+			t.Errorf("rendered rbac.yaml must not grant %q, got:\n%s", forbidden, rbac)
 		}
 	}
 	if strings.Contains(rendered[hpoComponentFile], "kind:") {

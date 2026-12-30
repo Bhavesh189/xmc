@@ -1,0 +1,45 @@
+<!--
+Copyright 2026 Google LLC
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+     http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+-->
+<mat-card appearance="outlined">
+  <mat-card-content class="scorecard-content">
+    <mat-card-title class="scorecard-title">Search Algorithm</mat-card-title>
+    <div
+      class="algorithm-value"
+      data-testid="study-algorithm-value"
+      [class.not-specified]="algorithm() === null"
+      [attr.title]="algorithm()"
+    >
+      {{ algorithmText() }}
+    </div>
+    <dl class="limit-list">
+      <div class="limit-row" data-testid="study-parallel-trials-row">
+        <dt class="muted-text" data-testid="study-parallel-trials-label">
+          Max parallel trials (configured limit)
+        </dt>
+        <dd
+          class="limit-value"
+          data-testid="study-parallel-trials-value"
+          [class.not-specified]="parallelTrials() === null"
+        >
+          {{ parallelTrialsText() }}
+        </dd>
+      </div>
+    </dl>
+    <p class="muted-text" data-testid="study-parallel-trials-note">
+      Configured limit; effective concurrency does not exceed remaining budget.
+    </p>
+  </mat-card-content>
+</mat-card>

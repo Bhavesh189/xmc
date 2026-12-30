@@ -20,11 +20,46 @@ export interface StudyMetricSpec {
   [key: string]: any;
 }
 
+export type StudyParameterScaleType =
+  | 'SCALE_TYPE_UNSPECIFIED'
+  | 'LINEAR'
+  | 'LOG'
+  | 'REVERSE_LOG'
+  | (string & {});
+
+export interface StudyDoubleValueSpec {
+  minValue?: number;
+  maxValue?: number;
+}
+
+export interface StudyIntegerValueSpec {
+  minValue?: string;
+  maxValue?: string;
+}
+
+export interface StudyCategoricalValueSpec {
+  values?: string[];
+}
+
+export interface StudyDiscreteValueSpec {
+  values?: number[];
+}
+
+export interface StudyParameterSpec {
+  parameterId?: string;
+  scaleType?: StudyParameterScaleType;
+  doubleValueSpec?: StudyDoubleValueSpec;
+  integerValueSpec?: StudyIntegerValueSpec;
+  categoricalValueSpec?: StudyCategoricalValueSpec;
+  discreteValueSpec?: StudyDiscreteValueSpec;
+}
+
 export interface StudyConfig {
   maxTrialBudget?: number;
   maxParallelTrials?: number;
   algorithm?: string;
   metrics?: StudyMetricSpec[];
+  parameters?: StudyParameterSpec[];
   [key: string]: any;
 }
 
