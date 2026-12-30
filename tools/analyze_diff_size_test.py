@@ -281,11 +281,12 @@ class AnalyzeDiffSizeThresholdTest(unittest.TestCase):
         super().setUp()
         _patch_repo_root(self)
 
+    @mock.patch.object(analyze_diff_size, "collect_file_length_warnings", return_value=[])
     @mock.patch.object(analyze_diff_size, "count_added_lines", autospec=True, return_value=450)
     @mock.patch.object(analyze_diff_size, "list_untracked_files")
     @mock.patch.object(analyze_diff_size.subprocess, "run")
     def test_analyze_diff_size_untracked_prod_file_exceeds_prod_threshold(
-        self, mock_run, mock_untracked, _
+        self, mock_run, mock_untracked, _mock_count, _mock_warnings
     ):
         mock_run.return_value = mock.Mock(stdout="", returncode=0)
         mock_untracked.return_value = ["pkg/reconciler/new_handler.go"]
@@ -296,8 +297,9 @@ class AnalyzeDiffSizeThresholdTest(unittest.TestCase):
         self.assertTrue(res["threshold_exceeded"])
         self.assertTrue(any("Production code" in r for r in res["exceeded_reasons"]))
 
+    @mock.patch.object(analyze_diff_size, "collect_file_length_warnings", return_value=[])
     @mock.patch.object(analyze_diff_size, "get_diff_entries")
-    def test_analyze_diff_size_within_thresholds(self, mock_diff_entries):
+    def test_analyze_diff_size_within_thresholds(self, mock_diff_entries, _mock_warnings):
         mock_diff_entries.return_value = [
             (100, "pkg/reconciler/handler.go"),  # prod: 100
             (200, "pkg/reconciler/handler_test.go"),  # test: 200
@@ -315,9 +317,37 @@ class AnalyzeDiffSizeThresholdTest(unittest.TestCase):
         self.assertEqual(res["metrics"]["total_code_lines"], 300)
         self.assertEqual(res["metrics"]["doc_lines"], 50)
         self.assertEqual(res["metrics"]["generated_lines"], 1000)
+        self.assertEqual(res["file_length_warnings"], [])
+        self.assertEqual(
+            res["file_length_thresholds"],
+            {"prod_lines": 400, "test_lines": 800, "growth_lines": 25},
+        )
 
+    @mock.patch.object(analyze_diff_size, "collect_file_length_warnings")
     @mock.patch.object(analyze_diff_size, "get_diff_entries")
-    def test_analyze_diff_size_exceeds_prod_threshold(self, mock_diff_entries):
+    def test_analyze_diff_size_file_length_warnings_are_non_blocking(
+        self, mock_diff_entries, mock_warnings
+    ):
+        mock_diff_entries.return_value = [(30, "pkg/reconciler/handler.go")]
+        warning = analyze_diff_size.FileLengthWarning(
+            path="pkg/reconciler/handler.go",
+            category="prod",
+            limit=400,
+            before_lines=380,
+            current_lines=410,
+            growth=30,
+        ).to_dict()
+        mock_warnings.return_value = [warning]
+
+        res = analyze_diff_size.analyze_diff_size(argparse.Namespace(base_ref="origin/main..."))
+
+        self.assertFalse(res["threshold_exceeded"])
+        self.assertFalse(res["should_trigger_split_verifier"])
+        self.assertEqual(res["file_length_warnings"], [warning])
+
+    @mock.patch.object(analyze_diff_size, "collect_file_length_warnings", return_value=[])
+    @mock.patch.object(analyze_diff_size, "get_diff_entries")
+    def test_analyze_diff_size_exceeds_prod_threshold(self, mock_diff_entries, _mock_warnings):
         mock_diff_entries.return_value = [
             (410, "pkg/reconciler/handler.go"),  # prod: 410 (>= 400)
             (50, "pkg/reconciler/handler_test.go"),  # test: 50
@@ -330,8 +360,11 @@ class AnalyzeDiffSizeThresholdTest(unittest.TestCase):
         self.assertTrue(res["should_trigger_split_verifier"])
         self.assertTrue(any("Production code" in r for r in res["exceeded_reasons"]))
 
+    @mock.patch.object(analyze_diff_size, "collect_file_length_warnings", return_value=[])
     @mock.patch.object(analyze_diff_size, "get_diff_entries")
-    def test_analyze_diff_size_exceeds_total_code_threshold(self, mock_diff_entries):
+    def test_analyze_diff_size_exceeds_total_code_threshold(
+        self, mock_diff_entries, _mock_warnings
+    ):
         mock_diff_entries.return_value = [
             (350, "pkg/reconciler/handler.go"),  # prod: 350 (< 400)
             (700, "pkg/reconciler/handler_test.go"),  # test: 700
@@ -345,8 +378,9 @@ class AnalyzeDiffSizeThresholdTest(unittest.TestCase):
         self.assertTrue(res["should_trigger_split_verifier"])
         self.assertTrue(any("Total code" in r for r in res["exceeded_reasons"]))
 
+    @mock.patch.object(analyze_diff_size, "collect_file_length_warnings", return_value=[])
     @mock.patch.object(analyze_diff_size, "get_diff_entries")
-    def test_analyze_diff_size_exceeds_doc_threshold(self, mock_diff_entries):
+    def test_analyze_diff_size_exceeds_doc_threshold(self, mock_diff_entries, _mock_warnings):
         mock_diff_entries.return_value = [
             (100, "pkg/reconciler/handler.go"),  # prod: 100
             (1010, "docs/large_spec.md"),  # doc: 1010 (>= 1000)
@@ -358,6 +392,249 @@ class AnalyzeDiffSizeThresholdTest(unittest.TestCase):
         self.assertTrue(res["threshold_exceeded"])
         self.assertTrue(res["should_trigger_split_verifier"])
         self.assertTrue(any("Documentation diff" in r for r in res["exceeded_reasons"]))
+
+
+class EvaluateFileLengthWarningTest(unittest.TestCase):
+    """Tests pure file-length threshold and growth boundary rules."""
+
+    def test_at_limit_does_not_warn(self):
+        self.assertIsNone(
+            analyze_diff_size.evaluate_file_length_warning("pkg/a.go", "prod", 0, 400)
+        )
+        self.assertIsNone(
+            analyze_diff_size.evaluate_file_length_warning("pkg/a_test.go", "test", 0, 800)
+        )
+
+    def test_one_over_limit_warns_with_expected_message(self):
+        prod_warning = analyze_diff_size.evaluate_file_length_warning("pkg/a.go", "prod", 400, 401)
+        self.assertIsNotNone(prod_warning)
+        assert prod_warning is not None
+        self.assertEqual(prod_warning.current_lines, 401)
+        self.assertEqual(prod_warning.before_lines, 400)
+        self.assertEqual(prod_warning.growth, 1)
+        self.assertEqual(
+            prod_warning.message,
+            "pkg/a.go is 401 lines (+1; prod warning limit: 400). "
+            "Large files often hide SRP or DRY problems: check this one for mixed "
+            "responsibilities and duplicated logic. Don't split it just to reduce "
+            "the line count. See .agents/rules/core_engineering.md.",
+        )
+
+        test_warning = analyze_diff_size.evaluate_file_length_warning(
+            "pkg/a_test.go", "test", 800, 801
+        )
+        self.assertIsNotNone(test_warning)
+        assert test_warning is not None
+        self.assertEqual(test_warning.current_lines, 801)
+        self.assertEqual(test_warning.growth, 1)
+        self.assertEqual(
+            test_warning.message,
+            "pkg/a_test.go is 801 lines (+1; test warning limit: 800). "
+            "Large files often hide SRP or DRY problems: check this one for mixed "
+            "responsibilities and duplicated logic. Don't split it just to reduce "
+            "the line count. See .agents/rules/core_engineering.md.",
+        )
+
+    def test_already_over_limit_growth_threshold(self):
+        # Growth of exactly 25 does NOT warn when already over the limit.
+        self.assertIsNone(
+            analyze_diff_size.evaluate_file_length_warning("pkg/a.go", "prod", 401, 426)
+        )
+        self.assertIsNone(
+            analyze_diff_size.evaluate_file_length_warning("pkg/a_test.go", "test", 801, 826)
+        )
+        # Shrinking a file already over the limit does NOT warn.
+        self.assertIsNone(
+            analyze_diff_size.evaluate_file_length_warning("pkg/a.go", "prod", 500, 450)
+        )
+
+        # Growth of 26 DOES warn when already over the limit.
+        prod_warning = analyze_diff_size.evaluate_file_length_warning("pkg/a.go", "prod", 401, 427)
+        self.assertIsNotNone(prod_warning)
+        assert prod_warning is not None
+        self.assertEqual(prod_warning.current_lines, 427)
+        self.assertEqual(prod_warning.growth, 26)
+
+        test_warning = analyze_diff_size.evaluate_file_length_warning(
+            "pkg/a_test.go", "test", 801, 827
+        )
+        self.assertIsNotNone(test_warning)
+        assert test_warning is not None
+        self.assertEqual(test_warning.current_lines, 827)
+        self.assertEqual(test_warning.growth, 26)
+
+    def test_generated_and_doc_categories_are_skipped(self):
+        self.assertIsNone(
+            analyze_diff_size.evaluate_file_length_warning("api/v1/api.pb.go", "generated", 0, 2000)
+        )
+        self.assertIsNone(
+            analyze_diff_size.evaluate_file_length_warning("docs/design.md", "doc", 0, 2000)
+        )
+
+
+class CollectFileLengthWarningsTest(unittest.TestCase):
+    """Tests git diff integration and file-length warning collection."""
+
+    def setUp(self):
+        super().setUp()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def _lines(self, count: int, header: str = "") -> bytes:
+        body = [header] if header else []
+        body.extend(f"line_{idx}" for idx in range(count - len(body)))
+        return ("\n".join(body) + "\n").encode("utf-8")
+
+    def test_parse_name_status_z_handles_all_statuses(self):
+        raw = (
+            "A\0pkg/new.go\0"
+            "M\0pkg/mod.go\0"
+            "D\0pkg/del.go\0"
+            "R092\0pkg/old_name.go\0pkg/new_name.go\0"
+            "C100\0pkg/src.go\0pkg/copy.go\0"
+        )
+        changed, seen = analyze_diff_size._parse_name_status_z(raw)
+        self.assertEqual(
+            changed,
+            [
+                analyze_diff_size.ChangedFile(new_path="pkg/new.go", old_path=None),
+                analyze_diff_size.ChangedFile(new_path="pkg/mod.go", old_path="pkg/mod.go"),
+                analyze_diff_size.ChangedFile(
+                    new_path="pkg/new_name.go", old_path="pkg/old_name.go"
+                ),
+                analyze_diff_size.ChangedFile(new_path="pkg/copy.go", old_path=None),
+            ],
+        )
+        self.assertEqual(
+            seen,
+            {"pkg/new.go", "pkg/mod.go", "pkg/del.go", "pkg/new_name.go", "pkg/copy.go"},
+        )
+
+    @mock.patch.object(analyze_diff_size, "list_untracked_files", return_value=[])
+    @mock.patch.object(analyze_diff_size, "_count_base_lines")
+    @mock.patch.object(analyze_diff_size, "_resolve_base_revision", return_value="abc123")
+    @mock.patch.object(analyze_diff_size, "_run_name_status_z")
+    def test_new_deleted_and_generated_files(
+        self, mock_status, mock_resolve, mock_base_lines, _mock_untracked
+    ):
+        _write_file(self.root, "pkg/new_ok.go", self._lines(400))
+        _write_file(self.root, "pkg/new_big.go", self._lines(401))
+        _write_file(self.root, "pkg/new_big_test.go", self._lines(801))
+        _write_file(self.root, "pkg/api.pb.go", self._lines(2000))
+        _write_file(self.root, "docs/guide.md", self._lines(1500))
+        mock_status.return_value = (
+            "A\0pkg/new_ok.go\0"
+            "A\0pkg/new_big.go\0"
+            "A\0pkg/new_big_test.go\0"
+            "A\0pkg/api.pb.go\0"
+            "A\0docs/guide.md\0"
+            "D\0pkg/deleted_huge.go\0"
+        )
+
+        warnings = analyze_diff_size.collect_file_length_warnings("origin/main...", self.root)
+
+        self.assertEqual([w["path"] for w in warnings], ["pkg/new_big.go", "pkg/new_big_test.go"])
+        self.assertEqual(warnings[0]["before_lines"], 0)
+        self.assertEqual(warnings[0]["current_lines"], 401)
+        self.assertEqual(warnings[0]["growth"], 401)
+        self.assertEqual(warnings[1]["before_lines"], 0)
+        self.assertEqual(warnings[1]["current_lines"], 801)
+        self.assertEqual(warnings[1]["growth"], 801)
+        mock_resolve.assert_not_called()
+        mock_base_lines.assert_not_called()
+
+    @mock.patch.object(analyze_diff_size, "list_untracked_files", return_value=[])
+    @mock.patch.object(analyze_diff_size, "_count_base_lines")
+    @mock.patch.object(analyze_diff_size, "_resolve_base_revision", return_value="base-sha")
+    @mock.patch.object(analyze_diff_size, "_run_name_status_z")
+    def test_renamed_files_use_old_path_baseline(
+        self, mock_status, mock_resolve, mock_base_lines, _mock_untracked
+    ):
+        _write_file(self.root, "pkg/renamed_no_warn.go", self._lines(430))
+        _write_file(self.root, "pkg/renamed_warn.go", self._lines(431))
+        mock_status.return_value = (
+            "R090\0pkg/old_a.go\0pkg/renamed_no_warn.go\0R090\0pkg/old_b.go\0pkg/renamed_warn.go\0"
+        )
+        # Both old paths were 405 lines: +25 -> no warning, +26 -> warning.
+        mock_base_lines.side_effect = lambda rev, path, root: {
+            "pkg/old_a.go": 405,
+            "pkg/old_b.go": 405,
+        }[path]
+
+        warnings = analyze_diff_size.collect_file_length_warnings("origin/main...", self.root)
+
+        self.assertEqual(len(warnings), 1)
+        self.assertEqual(warnings[0]["path"], "pkg/renamed_warn.go")
+        self.assertEqual(warnings[0]["before_lines"], 405)
+        self.assertEqual(warnings[0]["current_lines"], 431)
+        self.assertEqual(warnings[0]["growth"], 26)
+        mock_resolve.assert_called_once_with("origin/main...", self.root)
+
+    @mock.patch.object(
+        analyze_diff_size,
+        "list_untracked_files",
+        return_value=["pkg/revive.go", "tools/pylint_file.py", "cmd/ui/eslint_file.ts"],
+    )
+    @mock.patch.object(analyze_diff_size, "_run_name_status_z", return_value="")
+    def test_linter_exception_comments_do_not_suppress_warnings(
+        self, _mock_status, _mock_untracked
+    ):
+        _write_file(self.root, "pkg/revive.go", self._lines(405, "//revive:disable"))
+        _write_file(self.root, "tools/pylint_file.py", self._lines(405, "# pylint: disable=all"))
+        _write_file(self.root, "cmd/ui/eslint_file.ts", self._lines(405, "/* eslint-disable */"))
+
+        warnings = analyze_diff_size.collect_file_length_warnings("origin/main...", self.root)
+
+        self.assertEqual(
+            [w["path"] for w in warnings],
+            ["cmd/ui/eslint_file.ts", "pkg/revive.go", "tools/pylint_file.py"],
+        )
+
+    @mock.patch.object(analyze_diff_size.subprocess, "run")
+    def test_resolve_base_revision_variants(self, mock_run):
+        mock_run.return_value = mock.Mock(stdout="deadbeef\n", returncode=0)
+
+        self.assertEqual(analyze_diff_size._resolve_base_revision(None, self.root), "")
+        self.assertEqual(
+            analyze_diff_size._resolve_base_revision("origin/main..HEAD", self.root),
+            "origin/main",
+        )
+        self.assertEqual(
+            analyze_diff_size._resolve_base_revision("origin/main", self.root),
+            "origin/main",
+        )
+        self.assertEqual(
+            analyze_diff_size._resolve_base_revision("origin/main...", self.root),
+            "deadbeef",
+        )
+        mock_run.assert_called_once_with(
+            ["git", "merge-base", "origin/main", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=True,
+            cwd=self.root,
+        )
+
+    @mock.patch.object(analyze_diff_size.subprocess, "run")
+    def test_count_base_lines_and_git_errors(self, mock_run):
+        mock_run.return_value = mock.Mock(stdout=b"a\nb\nc", returncode=0)
+        self.assertEqual(analyze_diff_size._count_base_lines("deadbeef", "pkg/a.go", self.root), 3)
+
+        mock_run.side_effect = subprocess.CalledProcessError(
+            128, ["git", "show"], stderr=b"fatal: bad object"
+        )
+        with self.assertRaises(HandledError):
+            analyze_diff_size._count_base_lines("deadbeef", "pkg/a.go", self.root)
+
+        mock_run.side_effect = subprocess.CalledProcessError(
+            128, ["git", "diff"], stderr="fatal: bad ref"
+        )
+        with self.assertRaises(HandledError):
+            analyze_diff_size._run_name_status_z("bad-ref", self.root)
+
+        with self.assertRaises(HandledError):
+            analyze_diff_size._resolve_base_revision("bad-ref...", self.root)
 
 
 if __name__ == "__main__":
