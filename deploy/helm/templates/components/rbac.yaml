@@ -72,7 +72,7 @@ rules:
     verbs: ["create"]
   - apiGroups: [""]
     resources: ["serviceaccounts"]
-    resourceNames: ["xmc-study-controller"]
+    resourceNames: ["xmc-study-controller", "ingestion-gateway-service-account"]
     verbs: ["get", "update", "patch", "delete"]
   - apiGroups: ["autoscaling"]
     resources: ["horizontalpodautoscalers"]

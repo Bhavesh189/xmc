@@ -57,6 +57,15 @@ HPO_COMPONENT_VALUES = {
     "hpoDeployment.essAudience": "test-ess-audience",
     "hpoDeployment.studyControllerServiceAccount": "xmc-sc-sa@example.iam.gserviceaccount.com",
 }
+INGESTION_GATEWAY_COMPONENT_CHART_PATH = os.path.join(
+    "deploy", "profiles", "stable-2026b", "components", "ingestion-gateway"
+)
+INGESTION_GATEWAY_COMPONENT_VALUES = {
+    "ingestionGatewayDeployment.enabled": "true",
+    "ingestionGatewayDeployment.requireAuth": "true",
+    "ingestionGatewayDeployment.secretsCsiEnabled": "true",
+    "ingestionGatewayDeployment.gcpServiceAccount": "xmc-wl-sa@example.iam.gserviceaccount.com",
+}
 
 # Manifests are matched with regexes rather than parsed, because the chart suites run under the
 # host interpreter in CI and a YAML parser is not among the dependencies that guarantees.
@@ -106,13 +115,21 @@ class WorkloadIdentityBindingTest(unittest.TestCase):
         with open(find_repo_file(BLUEPRINT_PATH), encoding="utf-8") as blueprint:
             cls.blueprint_text = blueprint.read()
         cls.bound = bound_service_accounts(cls.blueprint_text)
-        cls.annotated = annotated_service_accounts(
-            render_chart(ALL_SERVICES_ENABLED)
-        ) | annotated_service_accounts(
-            render_chart(
-                HPO_COMPONENT_VALUES,
-                chart_dir=HPO_COMPONENT_CHART_PATH,
-                release_name="xmc-cmp-hpo",
+        cls.annotated = (
+            annotated_service_accounts(render_chart(ALL_SERVICES_ENABLED))
+            | annotated_service_accounts(
+                render_chart(
+                    HPO_COMPONENT_VALUES,
+                    chart_dir=HPO_COMPONENT_CHART_PATH,
+                    release_name="xmc-cmp-hpo",
+                )
+            )
+            | annotated_service_accounts(
+                render_chart(
+                    INGESTION_GATEWAY_COMPONENT_VALUES,
+                    chart_dir=INGESTION_GATEWAY_COMPONENT_CHART_PATH,
+                    release_name="xmc-cmp-ingestion-gateway",
+                )
             )
         )
 
@@ -123,6 +140,7 @@ class WorkloadIdentityBindingTest(unittest.TestCase):
         self.assertIn("dashboard-service-account", self.annotated)
         self.assertIn("xmc-bridge-sa", self.annotated)
         self.assertIn("xmc-study-controller", self.annotated)
+        self.assertIn("ingestion-gateway-service-account", self.annotated)
 
     def test_rod_binding_targets_spanner_workload_service_account(self) -> None:
         """Verifies ROD binds to workload_service_account, which holds Spanner databaseUser."""

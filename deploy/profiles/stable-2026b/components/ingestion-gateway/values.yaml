@@ -19,6 +19,7 @@ parameters:
   requireAuth: false
   jwtSecretName: ""
   secretsCsiEnabled: false
+  gcpServiceAccount: ""
   gatewayEnabled: false
   gatewayName: "xmc-gateway"
   gatewayHostname: ""

@@ -22,9 +22,10 @@ import (
 
 const (
 	// Default timeouts and payload constraints.
-	DefaultReadTimeout       = 5 * time.Second
-	DefaultWriteTimeout      = 10 * time.Second
-	DefaultIdleTimeout       = 30 * time.Second
+	DefaultReadTimeout  = 5 * time.Second
+	DefaultWriteTimeout = 10 * time.Second
+	// Exceeds GKE/GCP External HTTP(S) Load Balancer's 600s keepalive timeout (Google recommends 620s) to prevent race-condition 502s.
+	DefaultIdleTimeout       = 620 * time.Second
 	DefaultReadHeaderTimeout = 5 * time.Second
 	DefaultMaxHeaderBytes    = 1 * 1024 * 1024  // 1MB
 	DefaultMaxBodyBytes      = 10 * 1024 * 1024 // 10MB

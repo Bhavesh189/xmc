@@ -58,21 +58,17 @@
 {{- $hpaRaw := $hpaCandidate | default "true" -}}
 {{- $hpaEnabled := or (eq $hpaRaw "true") (eq $hpaRaw "1") -}}
 {{- $requireAuth := eq (include "ingestion-gateway.requireAuth" .) "true" -}}
-{{- $csiRaw := "false" -}}
-{{- if and (hasKey $ig "secretsCsiEnabled") (not (kindIs "invalid" $ig.secretsCsiEnabled)) (ne ($ig.secretsCsiEnabled | toString | trim) "") -}}
-  {{- $csiRaw = ($ig.secretsCsiEnabled | toString | lower | trim) -}}
-{{- else if and (hasKey $params "secretsCsiEnabled") (not (kindIs "invalid" $params.secretsCsiEnabled)) (ne ($params.secretsCsiEnabled | toString | trim) "") -}}
-  {{- $csiRaw = ($params.secretsCsiEnabled | toString | lower | trim) -}}
-{{- end -}}
-{{- $csiEnabled := or (eq $csiRaw "true") (eq $csiRaw "1") -}}
-{{- $defaultJwtSecretName := ternary "backend-jwt-secrets" "backend-oauth-secrets" $csiEnabled -}}
+{{- $csiEnabled := eq (include "ingestion-gateway.secretsCsiEnabled" .) "true" -}}
+{{- $gcpSa := include "ingestion-gateway.gcpServiceAccount" . | trim -}}
+{{- $explicitSa := ($ig.serviceAccountName | default $params.serviceAccountName | default "") | toString | trim -}}
 {{- $jwtSecretName := "" -}}
 {{- if and (hasKey $ig "jwtSecretName") (not (kindIs "invalid" $ig.jwtSecretName)) (ne ($ig.jwtSecretName | toString | trim) "") -}}
   {{- $jwtSecretName = ($ig.jwtSecretName | toString | trim) -}}
 {{- else if and (hasKey $params "jwtSecretName") (not (kindIs "invalid" $params.jwtSecretName)) (ne ($params.jwtSecretName | toString | trim) "") -}}
   {{- $jwtSecretName = ($params.jwtSecretName | toString | trim) -}}
-{{- else -}}
-  {{- $jwtSecretName = $defaultJwtSecretName -}}
+{{- end -}}
+{{- if and $requireAuth $csiEnabled (eq $jwtSecretName "") (eq $explicitSa "") (eq $gcpSa "") -}}
+  {{- fail "ingestion-gateway: secretsCsiEnabled=true with requireAuth=true and empty jwtSecretName requires gcpServiceAccount or serviceAccountName for Workload Identity access to Secret Manager" -}}
 {{- end -}}
 {{- $replicas := 1 -}}
 {{- if and (hasKey $ig "replicas") (not (kindIs "invalid" $ig.replicas)) (ne ($ig.replicas | toString | trim) "") -}}
@@ -81,7 +77,7 @@
   {{- $replicas = ($params.replicas | toString | trim | int) -}}
 {{- end -}}
 {{- $managedBy := .Release.Service | default "Helm" | quote -}}
-{{- $saName := ($ig.serviceAccountName | default $params.serviceAccountName | default .Values.serviceAccountName | default "default") | toString -}}
+{{- $saName := include "ingestion-gateway.serviceAccountName" . -}}
 {{- $ns := ((.Values.namespace | toString | trim) | default (ternary .Release.Namespace "xmc" (and (ne .Release.Namespace "") (ne .Release.Namespace "default")))) | toString }}
 apiVersion: apps/v1
 kind: Deployment
@@ -133,11 +129,19 @@ spec:
       {{- end }}
       {{- if $requireAuth }}
       - name: auth-secrets
+        {{- if and $csiEnabled (eq $jwtSecretName "") }}
+        csi:
+          driver: secrets-store-gke.csi.k8s.io
+          readOnly: true
+          volumeAttributes:
+            secretProviderClass: "gcp-secrets-provider"
+        {{- else }}
         secret:
-          secretName: {{ $jwtSecretName | quote }}
+          secretName: {{ ($jwtSecretName | default "backend-oauth-secrets") | quote }}
           items:
           - key: jwt-secret
             path: jwt-secret
+        {{- end }}
       {{- end }}
       {{- end }}
       containers:

@@ -54,3 +54,48 @@ Accepts boolean true, "true" (case-insensitive, surrounding whitespace ignored),
 {{- end -}}
 {{- if or (eq $raw "true") (eq $raw "1") -}}true{{- else -}}false{{- end -}}
 {{- end -}}
+
+{{/*
+Whether Secrets Store CSI Driver is enabled for mounting the JWT secret directly from GCP Secret Manager.
+Accepts boolean true, "true" (case-insensitive, surrounding whitespace ignored), or "1".
+*/}}
+{{- define "ingestion-gateway.secretsCsiEnabled" -}}
+{{- $ig := .Values.ingestionGatewayDeployment | default dict -}}
+{{- $params := .Values.parameters | default dict -}}
+{{- $raw := "false" -}}
+{{- if and (hasKey $ig "secretsCsiEnabled") (not (kindIs "invalid" $ig.secretsCsiEnabled)) (ne ($ig.secretsCsiEnabled | toString | trim) "") -}}
+  {{- $raw = ($ig.secretsCsiEnabled | toString | lower | trim) -}}
+{{- else if and (hasKey $params "secretsCsiEnabled") (not (kindIs "invalid" $params.secretsCsiEnabled)) (ne ($params.secretsCsiEnabled | toString | trim) "") -}}
+  {{- $raw = ($params.secretsCsiEnabled | toString | lower | trim) -}}
+{{- end -}}
+{{- if or (eq $raw "true") (eq $raw "1") -}}true{{- else -}}false{{- end -}}
+{{- end -}}
+
+{{/*
+Trimmed Google Service Account email for Workload Identity (empty string when unset).
+*/}}
+{{- define "ingestion-gateway.gcpServiceAccount" -}}
+{{- $ig := .Values.ingestionGatewayDeployment | default dict -}}
+{{- $params := .Values.parameters | default dict -}}
+{{- ($ig.gcpServiceAccount | default $params.gcpServiceAccount | default .Values.gcpServiceAccount | default "") | toString | trim -}}
+{{- end -}}
+
+{{/*
+Resolved Kubernetes ServiceAccount name for ingestion-gateway pods and RoleBinding.
+Uses an explicit override if provided, otherwise "ingestion-gateway-service-account" when
+CSI or Workload Identity is configured, otherwise .Values.serviceAccountName ("default").
+*/}}
+{{- define "ingestion-gateway.serviceAccountName" -}}
+{{- $ig := .Values.ingestionGatewayDeployment | default dict -}}
+{{- $params := .Values.parameters | default dict -}}
+{{- $explicitSa := ($ig.serviceAccountName | default $params.serviceAccountName | default "") | toString | trim -}}
+{{- $gcpSa := include "ingestion-gateway.gcpServiceAccount" . | trim -}}
+{{- $csiEnabled := eq (include "ingestion-gateway.secretsCsiEnabled" .) "true" -}}
+{{- if ne $explicitSa "" -}}
+  {{- $explicitSa -}}
+{{- else if or $csiEnabled (ne $gcpSa "") -}}
+  {{- "ingestion-gateway-service-account" -}}
+{{- else -}}
+  {{- (.Values.serviceAccountName | default "default") | toString -}}
+{{- end -}}
+{{- end -}}

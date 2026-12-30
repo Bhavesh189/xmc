@@ -403,6 +403,7 @@ func TestDefaultProfileCharts_Stable2026bIngestionGatewayRendersWorkload(t *test
 				"gatewayEnabled":    "true",
 				"gatewayHostname":   "metrics-ingest.dev.example.com",
 				"secretsCsiEnabled": "true",
+				"gcpServiceAccount": "xmc-wl-sa@example.iam.gserviceaccount.com",
 			},
 		})
 		rendered, err := render(bridgeVals)
@@ -411,7 +412,9 @@ func TestDefaultProfileCharts_Stable2026bIngestionGatewayRendersWorkload(t *test
 		}
 		dep := rendered["ingestion-gateway/templates/deployment.yaml"]
 		for _, want := range []string{
-			`secretName: "backend-jwt-secrets"`,
+			`driver: secrets-store-gke.csi.k8s.io`,
+			`secretProviderClass: "gcp-secrets-provider"`,
+			`serviceAccountName: "ingestion-gateway-service-account"`,
 			`"-require_auth=true"`,
 			`xmc.google.com/metrics-auth: "true"`,
 			`name: INGESTION_REQUIRE_AUTH`,
@@ -419,6 +422,19 @@ func TestDefaultProfileCharts_Stable2026bIngestionGatewayRendersWorkload(t *test
 		} {
 			if !strings.Contains(dep, want) {
 				t.Errorf("bridge-built deployment.yaml missing %q:\n%s", want, dep)
+			}
+		}
+		if strings.Contains(dep, `secretName: "backend-jwt-secrets"`) {
+			t.Errorf("bridge-built deployment.yaml should mount CSI volume directly rather than backend-jwt-secrets:\n%s", dep)
+		}
+		sa := rendered["ingestion-gateway/templates/serviceaccount.yaml"]
+		for _, want := range []string{
+			"kind: ServiceAccount",
+			"name: ingestion-gateway-service-account",
+			`iam.gke.io/gcp-service-account: "xmc-wl-sa@example.iam.gserviceaccount.com"`,
+		} {
+			if !strings.Contains(sa, want) {
+				t.Errorf("bridge-built serviceaccount.yaml missing %q:\n%s", want, sa)
 			}
 		}
 		route := rendered["ingestion-gateway/templates/httproute.yaml"]
@@ -435,19 +451,58 @@ func TestDefaultProfileCharts_Stable2026bIngestionGatewayRendersWorkload(t *test
 		}
 	})
 
-	t.Run("requireAuth with secretsCsiEnabled true selects backend-jwt-secrets", func(t *testing.T) {
+	t.Run("requireAuth with secretsCsiEnabled true mounts gcp-secrets-provider CSI volume", func(t *testing.T) {
 		rendered, err := render(map[string]any{
+			"ingestionGatewayDeployment": map[string]any{
+				"enabled":           true,
+				"requireAuth":       true,
+				"secretsCsiEnabled": true,
+				"gcpServiceAccount": "xmc-wl-sa@example.iam.gserviceaccount.com",
+			},
+		})
+		if err != nil {
+			t.Fatalf("render failed: %v", err)
+		}
+		dep := rendered["ingestion-gateway/templates/deployment.yaml"]
+		if !strings.Contains(dep, `secretProviderClass: "gcp-secrets-provider"`) || !strings.Contains(dep, `driver: secrets-store-gke.csi.k8s.io`) {
+			t.Errorf("deployment.yaml expected gcp-secrets-provider CSI volume with secretsCsiEnabled=true:\n%s", dep)
+		}
+		if !strings.Contains(dep, `serviceAccountName: "ingestion-gateway-service-account"`) {
+			t.Errorf("deployment.yaml expected ingestion-gateway-service-account with secretsCsiEnabled=true:\n%s", dep)
+		}
+		if strings.Contains(dep, `secretName: "backend-jwt-secrets"`) {
+			t.Errorf("deployment.yaml must not mount backend-jwt-secrets when CSI is enabled:\n%s", dep)
+		}
+	})
+
+	t.Run("requireAuth with secretsCsiEnabled true and no service account fails closed", func(t *testing.T) {
+		_, err := render(map[string]any{
 			"ingestionGatewayDeployment": map[string]any{
 				"enabled":           true,
 				"requireAuth":       true,
 				"secretsCsiEnabled": true,
 			},
 		})
+		if err == nil {
+			t.Fatal("expected fail-closed render error when secretsCsiEnabled=true without gcpServiceAccount, serviceAccountName, or jwtSecretName")
+		}
+	})
+
+	t.Run("requireAuth with secretsCsiEnabled true and explicit serviceAccountName uses that SA", func(t *testing.T) {
+		rendered, err := render(map[string]any{
+			"ingestionGatewayDeployment": map[string]any{
+				"enabled":            true,
+				"requireAuth":        true,
+				"secretsCsiEnabled":  true,
+				"serviceAccountName": "xid-service",
+			},
+		})
 		if err != nil {
 			t.Fatalf("render failed: %v", err)
 		}
-		if dep := rendered["ingestion-gateway/templates/deployment.yaml"]; !strings.Contains(dep, `secretName: "backend-jwt-secrets"`) {
-			t.Errorf("deployment.yaml expected backend-jwt-secrets with secretsCsiEnabled=true:\n%s", dep)
+		dep := rendered["ingestion-gateway/templates/deployment.yaml"]
+		if !strings.Contains(dep, `serviceAccountName: "xid-service"`) || !strings.Contains(dep, `secretProviderClass: "gcp-secrets-provider"`) {
+			t.Errorf("deployment.yaml expected explicit serviceAccountName and CSI volume:\n%s", dep)
 		}
 	})
 

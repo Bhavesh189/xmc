@@ -366,6 +366,15 @@ deployment_groups:
       service_account_email: $(study_controller_service_account.service_account_email)
       k8s_service_account_name: xmc-study-controller
 
+  # Created unconditionally alongside the other optional workload bindings so operators enabling
+  # ingestion-gateway CSI auth in stable-2026b can configure gcpServiceAccount without editing
+  # the blueprint.
+  - id: xmc_wi_binding_ingestion_gateway
+    source: modules/project/workload_identity_binding
+    settings:
+      service_account_email: $(workload_service_account.service_account_email)
+      k8s_service_account_name: ingestion-gateway-service-account
+
   - id: compute_cluster
     source: modules/scheduler/gke-cluster
     use: [network, node_pool_service_account]

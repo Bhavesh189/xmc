@@ -32,8 +32,8 @@ func TestNewHTTPServerConfiguration(t *testing.T) {
 	if server.WriteTimeout != 10*time.Second {
 		t.Errorf("WriteTimeout = %v, want %v", server.WriteTimeout, 10*time.Second)
 	}
-	if server.IdleTimeout != 30*time.Second {
-		t.Errorf("IdleTimeout = %v, want %v", server.IdleTimeout, 30*time.Second)
+	if server.IdleTimeout != 620*time.Second {
+		t.Errorf("IdleTimeout = %v, want %v", server.IdleTimeout, 620*time.Second)
 	}
 	if server.ReadHeaderTimeout != 5*time.Second {
 		t.Errorf("ReadHeaderTimeout = %v, want %v", server.ReadHeaderTimeout, 5*time.Second)
