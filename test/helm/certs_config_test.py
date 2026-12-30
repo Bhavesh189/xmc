@@ -148,6 +148,30 @@ class CertsConfigTest(unittest.TestCase):
                 self.assertIn("name: validator-ca", manifests)
                 self.assertIn("name: self-signed-issuer", manifests)
 
+    def test_csi_renders_dedicated_jwt_secret_provider_class_with_single_entry(self) -> None:
+        """gcp-jwt-secret-provider lists only jwt-secret so ingestion-gateway gets least privilege."""
+        manifests = render_chart(
+            {
+                "secrets.csi.enabled": "true",
+                "secrets.csi.projectNumber": "123456789",
+                "secrets.csi.jwtSecretName": "xmc-jwt-secret",
+                "secrets.csi.oauthClientSecretName": "xmc-oauth-secret",
+                "secrets.csi.clickhousePasswordSecretName": "xmc-ch-password",
+            }
+        )
+        marker = "name: gcp-jwt-secret-provider"
+        self.assertIn(marker, manifests)
+        section = manifests.split(marker, 1)[1].split("---", 1)[0]
+        resource_names = re.findall(r'resourceName:\s*"([^"]+)"', section)
+        paths = re.findall(r'path:\s*"([^"]+)"', section)
+        self.assertEqual(
+            resource_names,
+            ["projects/123456789/secrets/xmc-jwt-secret/versions/latest"],
+        )
+        self.assertEqual(paths, ["jwt-secret"])
+        self.assertNotIn("client-secret", section)
+        self.assertNotIn("clickhouse-password", section)
+
     def test_zero_cert_manager_mode_a_gateway_disabled(self) -> None:
         """Mode (a): gateway.enabled=false + external validator emits zero cert-manager CRDs."""
         values = {
@@ -382,6 +406,36 @@ class CertsConfigTest(unittest.TestCase):
         self.assertNotIn(CERT_MANAGER_API, trimmed_manifests)
         self.assertNotIn("name: xmc-bootstrap-tls", trimmed_manifests)
         self._assert_validator_secret_mounted(trimmed_values, "my-val")
+
+    def test_metrics_ingest_hostname_gated_on_opt_in_flag(self) -> None:
+        """metricsIngestHostname is omitted from TLS SANs unless gateway.metricsIngestEnabled=true."""
+        default_cert = render_template(
+            ESS_GRPC_CERT_TEMPLATE,
+            {
+                "certs.type": "letsencrypt",
+                "gateway.uiHostname": "ui.example.com",
+                "gateway.apiHostname": "api.example.com",
+                "gateway.grpcHostname": "grpc.example.com",
+            },
+        )
+        self.assertNotIn("YOUR_METRICS_INGEST_HOSTNAME", default_cert)
+        self.assertNotIn("metrics-ingest", default_cert)
+
+        default_xmc_url_cert = render_template(
+            ESS_GRPC_CERT_TEMPLATE,
+            {"certs.type": "letsencrypt", "xmcUrl": "prod.example.com"},
+        )
+        self.assertNotIn("metrics-ingest.prod.example.com", default_xmc_url_cert)
+
+        enabled_cert = render_template(
+            ESS_GRPC_CERT_TEMPLATE,
+            {
+                "certs.type": "letsencrypt",
+                "xmcUrl": "prod.example.com",
+                "gateway.metricsIngestEnabled": "true",
+            },
+        )
+        self.assertIn('"metrics-ingest.prod.example.com"', enabled_cert)
 
 
 if __name__ == "__main__":

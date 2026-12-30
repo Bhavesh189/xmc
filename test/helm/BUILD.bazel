@@ -182,6 +182,7 @@ py_test(
         "//deploy/ctk_v2:blueprint",
         "//deploy/helm:chart",
         "//deploy/profiles/stable-2026b/components/hpo:chart",
+        "//deploy/profiles/stable-2026b/components/ingestion-gateway:chart",
     ],
     imports = [
         ".",

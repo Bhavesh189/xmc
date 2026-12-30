@@ -66,6 +66,16 @@ HTTP status mapping in section 3 is identical regardless of which bus is in use.
 
 - `X-Job-Name` *(Optional)*: Fallback job name identifier if `job_name` is omitted in individual JSON metric records.
 - `X-Replica-ID` *(Optional)*: Fallback worker rank identifier if `replica_id` is omitted in individual JSON metric records.
+- `Authorization: Bearer <token>` *(Required when authentication is enabled)*: CLI-audience HS256 session JWT (`oauth2.CLIAudience`) used by remote workers to authenticate telemetry over `https://metrics-ingest.<domain>`.
+
+#### Authentication & External Ingestion
+
+- **Configuration**:
+  - `-require_auth` flag or `INGESTION_REQUIRE_AUTH=true` (parsed via `strconv.ParseBool`) enables Bearer JWT authentication on `POST /api/v1/metrics` while keeping `/healthz`, `/readyz`, and `/metrics` unauthenticated for kubelet and GKE Load Balancer health probes.
+  - The HS256 signing key is loaded exclusively from `JWT_SECRET_FILE` or `JWT_SECRET` via `pkg/auth/oauth2.LoadJWTSecretFromEnv` (never via CLI flags), enforcing the shared 32-byte minimum length. Setting `INGESTION_REQUIRE_AUTH=true` without a valid secret fails startup closed; running without authentication logs a startup `WARN`.
+- **Audience Isolation**: Only `oauth2.CLIAudience` tokens are accepted. Browser Dashboard session cookies (`oauth2.FrontendAudience`) are rejected with `401 Unauthorized`.
+- **Telemetry**: Authentication rejections increment `xmc_ingestion_auth_failures_total{reason="missing_token|invalid_token"}`.
+- **Worker Token Lifecycle (Deferred Follow-Up — Grain task #535)**: Validation is stateless (signature, issuer, `CLIAudience`, and expiration only; no per-request `IsUserAuthorized` IAM lookup). **No job gets a worker token today** (neither short-lived jobs nor jobs exceeding the `12h` CLI session TTL): XMC does not yet mint, inject, or refresh `XMC_API_KEY` for any worker pods. In addition, because `ingestion_gateway` currently accepts `oauth2.CLIAudience`, **a CLI token placed on a worker pod is also accepted by ESS** until a dedicated metrics-only audience and automated worker token lifecycle are implemented in Grain task #535.
 
 #### Forward & Backward Compatibility
 - Uses `protojson.UnmarshalOptions{DiscardUnknown: true}` to gracefully discard unknown or newly introduced schema fields without rejecting client requests with `400 Bad Request`.
@@ -113,6 +123,7 @@ Shared by both backends:
 | :--- | :--- | :--- |
 | **`202 Accepted`** | `{"status": "accepted", "count": N}` | Entire batch was successfully decoded, validated, and acknowledged by the message bus. |
 | **`400 Bad Request`** | `{"error": "bad_request", "message": "..."}` | Malformed JSON payload, invalid syntax, empty body, missing required HTTP parameters, or a publish rejected as the caller's fault (see below). |
+| **`401 Unauthorized`** | Text body | Missing, malformed, expired, wrong-audience, or invalid `Authorization: Bearer <token>` header when authentication is enabled. |
 | **`422 Unprocessable Entity`** | `{"error": "unprocessable_entity", "failed_records": [...]}` | Payload is valid JSON, but one or more records failed field-level schema validation (`metric_name` empty, `metric_value` NaN/Inf, or `step < 0`). |
 | **`503 Service Unavailable`** | `{"error": "service_unavailable", "message": "..."}` | Producer uninitialized, or an in-flight async publish hit backpressure or an unreachable bus. |
 | **`500 Internal Server Error`** | `{"error": "internal_server_error", "message": "..."}` | An in-flight async publish failed for a reason that is neither caller error nor congestion (including misconfiguration such as a missing topic or absent IAM permission). |
@@ -159,6 +170,7 @@ The Ingestion Gateway exposes all operational settings via command-line flags an
 | `-tls_key_file` | `string` | `""` | TLS client private key for mTLS. |
 | `-tls_ca_file` | `string` | `""` | CA certificate for server verification. |
 | `-tls_insecure_skip_verify` | `bool` | `false` | Skip TLS certificate verification. Testing only. |
+| `-require_auth` | `bool` | `false` | Require `CLIAudience` Bearer JWT authentication on `POST /api/v1/metrics`. Requires `JWT_SECRET` or `JWT_SECRET_FILE` (min 32 bytes); fails startup if unset. |
 
 ### Environment Variables
 
@@ -169,6 +181,8 @@ The Ingestion Gateway exposes all operational settings via command-line flags an
 | `MESSAGE_BUS` | `-message_bus` | Consulted only when the flag is not passed |
 | `REDPANDA_BROKERS`, `REDPANDA_BROKER` | `-redpanda_brokers` | Consulted whenever the flag holds its default value |
 | `TOPIC_NAME`, `REDPANDA_TOPIC` | `-topic_name` | Consulted whenever the flag holds its default value |
+| `INGESTION_REQUIRE_AUTH` | `-require_auth` | Parsed via `strconv.ParseBool`; enables auth if either flag or env is true |
+| `JWT_SECRET`, `JWT_SECRET_FILE` | *(env/file only)* | Loaded via `pkg/auth/oauth2.LoadJWTSecretFromEnv` (`JWT_SECRET_FILE` takes precedence over `JWT_SECRET`; min 32 bytes; no CLI flag) |
 
 `-message_bus` is the strict case: it has no flag-level default, so passing `-message_bus=redpanda`
 explicitly beats `MESSAGE_BUS=pubsub` rather than being mistaken for an unset flag. The default is
@@ -193,6 +207,7 @@ applied after the environment is consulted.
 | `xmc_ingestion_produce_records_total` | Both |
 | `xmc_ingestion_produce_errors_total` | Both |
 | `xmc_ingestion_produce_record_size_bytes` | Both |
+| `xmc_ingestion_auth_failures_total` | Both — labeled by `reason` (`missing_token`, `invalid_token`) |
 | `franz_go_brokers_connections` | Redpanda only — reads `0` in Pub/Sub mode, which has no broker connection concept |
 
 ---
