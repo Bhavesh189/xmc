@@ -114,6 +114,30 @@ class CompareCoverageTests(unittest.TestCase):
             self.assertEqual(data["status"], "DECREASED")
             self.assertEqual(data["summary"]["regressed_existing_lines_count"], 1)
 
+    def test_cli_errors_on_missing_lcov_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            missing = root / "missing.lcov"
+            existing = root / "ok.lcov"
+            existing.write_text("", encoding="utf-8")
+            self.assertEqual(
+                mod.main(["--scope", "backend", "--base-lcov", str(missing)]),
+                1,
+            )
+            self.assertEqual(
+                mod.main(
+                    [
+                        "--scope",
+                        "backend",
+                        "--base-lcov",
+                        str(existing),
+                        "--head-lcov",
+                        str(missing),
+                    ]
+                ),
+                1,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

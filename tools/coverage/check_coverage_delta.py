@@ -297,21 +297,24 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def _read_lcov_arg(path: Path | None, flag: str) -> str | None:
+    if path is None:
+        return ""
+    if not path.is_file():
+        sys.stderr.write(f"Error: {flag} file not found: {path}\n")
+        return None
+    return path.read_text(encoding="utf-8")
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint."""
     args = _parse_args(argv)
     repo_root = args.repo_root.resolve()
     src_roots = tuple(args.src_root) if args.src_root else (".",)
-    base_text = (
-        args.base_lcov.read_text(encoding="utf-8")
-        if (args.base_lcov and args.base_lcov.is_file())
-        else ""
-    )
-    head_text = (
-        args.head_lcov.read_text(encoding="utf-8")
-        if (args.head_lcov and args.head_lcov.is_file())
-        else ""
-    )
+    base_text = _read_lcov_arg(args.base_lcov, "--base-lcov")
+    head_text = _read_lcov_arg(args.head_lcov, "--head-lcov")
+    if base_text is None or head_text is None:
+        return 1
     payload = compare_coverage(
         scope=args.scope,
         base_cov=parse_lcov(base_text, src_roots=src_roots, repo_root=repo_root),
