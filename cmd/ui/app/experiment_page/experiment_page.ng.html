@@ -164,7 +164,12 @@ limitations under the License.
   }
 
   <mat-card class="experiment-tabs-section">
-    <mat-tab-group mat-stretch-tabs="false" mat-align-tabs="start">
+    <mat-tab-group
+      mat-stretch-tabs="false"
+      mat-align-tabs="start"
+      [selectedIndex]="selectedTabIndex()"
+      (selectedIndexChange)="onTabIndexChange($event)"
+    >
       <mat-tab label="Work Units">
         @if (isStudy) {
           <section class="study-scorecards-grid" aria-label="Study scorecards">

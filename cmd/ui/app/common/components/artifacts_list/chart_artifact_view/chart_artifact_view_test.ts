@@ -15,6 +15,7 @@ import { TestbedHarnessEnvironment } from '@angular/cdk/testing/testbed';
 import { Component, signal } from '@angular/core';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { NoopAnimationsModule } from '@angular/platform-browser/animations';
+import { provideRouter } from '@angular/router';
 import { of, throwError } from 'rxjs';
 import type { MockedObject } from 'vitest';
 
@@ -121,7 +122,7 @@ describe('ChartArtifactView', () => {
 
     await TestBed.configureTestingModule({
       imports: [TestHostComponent, NoopAnimationsModule],
-      providers: [{ provide: DashboardService, useValue: dashboardServiceSpy }],
+      providers: [provideRouter([]), { provide: DashboardService, useValue: dashboardServiceSpy }],
     }).compileComponents();
   });
 
@@ -286,5 +287,50 @@ describe('ChartArtifactView', () => {
     expect(isSummaryBoxPlot({ plotId: 'b', type: 1 })).toBe(true);
     expect(isSummaryBoxPlot({ plotId: 'c', type: PlotType.SCATTER })).toBe(false);
     expect(isSummaryBoxPlot({ plotId: 'd' })).toBe(false);
+  });
+
+  it('skips GetChartData and links to Work Units for PARALLEL_COORDINATES (string & tag 5)', async () => {
+    await setUp();
+    dashboardServiceSpy.getChartData.mockClear();
+    const setPc = (
+      type: PlotType,
+      status: ChartArtifactPayload['status'],
+      extra: { parent?: string; errorMessage?: string; chartName: string },
+    ) => {
+      host.artifact.set({
+        type: PayloadType.CHART,
+        artifact: { name: 'artifacts/55', parent: extra.parent },
+        payload: {
+          title: 'Parallel Coordinates',
+          status,
+          errorMessage: extra.errorMessage,
+          chart: { name: extra.chartName, plots: [{ plotId: 'pc', type }] },
+        },
+      });
+      fixture.detectChanges();
+    };
+
+    setPc(PlotType.PARALLEL_COORDINATES, 'SUCCESS', {
+      parent: 'experiments/7001/workUnits/2',
+      chartName: 'experiments/7001/charts/study-7001-parallel-coordinates',
+    });
+    expect(dashboardServiceSpy.getChartData).not.toHaveBeenCalled();
+    expect(await harness.getPlotCardCount()).toBe(0);
+    expect(await harness.hasRefreshButton()).toBe(false);
+    expect(await harness.getNotice()).toContain('Work Units tab');
+    expect(await harness.getViewInWorkUnitsHref()).toBe('/experiments/7001?tab=work-units');
+
+    setPc(5, 'FAILED', {
+      errorMessage: 'metrics store unavailable',
+      chartName: 'experiments/7002/charts/study-7002-parallel-coordinates',
+    });
+    expect(await harness.getNotice()).toContain('metrics store unavailable');
+    expect(await harness.getViewInWorkUnitsHref()).toBe('/experiments/7002?tab=work-units');
+
+    setPc(5, 1 as unknown as ChartArtifactPayload['status'], {
+      chartName: 'experiments/7002/charts/study-7002-parallel-coordinates',
+    });
+    expect(await harness.getNotice()).toContain('still being provisioned');
+    expect(dashboardServiceSpy.getChartData).not.toHaveBeenCalled();
   });
 });

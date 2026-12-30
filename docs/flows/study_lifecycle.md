@@ -403,12 +403,27 @@ sequenceDiagram
 - **Deterministic chart ID**: the study chart's resource name is computable from the experiment XID
   as `experiments/{xid}/charts/study-{xid}-parallel-coordinates` (parent-binding reservation rules are
   listed under Experiment-level charts below).
-- **UI rendering status**: `<xmc-chart-artifact-view>` is mounted only on work unit pages; on the
-  experiment Artifacts tab (`experiments/{xid}`), the study's `OUTPUT` `ChartArtifact` renders as an
-  `<xmc-artifact-card>` in the `Output` pipeline column displaying its `study` /
-  `parallel-coordinates` tags, comma-joined `Metrics` (`accuracy`), and — once `chart` is populated on
-  `SUCCESS` — a collapsible `Chart Data` JSON block until experiment-level `PARALLEL_COORDINATES` UI
-  rendering support lands.
+- **UI rendering status**:
+  - **Experiment Work Units tab (`experiments/{xid}`)**: `STUDY` experiments mount
+    `<xmc-parallel-coordinates-dashboard>` on the Work Units tab, issuing a single
+    `GetChartData` request for `experiments/{xid}/charts/study-{xid}-parallel-coordinates` to render
+    the interactive ECharts parallel-coordinates plot (multi-axis brushing with active filter chips,
+    goal-best Viridis objective color gradient, and hover/pin synchronization) alongside a
+    single-RPC trajectories table (default goal-best objective sort, client-side pagination,
+    keyboard/mouse pin selection, and WID drill-down links). When performance dashboards are
+    disabled (`isPerformanceDashboardEnabled === false`), `GetChartData` is skipped and the tab
+    displays a notice above `<xmc-work-units-table>`; similarly, `404` / RPC errors or unavailable
+    parallel-coordinates payloads fall back to an error banner with retry and
+    `<xmc-work-units-table>`. `STANDARD` experiments continue to mount `<xmc-work-units-table>`
+    directly.
+  - **Artifacts tab**: `<xmc-chart-artifact-view>` (mounted on work unit pages) guards against
+    `PARALLEL_COORDINATES` plots by skipping `GetChartData` and `<xmc-plot-card>`, surfacing
+    provisioning status or `error_message` alongside a **View in Work Units** link to
+    `/experiments/{xid}?tab=work-units`. On the experiment Artifacts tab, the study's `OUTPUT`
+    `ChartArtifact` renders in `<xmc-artifact-card>` inside the `Output` pipeline column with its
+    `study` / `parallel-coordinates` tags, provisioning status badge (`PROVISIONING`, `SUCCESS`, or
+    `FAILED` with `error_message`), **View in Work Units** navigation action (switching directly to
+    the experiment's `Work Units` tab), comma-joined `Metrics`, and collapsible `Chart Data` JSON.
 - **Experiment-level charts**: named `experiments/{xid}/charts/{chart}`, created and listed under
   the parent `experiments/{xid}` (`ListCharts` returns only that experiment's experiment-level charts
   and never its work unit charts), with `Chart.wid` 0 (stored as a `NULL` `Charts.Wid`, migration 021).
