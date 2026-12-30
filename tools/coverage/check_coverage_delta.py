@@ -114,24 +114,45 @@ def run_git(args: Sequence[str], *, cwd: Path) -> subprocess.CompletedProcess[st
     )
 
 
-def _find_bazel_package_in_tree(rel_path: str, ref: str, *, repo_root: Path) -> str | None:
+def _dir_has_build_file(cur: str, ref: str, *, repo_root: Path) -> bool:
+    for build_name in ("BUILD.bazel", "BUILD"):
+        candidate = f"{cur}/{build_name}"
+        if ref == "WORKTREE":
+            if (repo_root / candidate).is_file():
+                return True
+        elif run_git(["cat-file", "-e", f"{ref}:{candidate}"], cwd=repo_root).returncode == 0:
+            return True
+    return False
+
+
+def _find_bazel_package_in_tree(
+    rel_path: str,
+    ref: str,
+    *,
+    repo_root: Path,
+    dir_cache: dict[tuple[str, str], str | None] | None = None,
+) -> str | None:
     """Finds the enclosing Bazel package (`//dir:all`) in `repo_root` or at git `ref`."""
-    cur = normalize_rel_path(rel_path).rsplit("/", 1)[0] if "/" in rel_path else ""
+    norm = normalize_rel_path(rel_path)
+    cur = norm.rsplit("/", 1)[0] if "/" in norm else ""
+    visited: list[tuple[str, str]] = []
+    found: str | None = None
     while cur:
-        root = cur.split("/", 1)[0]
-        if root not in INSTRUMENTED_BACKEND_ROOTS:
-            return None
-        for build_name in ("BUILD.bazel", "BUILD"):
-            candidate = f"{cur}/{build_name}"
-            if ref == "WORKTREE":
-                if (repo_root / candidate).is_file():
-                    return f"//{cur}:all"
-            else:
-                res = run_git(["cat-file", "-e", f"{ref}:{candidate}"], cwd=repo_root)
-                if res.returncode == 0:
-                    return f"//{cur}:all"
+        key = (cur, ref)
+        if dir_cache is not None and key in dir_cache:
+            found = dir_cache[key]
+            break
+        if cur.split("/", 1)[0] not in INSTRUMENTED_BACKEND_ROOTS:
+            break
+        visited.append(key)
+        if _dir_has_build_file(cur, ref, repo_root=repo_root):
+            found = f"//{cur}:all"
+            break
         cur = cur.rsplit("/", 1)[0] if "/" in cur else ""
-    return None
+    if dir_cache is not None:
+        for key in visited:
+            dir_cache[key] = found
+    return found
 
 
 def _process_trigger_diff_line(
@@ -192,11 +213,14 @@ def _resolve_affected_packages(
     repo_root: Path,
 ) -> list[str]:
     pkg_set: set[str] = set()
+    dir_cache: dict[tuple[str, str], str | None] = {}
     for path, from_base in backend_code_paths:
         ref = base_ref if from_base else "WORKTREE"
-        pkg = _find_bazel_package_in_tree(path, ref, repo_root=repo_root)
+        pkg = _find_bazel_package_in_tree(path, ref, repo_root=repo_root, dir_cache=dir_cache)
         if pkg is None and not from_base:
-            pkg = _find_bazel_package_in_tree(path, base_ref, repo_root=repo_root)
+            pkg = _find_bazel_package_in_tree(
+                path, base_ref, repo_root=repo_root, dir_cache=dir_cache
+            )
         if pkg is not None:
             pkg_set.add(pkg)
     return sorted(pkg_set)
@@ -292,17 +316,23 @@ def _record_test_change(
         and not is_instrumented_backend_path(path)
         and (old_path is None or not is_instrumented_backend_path(old_path))
     ):
-        if status != "A":
+        if status != "A" and not status.startswith("C"):
             non_instrumented_tests.append(path)
         return
-    if status == "A":
+    if status.startswith("R"):
+        if old_path and is_scope_test_file(old_path, scope):
+            deleted_tests.append(old_path)
+        if is_scope_test_file(path, scope):
+            added_tests.append(path)
+        return
+    if not is_scope_test_file(path, scope):
+        return
+    if status == "A" or status.startswith("C"):
         added_tests.append(path)
     elif status == "D":
         deleted_tests.append(path)
     else:
         modified_tests.append(path)
-        if old_path and old_path != path and not is_scope_test_file(path, scope):
-            deleted_tests.append(old_path)
 
 
 def normalize_lcov_path(raw_sf: str, src_roots: Sequence[str], *, repo_root: Path) -> str:

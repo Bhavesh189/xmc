@@ -458,6 +458,70 @@ class DetectTriggerTests(unittest.TestCase):
             self.assertIn("should_run=true\n", gh_out.read_text(encoding="utf-8"))
             self.assertEqual(pkg_out.read_text(encoding="utf-8").strip(), "//pkg/foo:all")
 
+    def test_detect_trigger_renames_and_copies(self) -> None:
+        cases: list[tuple[str, bool, list[str], list[str], list[str]]] = [
+            ("R100\tpkg/foo/a_test.go\tpkg/foo/a.go\n", True, [], ["pkg/foo/a_test.go"], []),
+            ("R100\tpkg/foo/a.go\tpkg/foo/a_test.go\n", False, [], [], ["pkg/foo/a_test.go"]),
+            (
+                "R090\tpkg/foo/a_test.go\tpkg/foo/b_test.go\n",
+                True,
+                [],
+                ["pkg/foo/a_test.go"],
+                ["pkg/foo/b_test.go"],
+            ),
+            ("C100\tpkg/foo/a_test.go\tpkg/foo/b_test.go\n", False, [], [], ["pkg/foo/b_test.go"]),
+            ("C100\tpkg/foo/a_test.go\tpkg/foo/b.go\n", False, [], [], []),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "pkg/foo").mkdir(parents=True)
+            (root / "pkg/foo/BUILD.bazel").write_text("# build\n", encoding="utf-8")
+            for diff_line, should_run, modified, deleted, added in cases:
+                with self.subTest(diff_line=diff_line.strip()):
+
+                    def fake_git(
+                        args: list[str], *, cwd: Path, line: str = diff_line
+                    ) -> subprocess.CompletedProcess[str]:
+                        del cwd
+                        if args and args[0] == "diff":
+                            return subprocess.CompletedProcess(args, 0, stdout=line, stderr="")
+                        rc = 0 if args[-1].endswith("pkg/foo/BUILD.bazel") else 1
+                        return subprocess.CompletedProcess(args, rc, stdout="", stderr="")
+
+                    with mock.patch.object(mod, "run_git", side_effect=fake_git):
+                        res = mod.detect_trigger(
+                            base_ref="main", head_ref="HEAD", scope="backend", repo_root=root
+                        )
+                    self.assertEqual(res["should_run"], should_run)
+                    self.assertEqual(res["modified_test_files"], modified)
+                    self.assertEqual(res["deleted_test_files"], deleted)
+                    self.assertEqual(res["added_test_files"], added)
+
+    def test_resolve_affected_packages_caches_directories_per_call(self) -> None:
+        calls: list[str] = []
+
+        def fake_git(args: list[str], *, cwd: Path) -> subprocess.CompletedProcess[str]:
+            del cwd
+            target = args[-1]
+            calls.append(target)
+            rc = 0 if target == "main:pkg/a/BUILD.bazel" else 1
+            return subprocess.CompletedProcess(args, rc, stdout="", stderr="")
+
+        paths = [
+            ("pkg/a/b/x.go", True),
+            ("pkg/a/b/y.go", True),
+            ("pkg/a/c/z.go", True),
+        ]
+        with mock.patch.object(mod, "run_git", side_effect=fake_git):
+            first = mod._resolve_affected_packages(paths, base_ref="main", repo_root=Path("/repo"))
+            first_count = len(calls)
+            second = mod._resolve_affected_packages(paths, base_ref="main", repo_root=Path("/repo"))
+        self.assertEqual(first, ["//pkg/a:all"])
+        self.assertEqual(second, ["//pkg/a:all"])
+        # pkg/a/b (2), pkg/a (1), pkg/a/c (2) = 5 lookups per call; no global stale cache.
+        self.assertEqual(first_count, 5)
+        self.assertEqual(len(calls), 10)
+
 
 if __name__ == "__main__":
     unittest.main()
