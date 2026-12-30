@@ -396,6 +396,14 @@ func TestCreateWorkUnit_StateGuard_CreateBehindDeleteAndDuplicateCreate(t *testi
 		}
 	})
 
+	t.Run("nil_stored_execution_skipped", func(t *testing.T) {
+		ctx, client, _ := setupTestClient(true, &alwaysPassingPreconditionsValidator{})
+		client.storage = &storage.MockStorage{}
+		if err := client.CreateWorkUnit(ctx, createPayload); !errors.Is(err, actuationerrors.ErrCreateSkipped) {
+			t.Errorf("CreateWorkUnit() error = %v, want ErrCreateSkipped", err)
+		}
+	})
+
 	t.Run("invalid_stored_execution_name_not_retryable", func(t *testing.T) {
 		ctx, client, _ := setupTestClient(true, &alwaysPassingPreconditionsValidator{})
 		client.storage = &storage.MockStorage{

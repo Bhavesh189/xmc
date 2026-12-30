@@ -61,6 +61,10 @@ func (c *Client) checkCreateWorkUnitAllowed(ctx context.Context, target string) 
 		return actuationerrors.MarkRetryable(fmt.Errorf("failed to fetch current work unit execution for %q: %w", target, err))
 	}
 
+	if wue == nil {
+		return actuationerrors.NewCreateSkippedError("current work unit execution for target %q is missing in storage", target)
+	}
+
 	_, _, currentEID, err := validator.ValidateWorkUnitExecutionName(wue.GetName())
 	if err != nil {
 		return fmt.Errorf("failed to parse stored execution name %q for target %q: %w", wue.GetName(), target, err)
