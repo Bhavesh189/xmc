@@ -97,6 +97,38 @@ py_test(
 )
 
 py_test(
+    name = "bridge_image_pull_policy_test",
+    srcs = ["bridge_image_pull_policy_test.py"],
+    data = ["//deploy/helm:chart"],
+    imports = [
+        ".",
+        "../..",
+    ],
+    main = "bridge_image_pull_policy_test.py",
+    tags = [
+        "local",
+        "manual",
+    ],
+    deps = [":chart_test_lib"],
+)
+
+py_test(
+    name = "bridge_non_prod_oidc_test",
+    srcs = ["bridge_non_prod_oidc_test.py"],
+    data = ["//deploy/helm:chart"],
+    imports = [
+        ".",
+        "../..",
+    ],
+    main = "bridge_non_prod_oidc_test.py",
+    tags = [
+        "local",
+        "manual",
+    ],
+    deps = [":chart_test_lib"],
+)
+
+py_test(
     name = "bridge_timeouts_test",
     srcs = ["bridge_timeouts_test.py"],
     data = ["//deploy/helm:chart"],
@@ -129,12 +161,28 @@ py_test(
 )
 
 py_test(
+    name = "metrics_addon_values_test",
+    srcs = ["metrics_addon_values_test.py"],
+    data = [
+        "//deploy/addons/metrics:clickhouse/values.yaml",
+        "//deploy/addons/metrics:redpanda/values.yaml",
+    ],
+    imports = [
+        ".",
+        "../..",
+    ],
+    main = "metrics_addon_values_test.py",
+    deps = [":chart_test_lib"],
+)
+
+py_test(
     name = "workload_identity_binding_test",
     srcs = ["workload_identity_binding_test.py"],
     data = [
         "//deploy/ctk_v2:blueprint",
         "//deploy/helm:chart",
         "//deploy/profiles/stable-2026b/components/hpo:chart",
+        "//deploy/profiles/stable-2026b/components/ingestion-gateway:chart",
     ],
     imports = [
         ".",
@@ -273,6 +321,22 @@ py_test(
 )
 
 py_test(
+    name = "cluster_metadata_config_test",
+    srcs = ["cluster_metadata_config_test.py"],
+    data = ["//deploy/helm:chart"],
+    imports = [
+        ".",
+        "../..",
+    ],
+    main = "cluster_metadata_config_test.py",
+    tags = [
+        "local",
+        "manual",
+    ],
+    deps = [":chart_test_lib"],
+)
+
+py_test(
     name = "components_rollout_checksum_test",
     srcs = ["components_rollout_checksum_test.py"],
     data = ["//deploy/helm:chart"],
@@ -359,6 +423,86 @@ py_test(
         "../..",
     ],
     main = "release_namespace_test.py",
+    tags = [
+        "local",
+        "manual",
+    ],
+    deps = [":chart_test_lib"],
+)
+
+py_test(
+    name = "gke_crd_gating_test",
+    srcs = ["gke_crd_gating_test.py"],
+    data = ["//deploy/helm:chart"],
+    imports = [
+        ".",
+        "../..",
+    ],
+    main = "gke_crd_gating_test.py",
+    tags = [
+        "local",
+        "manual",
+    ],
+    deps = [":chart_test_lib"],
+)
+
+py_test(
+    name = "certs_config_test",
+    srcs = ["certs_config_test.py"],
+    data = ["//deploy/helm:chart"],
+    imports = [
+        ".",
+        "../..",
+    ],
+    main = "certs_config_test.py",
+    tags = [
+        "local",
+        "manual",
+    ],
+    deps = [":chart_test_lib"],
+)
+
+py_test(
+    name = "jwks_config_test",
+    srcs = ["jwks_config_test.py"],
+    data = ["//deploy/helm:chart"],
+    imports = [
+        ".",
+        "../..",
+    ],
+    main = "jwks_config_test.py",
+    tags = [
+        "local",
+        "manual",
+    ],
+    deps = [":chart_test_lib"],
+)
+
+py_test(
+    name = "redis_in_cluster_test",
+    srcs = ["redis_in_cluster_test.py"],
+    data = ["//deploy/helm:chart"],
+    imports = [
+        ".",
+        "../..",
+    ],
+    main = "redis_in_cluster_test.py",
+    tags = [
+        "local",
+        "manual",
+    ],
+    deps = [":chart_test_lib"],
+)
+
+py_test(
+    name = "local_limit_range_test",
+    srcs = ["local_limit_range_test.py"],
+    data = ["//deploy/helm:chart"],
+    imports = [
+        ".",
+        "../..",
+    ],
+    main = "local_limit_range_test.py",
     tags = [
         "local",
         "manual",

@@ -22,6 +22,7 @@ import (
 	"strings"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	componentspb "xmanager_cloud/api/protos/components/v1alpha1"
 	"xmanager_cloud/internal/logging"
 )
@@ -133,6 +134,8 @@ func buildComponentDeploymentValues(opts HelmComponentOptions, effectiveTag, def
 	}
 	setBridgeRedisAddr(compValues)
 	setBridgeESSConfig(compValues)
+	setBridgeNonProdOIDCConfig(compValues)
+	setBridgeImagePullPolicy(compValues)
 	return compValues
 }
 
@@ -157,6 +160,45 @@ func setBridgeESSConfig(compValues map[string]any) {
 	}
 	if aud := resolveBridgeESSAudience(); aud != "" {
 		compValues["essAudience"] = aud
+	}
+}
+
+// setBridgeNonProdOIDCConfig makes the bridge environment the only source of non-prod OIDC settings:
+// it strips any Component parameter or raw value for isNonProdAuth, oidcTokenUrl, and oidcClientId
+// so a CR override cannot redirect controller credentials or tokens to an arbitrary host, and
+// injects them strictly when IS_NON_PROD_AUTH=true.
+func setBridgeNonProdOIDCConfig(compValues map[string]any) {
+	delete(compValues, "isNonProdAuth")
+	delete(compValues, "oidcTokenUrl")
+	delete(compValues, "oidcClientId")
+	if !strings.EqualFold(strings.TrimSpace(os.Getenv("IS_NON_PROD_AUTH")), "true") {
+		return
+	}
+	compValues["isNonProdAuth"] = true
+	if tokenURL := strings.TrimSpace(os.Getenv("TOKEN_URL")); tokenURL != "" {
+		compValues["oidcTokenUrl"] = tokenURL
+	}
+	if clientID := firstNonEmptyEnv("CLIENT_ID", "OIDC_CLIENT_ID"); clientID != "" {
+		compValues["oidcClientId"] = clientID
+	}
+}
+
+// setBridgeImagePullPolicy makes the bridge's DEFAULT_IMAGE_PULL_POLICY the only source of
+// imagePullPolicy: it strips any Component parameter or raw value so a CR cannot weaken image
+// pull behavior, and injects valid Kubernetes PullPolicy values ("Always", "IfNotPresent", "Never")
+// only when non-empty. Invalid values are warned on and omitted so the chart defaults to "Always".
+func setBridgeImagePullPolicy(compValues map[string]any) {
+	delete(compValues, "imagePullPolicy")
+	policy := strings.TrimSpace(os.Getenv("DEFAULT_IMAGE_PULL_POLICY"))
+	if policy == "" {
+		return
+	}
+	switch corev1.PullPolicy(policy) {
+	case corev1.PullAlways, corev1.PullIfNotPresent, corev1.PullNever:
+		compValues["imagePullPolicy"] = policy
+	default:
+		logging.Warn(context.Background(), "Ignoring invalid DEFAULT_IMAGE_PULL_POLICY; chart will default to Always",
+			"value", policy)
 	}
 }
 

@@ -110,6 +110,9 @@ When creating a new PR or populating its description:
    - <Bulleted highlight of structural code adjustments>
    - <Targeted package, binary, or deployment modifications>
 
+   ## Screenshots
+   <Only when production UI files change; otherwise delete this section. See below.>
+
    ## Assumptions
    - <Assumption made during development> — <why it was assumed> — <impact if wrong>
    - <Deferred scope or unresolved open question, if any>
@@ -135,7 +138,12 @@ When creating a new PR or populating its description:
    Then validate the body and fix every reported violation (missing sections or `TAG=agy`, assumption bullets lacking the `<assumption> — <why> — <impact if wrong>` form) before the confirmation gate:
    ```bash
    ./tools/pr_review/check_pr_body.py --body-file pr_body.md
+   ./tools/pr_review/check_pr_screenshots.py --body-file pr_body.md --base-ref origin/main
    ```
+   **Screenshots for UI changes**: `check_pr_screenshots.py`, which CI also runs, requires a `## Screenshots` section when production UI files change: sources and assets under `cmd/ui/app` and `cmd/ui/static`, plus the styles, page and logo directly in `cmd/ui`:
+   - **What to show**: each affected page, with before/after images when an existing view changes. Mocked data is enough: run headless Playwright with the routes in [`cmd/ui/screenshot_tests`](../../../cmd/ui/screenshot_tests/test_utils.ts) and say in the section that the data is mocked. Never present mocked screenshots as live verification.
+   - **Where images live**: link them by commit as `https://raw.githubusercontent.com/google/xmc/<commit_sha>/<path>.png`. Prefer baselines committed under `cmd/ui/screenshot_tests`; push any other image to an assets-only branch (`chore/pr-<number>-screenshots`), never into the PR diff. The repository is public, so mask real names and emails.
+   - **When nothing visible changes**: write `None — <reason>` in the section. PRs that change only UI tests (`*_test.ts`, `*_harness.ts`, `testing/`, `mock_data.ts`, `screenshot_tests/`) or `*.d.ts` files need no section.
 
 7. **Mandatory User Confirmation Gate Before PR Creation**:
    NEVER execute `gh pr create` (draft or non-draft) without explicit, affirmative user confirmation in the current conversation turn. Phrases like "proceed with next phase" authorize local work and verification, but DO NOT authorize opening a remote Pull Request. The agent MUST present `pr_body.md`, the planned PR title, body preview, and list of changes to the user for review and explicitly ask:
@@ -161,7 +169,7 @@ When creating a new PR or populating its description:
 
 When updating an existing Pull Request description:
 
-1. **Format Updated Body**: Prepare the updated body markdown in a temporary file (e.g., `updated_pr_body.md`), then run `./tools/pr_review/check_pr_body.py --body-file updated_pr_body.md` and fix every reported violation.
+1. **Format Updated Body**: Prepare the updated body markdown in a temporary file (e.g., `updated_pr_body.md`), then run `./tools/pr_review/check_pr_body.py --body-file updated_pr_body.md` and `./tools/pr_review/check_pr_screenshots.py --body-file updated_pr_body.md`, and fix every reported violation.
 2. **User Edit Gate**: Present the updated PR description preview to the user and pause for confirmation/edits.
 3. **Execute Update Tool**:
    ```bash

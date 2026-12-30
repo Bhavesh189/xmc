@@ -16,11 +16,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import re
 import shutil
 import subprocess
+from collections.abc import Sequence
+from pathlib import Path
 from typing import TextIO
 
 from test.e2e.lib.command import run_cmd
@@ -29,6 +32,7 @@ from test.e2e.lib.config import (
     E2EConfig,
 )
 from test.e2e.lib.controller_installer import ControllerInstaller
+from test.e2e.lib.hpo_deployer import CLICKHOUSE_SECRET_NAME
 
 logger = logging.getLogger("xmc_e2e_runner")
 
@@ -43,6 +47,175 @@ _DIAGNOSTIC_NAMESPACES = (
 )
 # Kueue queue of the preemption scenario, relative to the workspace root.
 _PREEMPTION_QUEUE_MANIFEST = os.path.join("test", "e2e", "manifests", "preemption_queue.yaml")
+_CORE_DEPLOYMENTS: tuple[str, ...] = (
+    "xid-service-deployment",
+    "experiment-state-server-deployment",
+    "health-service-deployment",
+    "dashboard-service-deployment",
+    "rod-data-provider-deployment",
+    "actuator-deployment",
+    "reconciler-deployment",
+    "xmc-bridge-deployment",
+    "ui-deployment",
+)
+_PULL_POLICY_SUFFIXES: tuple[str, ...] = (".yaml", ".yml", ".tpl")
+_PULL_POLICY_RE = re.compile(r'\bimagePullPolicy:\s*["\']?Always\b["\']?')
+
+
+def make_tree_writable(dir_path: str | os.PathLike[str]) -> None:
+    """Recursively adds owner write permissions to all directories and files in a tree."""
+    root_path = Path(dir_path)
+    if not root_path.exists():
+        return
+    with contextlib.suppress(OSError):
+        root_path.chmod(root_path.stat().st_mode | 0o300)
+    for root, dirs, files in os.walk(root_path):
+        root_p = Path(root)
+        for dirname in dirs:
+            dir_entry = root_p / dirname
+            with contextlib.suppress(OSError):
+                dir_entry.chmod(dir_entry.stat().st_mode | 0o300)
+        for filename in files:
+            file_entry = root_p / filename
+            with contextlib.suppress(OSError):
+                file_entry.chmod(file_entry.stat().st_mode | 0o200)
+
+
+def copy_helm_chart(
+    source_chart: str | os.PathLike[str],
+    target_dir: str | os.PathLike[str],
+) -> Path:
+    """Copies a Helm chart directory to a fresh writable target directory.
+
+    Args:
+        source_chart: Path to the source Helm chart directory.
+        target_dir: Destination directory path (replaced if it already exists).
+
+    Returns:
+        Path to the newly copied writable Helm chart directory.
+
+    Raises:
+        FileNotFoundError: If ``source_chart`` does not exist or is not a directory.
+    """
+    src = Path(source_chart)
+    dst = Path(target_dir)
+    if dst.exists():
+        make_tree_writable(dst)
+        shutil.rmtree(dst)
+    if not src.is_dir():
+        raise FileNotFoundError(f"Source Helm chart directory not found at '{src}'")
+    shutil.copytree(src, dst)
+    make_tree_writable(dst)
+    return dst
+
+
+def patch_image_pull_policy(chart_dir: str | os.PathLike[str]) -> int:
+    """Replaces ``imagePullPolicy: Always`` with ``IfNotPresent`` in chart files.
+
+    Scans ``.yaml``, ``.yml``, and ``.tpl`` files recursively under ``chart_dir``.
+
+    Args:
+        chart_dir: Path to the copied Helm chart directory.
+
+    Returns:
+        Total number of ``imagePullPolicy`` replacements made.
+    """
+    total_patched = 0
+    for path in Path(chart_dir).rglob("*"):
+        if not path.is_file() or path.suffix not in _PULL_POLICY_SUFFIXES:
+            continue
+        try:
+            content = path.read_text(encoding="utf-8")
+            patched, count = _PULL_POLICY_RE.subn("imagePullPolicy: IfNotPresent", content)
+            if count > 0:
+                total_patched += count
+                path.chmod(path.stat().st_mode | 0o200)
+                path.write_text(patched, encoding="utf-8")
+        except (OSError, ValueError) as exc:
+            logger.warning("Failed to process or patch file %s: %s", path, exc)
+    return total_patched
+
+
+def run_helm_upgrade(
+    release_name: str,
+    chart_dir: str | os.PathLike[str],
+    *,
+    context: str,
+    namespace: str = "xmc",
+    values_files: Sequence[str | os.PathLike[str]] = (),
+    create_namespace: bool = False,
+) -> None:
+    """Executes ``helm upgrade --install`` against the specified kube-context."""
+    cmd = [
+        "helm",
+        "upgrade",
+        "--install",
+        release_name,
+        os.fspath(chart_dir),
+        "--kube-context",
+        context,
+    ]
+    if create_namespace:
+        cmd.append("--create-namespace")
+    cmd.extend(["-n", namespace])
+    for values_file in values_files:
+        cmd.extend(["-f", os.fspath(values_file)])
+    run_cmd(cmd)
+
+
+def wait_for_deployment_rollouts(
+    context: str,
+    namespace: str,
+    deployments: Sequence[str],
+    *,
+    timeout_seconds: int = 180,
+) -> None:
+    """Waits sequentially for each Deployment rollout in ``namespace`` to complete."""
+    timeout_flag = f"--timeout={timeout_seconds}s"
+    for deploy in deployments:
+        run_cmd(
+            [
+                "kubectl",
+                "--context",
+                context,
+                "rollout",
+                "status",
+                f"deployment/{deploy}",
+                "-n",
+                namespace,
+                timeout_flag,
+            ]
+        )
+
+
+def restart_gateway_proxy(
+    context: str,
+    *,
+    namespace: str = "xmc",
+    wait: bool = False,
+    timeout_seconds: int = 180,
+) -> None:
+    """Restarts ``deployment/gateway-proxy`` and optionally waits for its rollout."""
+    run_cmd(
+        [
+            "kubectl",
+            "--context",
+            context,
+            "rollout",
+            "restart",
+            "deployment/gateway-proxy",
+            "-n",
+            namespace,
+        ],
+        check=False,
+    )
+    if wait:
+        wait_for_deployment_rollouts(
+            context,
+            namespace,
+            ("gateway-proxy",),
+            timeout_seconds=timeout_seconds,
+        )
 
 
 class HelmDeployer:
@@ -54,56 +227,25 @@ class HelmDeployer:
         self.values_file = os.path.join(self.cfg.temp_dir, "values.yaml")
 
     def _prepare_helm_chart(self) -> None:
-        """Copies chart and removes cloud-only resources incompatible with local KinD."""
-        if os.path.exists(self.helm_dir):
-            shutil.rmtree(self.helm_dir)
-        shutil.copytree(
+        """Copies the chart into temp_dir and prunes templates that conflict with KinD setup."""
+        copy_helm_chart(
             os.path.join(self.cfg.workspace_root, "deploy", "helm"),
             self.helm_dir,
         )
 
-        # Remove templates that require GKE-specific CRDs not present in local KinD
-        for prune_target in [
-            "certs",
-            "kueue",
-            "dashboard-service",
-            "health-service",
-            "log-monitor",
-            "rod",
-            "ess/gateway.yaml",
-            "ess/httproute.yaml",
-            "ess/grpc-backend-config.yaml",
-            "ess/grpc-healthcheck-policy.yaml",
-            "ess/managed-certificate.yaml",
-            "ess/bootstrap-tls.yaml",
-            "ess/secretproviderclass.yaml",
-            "ess/hpa.yaml",
-            "xid/hpa.yaml",
-            "actuator/vpa.yaml",
-            "reconciler/vpa.yaml",
-        ]:
-            path = os.path.join(self.helm_dir, "templates", prune_target)
-            if os.path.isdir(path):
-                shutil.rmtree(path)
-            elif os.path.isfile(path):
-                os.remove(path)
+        # Value-gated templates (certs, gateway, VPA, log-monitor) are controlled via Helm values.
+        # Keep ess/secretproviderclass.yaml pruned because its non-CSI fallback unconditionally
+        # renders Secret/backend-oauth-secrets without key.json, colliding with the secret
+        # pre-created by KindClusterManager._create_secrets (which xid-service mounts for ADC).
+        secret_provider_template = os.path.join(
+            self.helm_dir, "templates", "ess", "secretproviderclass.yaml"
+        )
+        if os.path.isfile(secret_provider_template):
+            os.remove(secret_provider_template)
 
     def _patch_image_pull_policy(self) -> None:
         """Replaces imagePullPolicy: Always with IfNotPresent so KinD uses local images."""
-        for root, _, files in os.walk(self.helm_dir):
-            for file in files:
-                if file.endswith((".yaml", ".tpl")):
-                    file_path = os.path.join(root, file)
-                    with open(file_path, encoding="utf-8") as f:
-                        content = f.read()
-                    patched_content, count = re.subn(
-                        r'imagePullPolicy:\s*["\']?Always["\']?',
-                        "imagePullPolicy: IfNotPresent",
-                        content,
-                    )
-                    if count > 0:
-                        with open(file_path, "w", encoding="utf-8") as f:
-                            f.write(patched_content)
+        patch_image_pull_policy(self.helm_dir)
 
     def _database_values_block(self) -> str:
         """Returns the Helm values YAML snippet for the configured database backend."""
@@ -112,7 +254,6 @@ class HelmDeployer:
             return f"""
 database:
   backend: "postgres"
-  experimentalPostgres: true
   postgres:
     host: "{pg.host}"
     port: {pg.port}
@@ -138,9 +279,16 @@ xidService:
     minReplicas: 1
     maxReplicas: 1"""
 
+    def _metrics_values_block(self) -> str:
+        """Returns the Helm metrics values block when HPO ClickHouse manages clickhouse-secret."""
+        if not self.cfg.hpo_enabled:
+            return ""
+        return f'\nmetrics:\n  clickhouse:\n    existingSecret: "{CLICKHOUSE_SECRET_NAME}"\n'
+
     def _generate_values_file(self) -> None:
         """Generates dynamic Helm values connecting to local Dex and the selected DB backend."""
         database_values = self._database_values_block()
+        metrics_values = self._metrics_values_block()
         values_content = f"""
 projectId: "{self.cfg.project_id}"
 environment: "dev"
@@ -155,12 +303,17 @@ xid_custom_image: "xid_service_image:latest"
 actuator_custom_image: "actuator_image:latest"
 reconciler_custom_image: "reconciler_image:latest"
 ess_custom_image: "experiment_state_server_image:latest"
+health_service_custom_image: "health_service_image:latest"
+dashboard_service_custom_image: "dashboard_service_image:latest"
+rod_custom_image: "rod_data_provider_image:latest"
+hpo_custom_image: "study_controller_image:latest"
 xmc_bridge_custom_image: "xmc_bridge_image:latest"
 postgres_migrator_custom_image: "postgres_migrator_image:latest"
 
 componentsDeployment:
   probeInterval: "2s"
   probeTimeout: "2s"
+  defaultImagePullPolicy: "IfNotPresent"
 {database_values}
 
 essDeployment:
@@ -168,6 +321,30 @@ essDeployment:
   hpa:
     minReplicas: 1
     maxReplicas: 1
+
+healthServiceDeployment:
+  enabled: true
+
+dashboardServiceDeployment:
+  enabled: true
+{metrics_values}
+rodDeployment:
+  enabled: true
+
+logMonitorDeployment:
+  enabled: false
+
+gateway:
+  enabled: false
+  gke:
+    enabled: false
+
+vpa:
+  enabled: false
+
+certs:
+  validator:
+    existingSecret: "validation-secret"
 
 auth:
   disableAuthentication: false
@@ -200,6 +377,13 @@ ui:
   enabled: true
   image: "ui-image:latest"
   apiUrl: "http://localhost:8080/v1"
+
+queues:
+  cpu:
+    limits:
+      defaultRequest:
+        cpu: "50m"
+        memory: "64Mi"
 """
         os.makedirs(self.cfg.temp_dir, exist_ok=True)
         with open(self.values_file, "w", encoding="utf-8") as vf:
@@ -228,6 +412,8 @@ ui:
         if ns == "xmc":
             df.write(f"=== JOBS (ns: {ns}) ===\n")
             df.write(self._kubectl_report("get", "jobs", "-n", ns, "-o", "wide"))
+            df.write(f"=== COMPONENTS (ns: {ns}) ===\n")
+            df.write(self._kubectl_report("get", "components.xmc.dev", "-n", ns, "-o", "wide"))
         df.write(f"=== EVENTS (ns: {ns}) ===\n")
         df.write(
             self._kubectl_report("get", "events", "-n", ns, "--sort-by=.metadata.creationTimestamp")
@@ -280,67 +466,10 @@ ui:
         try:
             if self.cfg.db_backend == DatabaseBackend.POSTGRES:
                 self._wait_for_postgres_migrations(context)
-            run_cmd(
-                [
-                    "kubectl",
-                    "--context",
-                    context,
-                    "rollout",
-                    "status",
-                    "deployment/dex",
-                    "-n",
-                    "dex",
-                    "--timeout=180s",
-                ]
-            )
-            for deploy in [
-                "xid-service-deployment",
-                "experiment-state-server-deployment",
-                "actuator-deployment",
-                "reconciler-deployment",
-                "xmc-bridge-deployment",
-                "ui-deployment",
-            ]:
-                run_cmd(
-                    [
-                        "kubectl",
-                        "--context",
-                        context,
-                        "rollout",
-                        "status",
-                        f"deployment/{deploy}",
-                        "-n",
-                        "xmc",
-                        "--timeout=180s",
-                    ]
-                )
+            wait_for_deployment_rollouts(context, "dex", ("dex",))
+            wait_for_deployment_rollouts(context, "xmc", _CORE_DEPLOYMENTS)
             # Restart gateway-proxy now that all backend services and UI are fully ready
-            run_cmd(
-                [
-                    "kubectl",
-                    "--context",
-                    context,
-                    "rollout",
-                    "restart",
-                    "deployment/gateway-proxy",
-                    "-n",
-                    "xmc",
-                ],
-                check=False,
-            )
-            run_cmd(
-                [
-                    "kubectl",
-                    "--context",
-                    context,
-                    "rollout",
-                    "status",
-                    "deployment/gateway-proxy",
-                    "-n",
-                    "xmc",
-                    "--timeout=180s",
-                ]
-            )
+            restart_gateway_proxy(context, namespace="xmc", wait=True)
         except Exception:
             self.capture_diagnostics()
             raise
@@ -382,20 +511,12 @@ ui:
         self._install_controllers()
 
         context = f"kind-{self.cfg.cluster_name}"
-        run_cmd(
-            [
-                "helm",
-                "upgrade",
-                "--install",
-                "xmc",
-                self.helm_dir,
-                "--kube-context",
-                context,
-                "-n",
-                "xmc",
-                "-f",
-                self.values_file,
-            ]
+        run_helm_upgrade(
+            "xmc",
+            self.helm_dir,
+            context=context,
+            namespace="xmc",
+            values_files=(self.values_file,),
         )
         self._apply_preemption_queue()
         self._wait_for_rollouts()

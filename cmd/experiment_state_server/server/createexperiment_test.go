@@ -30,6 +30,7 @@ import (
 	"xmanager_cloud/internal/auth"
 	"xmanager_cloud/internal/experiment/experimenttest"
 	"xmanager_cloud/internal/grpcerr"
+	"xmanager_cloud/internal/kubernetes/common/hibernaut"
 	"xmanager_cloud/internal/prototest"
 	"xmanager_cloud/internal/storage"
 	"xmanager_cloud/internal/validator"
@@ -393,6 +394,9 @@ func TestCreateExperiment_StudyConfig(t *testing.T) {
 	multiObjective := prototest.Modify(experimenttest.StudyConfig(), func(cfg *msgpb.StudyConfig) {
 		cfg.Metrics = append(cfg.Metrics, &msgpb.MetricSpec{MetricId: "loss", Goal: msgpb.MetricSpec_MINIMIZE})
 	})
+	invalidMetricID := prototest.Modify(experimenttest.StudyConfig(), func(cfg *msgpb.StudyConfig) {
+		cfg.Metrics[0].MetricId = "eval loss"
+	})
 	tests := []struct {
 		name        string
 		expType     msgpb.Experiment_ExperimentType
@@ -402,6 +406,7 @@ func TestCreateExperiment_StudyConfig(t *testing.T) {
 		{name: "study with config is persisted", expType: msgpb.Experiment_STUDY, studyConfig: experimenttest.StudyConfig(), wantCode: codes.OK},
 		{name: "study without config", expType: msgpb.Experiment_STUDY, wantCode: codes.InvalidArgument},
 		{name: "multi-objective study", expType: msgpb.Experiment_STUDY, studyConfig: multiObjective, wantCode: codes.InvalidArgument},
+		{name: "study with uningestible metric_id", expType: msgpb.Experiment_STUDY, studyConfig: invalidMetricID, wantCode: codes.InvalidArgument},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -438,6 +443,62 @@ func TestCreateExperiment_StudyConfig(t *testing.T) {
 	}
 }
 
+func TestCreateExperiment_StudyTrialTemplatePreemptionProtection(t *testing.T) {
+	ctx := context.Background()
+	labelled := prototest.Modify(testExecutable, func(e *msgpb.Executable) {
+		e.GetJobset().GetJobs()[0].Labels = map[string]string{hibernaut.LabelEnabled: "true"}
+	})
+	otherOwner := &xidmsgpb.XidAcls{Owners: []*xidmsgpb.XidAcls_Role{userRole("other@example.com")}}
+	tests := []struct {
+		name        string
+		flagEnabled bool
+		executable  *msgpb.Executable
+		acls        *xidmsgpb.XidAcls
+		wantCode    codes.Code
+		wantErrSub  string
+	}{
+		{name: "flag off rejects a template that requests protection", executable: protectedExecutable(1), wantCode: codes.FailedPrecondition, wantErrSub: "experiment.study_config.trial_template: preemption_protection is disabled on this cluster; ask your cluster administrator to enable it"},
+		{name: "flag off leaves the raw label alone", executable: labelled, wantCode: codes.OK},
+		{name: "flag on rejects an ineligible template", flagEnabled: true, executable: protectedExecutable(0), wantCode: codes.InvalidArgument, wantErrSub: `experiment.study_config.trial_template: preemption_protection cannot be enabled: primary container "test-job" must request at least 1 NVIDIA GPU`},
+		{name: "flag on rejects the raw label", flagEnabled: true, executable: labelled, wantCode: codes.InvalidArgument, wantErrSub: `experiment.study_config.trial_template: do not set label "hibernaut.gke.io/enabled" directly`},
+		{name: "flag on accepts an eligible template", flagEnabled: true, executable: protectedExecutable(1), wantCode: codes.OK},
+		// The creator is authorized before the flag is consulted, so a denied creator learns nothing about it.
+		{name: "denied creator is rejected before the flag is checked", executable: protectedExecutable(1), acls: otherOwner, wantCode: codes.PermissionDenied},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			xidClient := &mockXidClient{createXidEntryResp: &xidmsgpb.XidEntry{Name: proto.String("xids/123")}}
+			st := &storage.MockStorage{ComponentRepository: &storage.MockComponentRepository{Records: readyHPOCatalog()}}
+			server := newTestServer(t,
+				withConfig(preemptionProtectionConfig(tc.flagEnabled)),
+				withXidClient(xidClient),
+				withStorage(st),
+			)
+			studyConfig := prototest.Modify(experimenttest.StudyConfig(), func(cfg *msgpb.StudyConfig) { cfg.TrialTemplate.Executable = tc.executable })
+			req := &msgpb.CreateExperimentRequest{Experiment: &msgpb.Experiment{
+				Title: "study", ExperimentType: msgpb.Experiment_STUDY, Acls: tc.acls,
+				TypeConfig: &msgpb.Experiment_StudyConfig{StudyConfig: studyConfig},
+			}}
+
+			_, err := server.CreateExperiment(ctx, req)
+
+			if status.Code(err) != tc.wantCode || !strings.Contains(fmt.Sprint(err), tc.wantErrSub) {
+				t.Fatalf("CreateExperiment() = %v, want code %v with a message containing %q", err, tc.wantCode, tc.wantErrSub)
+			}
+			if tc.wantCode != codes.OK {
+				// A rejected template leaves neither an XID entry nor an experiment behind.
+				if xidClient.createXidEntryCalls != 0 || st.Experiment != nil {
+					t.Errorf("rejected CreateExperiment() made %d CreateXidEntry calls and stored %v, want neither", xidClient.createXidEntryCalls, st.Experiment)
+				}
+				return
+			}
+			if diff := cmp.Diff(studyConfig, st.Experiment.GetStudyConfig(), protocmp.Transform()); diff != "" {
+				t.Errorf("CreateExperiment() persisted study_config diff (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
 func TestCreateExperiment_RejectsStudyConfigOnNonStudy(t *testing.T) {
 	ctx := context.Background()
 	for _, expType := range []msgpb.Experiment_ExperimentType{msgpb.Experiment_STANDARD, msgpb.Experiment_EXPERIMENT_TYPE_UNSPECIFIED} {
@@ -464,25 +525,88 @@ func TestCreateExperiment_RejectsStudyConfigOnNonStudy(t *testing.T) {
 	}
 }
 
-func TestCreateExperiment_StudyTrialBudgetLimit(t *testing.T) {
+func TestCreateExperiment_StudyLimits(t *testing.T) {
 	ctx := context.Background()
 	const launchText = "Experiment is being launched."
 	tests := []struct {
 		name         string
 		parameters   map[string]string // hpo component parameters.
 		budget       int32
+		parallel     int32
 		wantBudget   int32
+		wantParallel int32
 		wantText     string
 		wantSeverity msgpb.StructuredMessage_Severity
 	}{
-		{name: "above limit is clamped", parameters: map[string]string{"maxTrialBudget": "5"}, budget: 10, wantBudget: 5,
-			wantText: launchText + "; max_trial_budget 10 exceeds the hpo component limit; clamped to 5", wantSeverity: msgpb.StructuredMessage_WARNING},
-		{name: "within limit is kept", parameters: map[string]string{"maxTrialBudget": "10"}, budget: 10, wantBudget: 10,
-			wantText: launchText, wantSeverity: msgpb.StructuredMessage_DEBUG},
-		{name: "missing limit falls back to the default", budget: 1000, wantBudget: 1000,
-			wantText: launchText, wantSeverity: msgpb.StructuredMessage_DEBUG},
-		{name: "malformed limit falls back to the default", parameters: map[string]string{"maxTrialBudget": "many"}, budget: 2000, wantBudget: 1000,
-			wantText: launchText + "; max_trial_budget 2000 exceeds the hpo component limit; clamped to 1000", wantSeverity: msgpb.StructuredMessage_WARNING},
+		{
+			name:         "budget above limit is clamped",
+			parameters:   map[string]string{"maxTrialBudget": "5", "maxParallelTrials": "10"},
+			budget:       10,
+			parallel:     2,
+			wantBudget:   5,
+			wantParallel: 2,
+			wantText:     launchText + "; max_trial_budget 10 exceeds the hpo component limit; clamped to 5",
+			wantSeverity: msgpb.StructuredMessage_WARNING,
+		},
+		{
+			name:         "parallel trials above limit is clamped",
+			parameters:   map[string]string{"maxTrialBudget": "100", "maxParallelTrials": "4"},
+			budget:       10,
+			parallel:     8,
+			wantBudget:   10,
+			wantParallel: 4,
+			wantText:     launchText + "; max_parallel_trials 8 exceeds the hpo component limit; clamped to 4",
+			wantSeverity: msgpb.StructuredMessage_WARNING,
+		},
+		{
+			name:         "both above limit are clamped",
+			parameters:   map[string]string{"maxTrialBudget": "5", "maxParallelTrials": "3"},
+			budget:       10,
+			parallel:     6,
+			wantBudget:   5,
+			wantParallel: 3,
+			wantText:     launchText + "; max_trial_budget 10 exceeds the hpo component limit; clamped to 5; max_parallel_trials 6 exceeds the hpo component limit; clamped to 3",
+			wantSeverity: msgpb.StructuredMessage_WARNING,
+		},
+		{
+			name:         "within limits is kept",
+			parameters:   map[string]string{"maxTrialBudget": "10", "maxParallelTrials": "4"},
+			budget:       10,
+			parallel:     4,
+			wantBudget:   10,
+			wantParallel: 4,
+			wantText:     launchText,
+			wantSeverity: msgpb.StructuredMessage_DEBUG,
+		},
+		{
+			name:         "max_parallel_trials exceeding max_trial_budget is accepted",
+			parameters:   map[string]string{"maxTrialBudget": "10", "maxParallelTrials": "50"},
+			budget:       4,
+			parallel:     12,
+			wantBudget:   4,
+			wantParallel: 12,
+			wantText:     launchText,
+			wantSeverity: msgpb.StructuredMessage_DEBUG,
+		},
+		{
+			name:         "missing limits fall back to defaults",
+			budget:       1000,
+			parallel:     100,
+			wantBudget:   1000,
+			wantParallel: 100,
+			wantText:     launchText,
+			wantSeverity: msgpb.StructuredMessage_DEBUG,
+		},
+		{
+			name:         "malformed limits fall back to defaults",
+			parameters:   map[string]string{"maxTrialBudget": "many", "maxParallelTrials": "abc"},
+			budget:       2000,
+			parallel:     150,
+			wantBudget:   1000,
+			wantParallel: 100,
+			wantText:     launchText + "; max_trial_budget 2000 exceeds the hpo component limit; clamped to 1000; max_parallel_trials 150 exceeds the hpo component limit; clamped to 100",
+			wantSeverity: msgpb.StructuredMessage_WARNING,
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -492,7 +616,10 @@ func TestCreateExperiment_StudyTrialBudgetLimit(t *testing.T) {
 				withXidClient(&mockXidClient{createXidEntryResp: &xidmsgpb.XidEntry{Name: proto.String("xids/123")}}),
 				withStorage(st),
 			)
-			cfg := prototest.Modify(experimenttest.StudyConfig(), func(cfg *msgpb.StudyConfig) { cfg.MaxTrialBudget = tc.budget })
+			cfg := prototest.Modify(experimenttest.StudyConfig(), func(cfg *msgpb.StudyConfig) {
+				cfg.MaxTrialBudget = tc.budget
+				cfg.MaxParallelTrials = tc.parallel
+			})
 			req := &msgpb.CreateExperimentRequest{Experiment: &msgpb.Experiment{
 				Title: "study", ExperimentType: msgpb.Experiment_STUDY, TypeConfig: &msgpb.Experiment_StudyConfig{StudyConfig: cfg},
 			}}
@@ -506,6 +633,9 @@ func TestCreateExperiment_StudyTrialBudgetLimit(t *testing.T) {
 				if budget := exp.GetStudyConfig().GetMaxTrialBudget(); budget != tc.wantBudget {
 					t.Errorf("%s max_trial_budget = %d, want %d", desc, budget, tc.wantBudget)
 				}
+				if parallel := exp.GetStudyConfig().GetMaxParallelTrials(); parallel != tc.wantParallel {
+					t.Errorf("%s max_parallel_trials = %d, want %d", desc, parallel, tc.wantParallel)
+				}
 				// A clamp warning is merged into the initial launch message, which it raises to WARNING.
 				msg := exp.GetStatus().GetStructuredStatusMessage()
 				if msg.GetUserFacingText() != tc.wantText || msg.GetSeverity() != tc.wantSeverity {
@@ -513,6 +643,29 @@ func TestCreateExperiment_StudyTrialBudgetLimit(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestCreateExperiment_StripsCallerStudyResult(t *testing.T) {
+	ctx := context.Background()
+	st := &storage.MockStorage{}
+	srv := newTestServer(t,
+		withAuthorizer(&mockAuthenticator{email: "test@example.com"}),
+		withConfig(&config.Config{DefaultExecutionEnvironment: "gke"}),
+		withXidClient(&mockXidClient{createXidEntryResp: &xidmsgpb.XidEntry{Name: proto.String("xids/42")}}),
+		withStorage(st),
+	)
+	got, err := srv.CreateExperiment(ctx, &msgpb.CreateExperimentRequest{
+		Experiment: &msgpb.Experiment{
+			Title:       "exp",
+			StudyResult: &msgpb.StudyResult{Outcome: msgpb.StudyResult_NO_ELIGIBLE_TRIAL},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateExperiment() failed: %v", err)
+	}
+	if got.GetStudyResult() != nil || st.Experiment.GetStudyResult() != nil {
+		t.Errorf("StudyResult was not stripped: returned=%v persisted=%v", got.GetStudyResult(), st.Experiment.GetStudyResult())
 	}
 }
 

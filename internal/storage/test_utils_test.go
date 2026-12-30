@@ -157,6 +157,22 @@ func TestMockStorage_AddWorkUnitOperation(t *testing.T) {
 			t.Errorf("AddWorkUnitOperation() = %v, %v, want nil, %v", got, err, wantErr)
 		}
 	})
+
+	t.Run("batch AddWorkUnitOperations handles empty, valid, and error", func(t *testing.T) {
+		m := &MockStorage{}
+		if ops, err := m.AddWorkUnitOperations(ctx, nil); err != nil || ops != nil {
+			t.Fatalf("AddWorkUnitOperations(nil) = %v, %v, want nil, nil", ops, err)
+		}
+		inputs := []WorkUnitOperationInput{{XID: 123, WID: 1, Metadata: metadata}, {XID: 123, WID: 2, Metadata: metadata}}
+		ops, err := m.AddWorkUnitOperations(ctx, inputs)
+		if err != nil || len(ops) != 2 {
+			t.Fatalf("AddWorkUnitOperations() = (%v, %v), want 2 ops", ops, err)
+		}
+		m.AddWorkUnitOperationErr = errors.New("batch add failed")
+		if ops, err := m.AddWorkUnitOperations(ctx, inputs); !errors.Is(err, m.AddWorkUnitOperationErr) || ops != nil {
+			t.Errorf("AddWorkUnitOperations() error = (%v, %v), want %v", ops, err, m.AddWorkUnitOperationErr)
+		}
+	})
 }
 
 func TestMockStorage_FetchUpdatingWorkUnits(t *testing.T) {

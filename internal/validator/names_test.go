@@ -11,6 +11,9 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+
+//revive:disable:file-length-limit -- resource name parsing and validation test matrix; TODO: split by resource
+
 package validator
 
 import (
@@ -1192,16 +1195,6 @@ func TestValidateRootChartName(t *testing.T) {
 }
 
 func TestConstructChartNames(t *testing.T) {
-	t.Run("ConstructDashboardChartName", func(t *testing.T) {
-		dashID := "dash-123"
-		chartID := "chart-456"
-		want := "dashboards/dash-123/charts/chart-456"
-		got := ConstructDashboardChartName(dashID, chartID)
-		if got != want {
-			t.Errorf("ConstructDashboardChartName(%q, %q) = %q, want: %q", dashID, chartID, got, want)
-		}
-	})
-
 	t.Run("ConstructWorkUnitChartName", func(t *testing.T) {
 		want := "experiments/1001/workUnits/2002/charts/chart-456"
 		got := ConstructWorkUnitChartName(1001, 2002, "chart-456")

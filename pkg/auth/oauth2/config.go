@@ -37,10 +37,13 @@ var ErrDevAuthNotCompiledIn = errors.New(`non-production auth mode requested but
 // production binaries.
 func DevAuthCompiledIn() bool { return devAuthCompiledIn }
 
-// minJWTSecretLen is the minimum length (bytes) required for JWT_SECRET when
+// EnvOIDCIssuerURL is the environment variable name for the OIDC issuer URL.
+const EnvOIDCIssuerURL = "OIDC_ISSUER_URL"
+
+// MinJWTSecretLen is the minimum length (bytes) required for JWT_SECRET when
 // authentication is enabled, so operators cannot configure a weak, easily
 // brute-forced HS256 signing key. 32 bytes matches the HS256 output size.
-const minJWTSecretLen = 32
+const MinJWTSecretLen = 32
 
 const defaultSessionTTL = time.Hour
 
@@ -51,6 +54,79 @@ const (
 	minCLISessionTTL     = time.Minute
 	maxCLISessionTTL     = 30 * 24 * time.Hour
 )
+
+// NonProdOIDCConfig holds non-production OIDC password-grant settings for service-to-service
+// clients that do not sign or verify browser session JWTs.
+type NonProdOIDCConfig struct {
+	Enabled      bool
+	TokenURL     string
+	ClientID     string
+	ClientSecret string
+	Username     string
+	Password     string
+}
+
+// LoadNonProdOIDCConfig validates auth mode flags and loads non-production OIDC credentials from
+// the environment without requiring JWT_SECRET. Production binaries fail closed with
+// ErrDevAuthNotCompiledIn if MOCK_AUTH or DISABLE_AUTHENTICATION is set.
+func LoadNonProdOIDCConfig() (NonProdOIDCConfig, error) {
+	mockAuth := getEnvBool("MOCK_AUTH", false)
+	disableAuth := getEnvBool("DISABLE_AUTHENTICATION", false)
+	if err := validateAuthModes(mockAuth, disableAuth); err != nil {
+		return NonProdOIDCConfig{}, err
+	}
+	if !getEnvBool("IS_NON_PROD_AUTH", false) {
+		return NonProdOIDCConfig{}, nil
+	}
+
+	tokenURL := strings.TrimSpace(getEnv("TOKEN_URL", ""))
+	clientID := strings.TrimSpace(getEnv("CLIENT_ID", ""))
+	if clientID == "" {
+		clientID = strings.TrimSpace(getEnv("OIDC_CLIENT_ID", ""))
+	}
+	clientSecret, err := loadClientSecret()
+	if err != nil {
+		return NonProdOIDCConfig{}, err
+	}
+	username, err := getEnvOrFile("OIDC_USERNAME", getEnv("AUTH_USERNAME", ""))
+	if err != nil {
+		return NonProdOIDCConfig{}, fmt.Errorf("failed to load OIDC_USERNAME: %w", err)
+	}
+	password, err := getEnvOrFile("OIDC_PASSWORD", getEnv("AUTH_PASSWORD", ""))
+	if err != nil {
+		return NonProdOIDCConfig{}, fmt.Errorf("failed to load OIDC_PASSWORD: %w", err)
+	}
+
+	cfg := NonProdOIDCConfig{
+		Enabled:      true,
+		TokenURL:     tokenURL,
+		ClientID:     clientID,
+		ClientSecret: clientSecret,
+		Username:     strings.TrimSpace(username),
+		Password:     password,
+	}
+	if err := cfg.validate(); err != nil {
+		return NonProdOIDCConfig{}, err
+	}
+	return cfg, nil
+}
+
+func (c NonProdOIDCConfig) validate() error {
+	switch {
+	case c.TokenURL == "":
+		return errors.New("IS_NON_PROD_AUTH=true requires TOKEN_URL")
+	case c.ClientID == "":
+		return errors.New("IS_NON_PROD_AUTH=true requires CLIENT_ID or OIDC_CLIENT_ID")
+	case c.ClientSecret == "":
+		return errors.New("IS_NON_PROD_AUTH=true requires CLIENT_SECRET or OIDC_CLIENT_SECRET")
+	case c.Username == "":
+		return errors.New("IS_NON_PROD_AUTH=true requires OIDC_USERNAME")
+	case c.Password == "":
+		return errors.New("IS_NON_PROD_AUTH=true requires OIDC_PASSWORD")
+	default:
+		return nil
+	}
+}
 
 // Config holds the configuration properties for OAuth2 and the authorization checks.
 type Config struct {
@@ -124,7 +200,7 @@ func LoadConfig() (*Config, error) {
 	redirectURL := getEnv("REDIRECT_URL", "http://localhost:8080/api/callback")
 	cookieDomain, allowedHosts := loadHostSettings(frontendURL, redirectURL)
 
-	oidcIssuerURL := getEnv("OIDC_ISSUER_URL", "")
+	oidcIssuerURL := getEnv(EnvOIDCIssuerURL, "")
 	defaultAuthURL, defaultTokenURL, defaultAPIURL := loadDefaultOIDCURLs(oidcIssuerURL)
 
 	clientID := getEnv("CLIENT_ID", "")
@@ -207,7 +283,30 @@ func validateAuthModes(mockAuth, disableAuth bool) error {
 	return nil
 }
 
+// LoadJWTSecretFromEnv reads JWT_SECRET (or JWT_SECRET_FILE) from the environment.
+// When required is true, an empty secret is rejected; whenever a non-empty secret is
+// loaded, it must be at least MinJWTSecretLen bytes long.
+func LoadJWTSecretFromEnv(required bool) (string, error) {
+	jwtSecret, err := getEnvOrFile("JWT_SECRET", "")
+	if err != nil {
+		return "", fmt.Errorf("failed to load JWT_SECRET: %w", err)
+	}
+	if jwtSecret == "" {
+		if required {
+			return "", fmt.Errorf("jwt_secret must be set (via JWT_SECRET or JWT_SECRET_FILE) when authentication is enabled")
+		}
+		return "", nil
+	}
+	if len(jwtSecret) < MinJWTSecretLen {
+		return "", fmt.Errorf("jwt_secret must be at least %d bytes when authentication is enabled", MinJWTSecretLen)
+	}
+	return jwtSecret, nil
+}
+
 func loadJWTSecret(mockAuth, disableAuth bool) (string, error) {
+	if !mockAuth && !disableAuth {
+		return LoadJWTSecretFromEnv(true)
+	}
 	jwtSecret, err := getEnvOrFile("JWT_SECRET", "")
 	if err != nil {
 		return "", fmt.Errorf("failed to load JWT_SECRET: %w", err)
@@ -215,14 +314,8 @@ func loadJWTSecret(mockAuth, disableAuth bool) (string, error) {
 	if jwtSecret == "" {
 		// validateAuthModes guarantees both modes are false in binaries without the mockauth tag,
 		// so the dev-only fallback is only reachable where devOnlyJWTSecret is compiled in.
-		if mockAuth || disableAuth {
-			logging.Warn(context.Background(), "Non-production auth active: using ephemeral dev-only JWT secret", "mock_auth", mockAuth, "disable_authentication", disableAuth)
-			return devOnlyJWTSecret, nil
-		}
-		return "", fmt.Errorf("jwt_secret must be set (via JWT_SECRET or JWT_SECRET_FILE) when authentication is enabled")
-	}
-	if !mockAuth && !disableAuth && len(jwtSecret) < minJWTSecretLen {
-		return "", fmt.Errorf("jwt_secret must be at least %d bytes when authentication is enabled", minJWTSecretLen)
+		logging.Warn(context.Background(), "Non-production auth active: using ephemeral dev-only JWT secret", "mock_auth", mockAuth, "disable_authentication", disableAuth)
+		return devOnlyJWTSecret, nil
 	}
 	return jwtSecret, nil
 }

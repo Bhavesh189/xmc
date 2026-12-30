@@ -33,8 +33,8 @@ export const JOB_STATUS_STRINGS = {
   STOPPED: 'STOPPED',
 } as const;
 
-export const NOT_APPLICABLE_RUNNING_DISPLAY = 'N/A - running';
-export const NOT_RUNNING_DURATION_DISPLAY = '–';
+const NOT_APPLICABLE_RUNNING_DISPLAY = 'N/A - running';
+const NOT_RUNNING_DURATION_DISPLAY = '–';
 
 /** Job statuses listed with the running jobs, for which a queue position does not apply. */
 const JOB_STATUSES_WITHOUT_QUEUE_POSITION: ReadonlySet<string> = new Set([
@@ -49,8 +49,8 @@ const SECONDS_PER_HOUR = 3600;
 const SECONDS_PER_DAY = 86400;
 
 /** Known resource type string constants. */
-export const RESOURCE_TYPE_CPU = 'cpu';
-export const RESOURCE_TYPE_MEMORY = 'memory';
+const RESOURCE_TYPE_CPU = 'cpu';
+const RESOURCE_TYPE_MEMORY = 'memory';
 
 /**
  * Transforms a DashboardJob into a typed StatusOption enum for xmc-status-chip rendering.
@@ -144,8 +144,8 @@ export class QueueJobRunningTimePipe implements PipeTransform {
   }
 }
 
-export const RESOURCE_TYPE_GPU = 'gpu';
-export const RESOURCE_TYPE_TPU = 'tpu';
+const RESOURCE_TYPE_GPU = 'gpu';
+const RESOURCE_TYPE_TPU = 'tpu';
 
 const GPU_RESOURCE_KEYWORDS = [
   RESOURCE_TYPE_GPU,

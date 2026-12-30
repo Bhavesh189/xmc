@@ -20,12 +20,36 @@ import (
 	"time"
 
 	"cloud.google.com/go/spanner"
+	"google.golang.org/protobuf/proto"
 	timestamppb "google.golang.org/protobuf/types/known/timestamppb"
 	essmsgpb "xmanager_cloud/api/protos/experiment"
+	"xmanager_cloud/internal/grpcerr"
 	"xmanager_cloud/internal/logging"
 	"xmanager_cloud/internal/storage/spanner/data"
 	"xmanager_cloud/internal/validator"
 )
+
+// InsertArtifact buffers a mutation to insert a new artifact using the bound read-write transaction.
+// Callers must buffer this after InsertExperiment because Artifacts is interleaved in Experiments.
+func (r *TxRepository) InsertArtifact(ctx context.Context, artifact *essmsgpb.Artifact) error {
+	if r == nil || r.tx == nil {
+		return fmt.Errorf("spanner transaction must not be nil: %w", grpcerr.ErrFailedPrecondition)
+	}
+	if artifact == nil {
+		return fmt.Errorf("artifact must not be nil: %w", grpcerr.ErrInvalidArgument)
+	}
+	toInsert := artifact
+	if artifact.GetCreateTime() == nil || artifact.GetUpdateTime() == nil {
+		now := timestamppb.New(time.Now())
+		toInsert = proto.Clone(artifact).(*essmsgpb.Artifact)
+		toInsert.CreateTime, toInsert.UpdateTime = now, now
+	}
+	mut, err := spannerdata.ArtifactProtoToInsertMutation(toInsert)
+	if err != nil {
+		return err
+	}
+	return r.tx.BufferWrite([]*spanner.Mutation{mut})
+}
 
 // CreateArtifact creates a new artifact in Spanner. It returns the artifact proto with
 // the timestamps set to the initial commit timestamps.
@@ -36,34 +60,16 @@ func (r *Repository) CreateArtifact(ctx context.Context, artifact *essmsgpb.Arti
 	ctx = logging.WithArtifactName(ctx, artifact.GetName())
 	logging.Info(ctx, "Write artifact to storage", "artifact", artifact)
 
-	// 1. Validate the experiment name and extract the XID.
-	_, err := validator.ValidateArtifactName(artifact.Name)
-	if err != nil {
+	// 1. Validate the artifact name and extract the ID.
+	if _, err := validator.ValidateArtifactName(artifact.Name); err != nil {
 		return nil, err
 	}
 
-	_, err = r.client.ReadWriteTransaction(ctx, func(ctx context.Context, tx *spanner.ReadWriteTransaction) error {
-		// 2. Set the timestamps to the current time.
+	_, err := r.client.ReadWriteTransaction(ctx, func(ctx context.Context, tx *spanner.ReadWriteTransaction) error {
 		now := timestamppb.New(time.Now())
 		artifact.CreateTime = now
 		artifact.UpdateTime = now
-
-		// TODO: Consider moving ArtifactProtoToInsertMutation from spannerdata package into the artifact repository package.
-		// 3. Generate the insert mutation for the artifact.
-		artifactMutation, err := spannerdata.ArtifactProtoToInsertMutation(artifact)
-		if err != nil {
-			logging.Error(ctx, "Failed to create mutation for artifact", "artifact", artifact, "error", err)
-			return err
-		}
-
-		// 4. Buffer the write mutation.
-		err = tx.BufferWrite([]*spanner.Mutation{artifactMutation})
-		if err != nil {
-			logging.Error(ctx, "Failed to buffer write mutation for create artifact", "error", err)
-			return err
-		}
-
-		return nil
+		return r.WithTx(tx).InsertArtifact(ctx, artifact)
 	})
 	if err != nil {
 		logging.Error(ctx, "Failed to create artifact", "error", err)

@@ -38,7 +38,7 @@ Bootstraps the entire end-to-end local XMC developer stack in a single automated
 1. Provisions Cloud Spanner databases (ESS & XID) with compiled protobuf descriptor sets.
 2. Creates the local KinD cluster with ingress port mappings (`8080`, `5556`).
 3. Injects host ADC credentials, Dex client secrets, and self-signed TLS certificates.
-4. Applies support manifests (Dex OIDC, Redis, Gateway Proxy, dummy CRDs).
+4. Applies support manifests (Dex OIDC, Redis, Gateway Proxy) and installs the pinned upstream JobSet and Kueue controllers via [`ControllerInstaller`](../../test/e2e/lib/controller_installer.py).
 5. Compiles Bazel OCI image tarballs in parallel and side-loads them into KinD nodes.
 6. Synthesizes Helm `values.yaml` and deploys the XMC Helm chart into KinD.
 
@@ -325,6 +325,32 @@ python3 tools/dev_env/dev_env.py upgrade --target gke --config ...
 
 ---
 
+#### 12. `cleanup-gateway` (Dead-Cluster GKE Gateway Load Balancer Recovery)
+Recovers from abrupt GKE cluster teardowns where `gateway/xmc-gateway` did not finish `networking.gke.io/gateway-finalizer` cleanup before the cluster was deleted. Verifies that the target GKE cluster is absent (live-cluster safety guard), walks GCP Load Balancer references from `xmc-gateway-static-ip-<environment>`, `xmc-cert-map-<environment>`, and `xmc-<deployment_name>-net`, and deletes orphaned resources in top-down dependency order (`forwarding-rules` → `target-https-proxies` / `target-http-proxies` → `url-maps` → `backend-services` → `health-checks` → zonal `k8s1-*` / `gkegw1-*` NEGs → `gkegw1-l7-*` firewall rules).
+
+```bash
+# Preview orphaned Gateway LB resources in deletion order without deleting them
+python3 tools/dev_env/dev_env.py cleanup-gateway \
+  --config deploy/ctk_v2/xmanager-cloud-deployment.yaml \
+  --dry-run
+
+# Execute dead-cluster recovery using explicit project/environment/deployment overrides
+python3 tools/dev_env/dev_env.py cleanup-gateway \
+  --project-id <PROJECT_ID> \
+  --environment <ENV_NAME> \
+  --deployment-name <DEPLOYMENT_NAME>
+```
+
+##### Options
+- `--config`, `-c`: Path to deployment YAML configuration file.
+- `--project-id`, `-p`: Google Cloud project ID override.
+- `--environment`, `-e`: Target environment override.
+- `--deployment-name`: Deployment name override (resolves `xmc-<deployment_name>-<environment>` cluster and `xmc-<deployment_name>-net` VPC network).
+- `--cluster-name`: Explicit GKE cluster name override for the live-cluster safety guard.
+- `--dry-run`: Preview orphaned LB resources in deletion order without deleting them.
+
+---
+
 ## Helm Deployment Layer (`HelmDeployer`)
 
 The `tools/dev_env/helm_deployer.py` module encapsulates Helm chart rendering, local values generation, and rollout orchestration for the XMC application stack on Kubernetes.
@@ -480,8 +506,8 @@ The development tooling supports two distinct deployment tiers tailored for diff
 |  • Web UI & API Gateway Routing                 |  • NVIDIA GPU Accelerators      |
 |  • Dex OIDC Authentication & Session JWTs       |  • Cloud Storage FUSE Mounts    |
 |  • Cloud Spanner DDL Migrations & Queries       |  • Workload Identity & GCP IAM  |
-|  • Open-Schema Dummy CRDs (JobSet / Kueue)      |  • Multi-Cluster MultiKueue     |
-|  • (Roadmap) CPU Mock & Kueue Quota Controllers |  • Dynamic ProvisioningRequests |
+|  • Pinned Upstream Controllers (JobSet / Kueue) |  • Multi-Cluster MultiKueue     |
+|  • (Roadmap) Dual-KinD MultiKueue               |  • Dynamic ProvisioningRequests |
 +-------------------------------------------------+---------------------------------+
 ```
 
@@ -498,26 +524,21 @@ Certain hardware and cloud infrastructure primitives cannot run inside a local D
 | **Control Plane & Web UI** | ✅ Live (`dev_env up`, `reload`) | ✅ Live | ✅ Live |
 | **Dex OIDC Authentication** | ✅ Live (`dex.yaml`) | ✅ Live | ✅ Cloud IAP / OAuth |
 | **Cloud Spanner Migrations** | ✅ Live (`spanner.py`) | ✅ Live | ✅ Real Cloud Spanner |
-| **CRD API Schema Validation** | ✅ Schema Registered (`dummy_crds.yaml`)| ✅ Full Upstream CRDs | ✅ GKE Add-ons |
-| **Kueue Local Quota & Admission**| ⚠️ CRD Registered (No Controller) | 🟢 **Reachable** (Kueue Controller) | ✅ Live Real Queues |
-| **Reconciler State Machine** | ⚠️ Go Unit/Integration Tests | 🟢 **Reachable** (Upstream Controllers) | ✅ Live Real Pods |
-| **CPU Mock Workload Execution** | ❌ Controller not installed | 🟢 **Reachable** (Mock JobSets/Pods) | ✅ Live Real Pods |
+| **CRD API Schema Validation** | ✅ Full Upstream CRDs (`ControllerInstaller`) | ✅ Full Upstream CRDs | ✅ GKE Add-ons |
+| **Kueue Local Quota & Admission**| ✅ Live Kueue Controller | ✅ Live Kueue Controller | ✅ Live Real Queues |
+| **Reconciler State Machine** | ✅ Live Upstream Controllers | ✅ Live Upstream Controllers | ✅ Live Real Pods |
+| **CPU Mock Workload Execution** | ✅ Live Upstream JobSet/Kueue | ✅ Live Mock JobSets/Pods | ✅ Live Real Pods |
 | **Multi-Cluster MultiKueue** | ❌ Single KinD Cluster | 🟢 **Reachable** (Dual-KinD on Docker Net)| ✅ Live Multi-Cluster |
 | **TPU / GPU Hardware Execution** | ❌ Never Reachable | ❌ Never Reachable | ✅ Live Real Hardware |
 | **Dynamic GCE ProvisioningRequests**| ❌ Never Reachable | ❌ Never Reachable | ✅ Live Cloud Capacity |
 
-#### Current Baseline with Dummy CRDs:
-To keep local startup near-instantaneous (~35s) and memory overhead minimal, KinD installs open-schema CustomResourceDefinitions ([`dummy_crds.yaml`](../../test/e2e/manifests/dummy_crds.yaml)) for `JobSet` and `Kueue` (`x-kubernetes-preserve-unknown-fields: true`).
-- **What "CRD Registered (No Controller)" means**: The CRD schemas are registered on the Kubernetes API server, allowing `kubectl apply`, Helm, and client CRUD operations from `actuator` and `reconciler` to succeed without schema validation rejections (`no matches for kind "JobSet"`). However, the background controller manager pods that reconcile CRDs into worker pods are inactive.
-- **What is tested in-memory**: The complete Reconciler state machine (`SCHEDULING` $\rightarrow$ `STARTING` $\rightarrow$ `RUNNING` $\rightarrow$ `COMPLETED`/`FAILED`/`PARTIALLY_FAILED`, `ImagePullBackOff`, unschedulable handling, Non-Restarting JobSets Contract) is verified via comprehensive Go table-driven integration tests (`cmd/reconciler/jobset/converter_test.go`).
+#### Pinned Upstream JobSet & Kueue Controllers:
+`KindManager.apply_manifests()` installs the pinned upstream `sigs.k8s.io/jobset` and `sigs.k8s.io/kueue` controllers using [`ControllerInstaller`](../../test/e2e/lib/controller_installer.py) (the same Bazel-pinned release manifests used by the KinD E2E suite).
+- **Full CRD & Webhook Parity**: Upstream JobSet and Kueue CRDs (`JobSet`, `ClusterQueue`, `LocalQueue`, `ResourceFlavor`, `WorkloadPriorityClass`, `Workload`) and their conversion/admission webhooks are established and serving before Helm deploys the XMC stack, so `ChartSanitizer` preserves Kueue queue and priority resources from the Helm chart.
+- **Unit/Integration Coverage**: The Reconciler state machine (`SCHEDULING` $\rightarrow$ `STARTING` $\rightarrow$ `RUNNING` $\rightarrow$ `COMPLETED`/`FAILED`/`PARTIALLY_FAILED`, `ImagePullBackOff`, unschedulable handling, Non-Restarting JobSets Contract) is also verified via Go table-driven integration tests (`cmd/reconciler/jobset/converter_test.go`).
 
 #### Reachable Local Enhancements (Roadmap):
-1. **Single-Cluster Workload Controllers (`--with-workload-controllers`)**:
-   - Deploys upstream `sigs.k8s.io/jobset` and `sigs.k8s.io/kueue` into the local KinD cluster.
-   - Kueue manages local queue admission, quota limits, and priority preemption on standard CRs (`ClusterQueue`, `LocalQueue`, `ResourceFlavor`, `WorkloadPriorityClass`).
-   - Creating a `JobSet` spawns actual child `Job` and `Pod` containers running mock CPU tasks locally on Docker.
-   - `reconciler` observes real pod lifecycles and updates WorkUnit database records live in Spanner.
-2. **Dual-KinD Multi-Cluster MultiKueue (`--multi-cluster`)**:
+1. **Dual-KinD Multi-Cluster MultiKueue (`--multi-cluster`)**:
    - Bootstraps two KinD clusters on the same Docker bridge network (`xmc-mgmt` and `xmc-worker`).
    - Because MultiKueue only requires control-plane API server connectivity (`kube-apiserver` client traffic over the internal Docker network `https://xmc-worker-control-plane:6443`) and does *not* require pod overlay routing, cross-cluster workload dispatching and status synchronization can be validated 100% locally without cloud infrastructure.
 
@@ -551,7 +572,7 @@ For verifying real JobSet execution, Kueue quota admission, multi-slice TPU topo
 
 | Topology | Control Plane | Data Plane (JobSets/Pods) | Best For |
 | :--- | :--- | :--- | :--- |
-| **Pure KinD (`dev_env up`)** | Local KinD | Local KinD (Dummy CRDs or mock CPU pods) | Instant inner-loop API testing, UI iteration, fast unit/E2E verification without cloud resources. |
+| **Pure KinD (`dev_env up`)** | Local KinD | Local KinD (Pinned JobSet & Kueue controllers) | Instant inner-loop API testing, UI iteration, fast unit/E2E verification without cloud resources. |
 | **Hybrid Mode (`--remote-k8s`)** | Local KinD | Remote GKE Cluster (Real Nodes/TPUs/Kueue) | Fast inner-loop dev while testing actual JobSet creation, Kueue admission, TPU multi-slice execution, and real pod scheduling. |
 | **Full GKE Deployment** | Remote GKE | Remote GKE | Production staging, formal release qualification, multi-user environments. |
 

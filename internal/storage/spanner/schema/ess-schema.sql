@@ -33,6 +33,9 @@ CREATE PROTO BUNDLE (
   cloud.xmanager.v1.IntegerValueSpec,
   cloud.xmanager.v1.CategoricalValueSpec,
   cloud.xmanager.v1.DiscreteValueSpec,
+  cloud.xmanager.v1.StudyResult,
+  cloud.xmanager.v1.StudyResult.Outcome,
+  cloud.xmanager.v1.StudyResult.BestTrial,
 
   -- Protos used in StructuredMessages
   cloud.xmanager.v1.StructuredMessage,
@@ -153,6 +156,17 @@ CREATE TABLE Experiments (
 
   -- Experiment.study_config. NULL unless the experiment is a STUDY.
   StudyConfig cloud.xmanager.v1.StudyConfig,
+
+  -- ExperimentStatus.study_finalization_pending. NULL (rows written before this column existed)
+  -- reads and filters as FALSE. No DEFAULT: see migration 024 (same invariant as 018).
+  StudyFinalizationPending BOOL,
+
+  -- Storage-only heartbeat timestamp of the latest healthy reconcile tick for a STUDY experiment.
+  -- Nullable with no DEFAULT: see migration 026.
+  LastReconcileTime TIMESTAMP,
+
+  -- Experiment.study_result. NULL until study finalization writes an outcome.
+  StudyResult cloud.xmanager.v1.StudyResult,
 ) PRIMARY KEY (BitReversedXid);
 
 CREATE INDEX ExperimentsByCreator ON Experiments (Creator);
@@ -327,6 +341,9 @@ ON WorkUnits (
   IsPendingOrRunningJob
 ) WHERE IsPendingOrRunningJob IS NOT NULL;
 
+-- Enforces per-experiment trial_id uniqueness for STUDY work units while allowing NULL TrialId on STANDARD work units.
+CREATE UNIQUE NULL_FILTERED INDEX WorkUnitsByExperimentAndTrialId ON WorkUnits (BitReversedXid, TrialId), INTERLEAVE IN Experiments;
+
 -- Table that holds the list of operations.
 CREATE TABLE Operations (
   -- The associated XID.
@@ -472,20 +489,6 @@ CREATE TABLE ChartPlots (
   PlotSpec BYTES(MAX),
 ) PRIMARY KEY (ChartId, PlotId),
   INTERLEAVE IN PARENT Charts ON DELETE CASCADE;
-
-CREATE TABLE ArtifactCharts (
-  Xid INT64 NOT NULL,
-  BitReversedXid INT64 NOT NULL AS (BIT_REVERSE(Xid, FALSE)) STORED,
-  WorkUnitId INT64,
-  ArtifactId INT64 NOT NULL,
-  ArtifactChartId STRING(MAX) NOT NULL,
-  ChartId STRING(MAX) NOT NULL,
-  CreatedAt TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp = TRUE),
-  CONSTRAINT FK_ArtifactChart_ChartId FOREIGN KEY (ChartId) REFERENCES Charts(ChartId)
-) PRIMARY KEY (BitReversedXid, WorkUnitId, ArtifactId, ArtifactChartId),
-  INTERLEAVE IN PARENT Artifacts ON DELETE CASCADE;
-
-CREATE INDEX ArtifactChartsByChartId ON ArtifactCharts (ChartId);
 
 -- Table: Components
 CREATE TABLE Components (

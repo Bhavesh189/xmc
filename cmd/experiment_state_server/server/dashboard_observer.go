@@ -30,9 +30,7 @@ import (
 	"xmanager_cloud/internal/storage"
 	"xmanager_cloud/internal/validator"
 
-	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
-	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/fieldmaskpb"
 )
 
@@ -182,34 +180,8 @@ func plotSpecsForMetrics(ctx context.Context, metricNames []string) []*dashboard
 	return plots
 }
 
-// studyChartRecoveryTimeout bounds reading back a study chart after an ambiguous CreateChart.
-const (
-	studyChartRecoveryTimeout = 15 * time.Second
-	studyChartPlotID          = "parallel_coordinates"
-)
-
-func studyChartRequest(xid int64, title string) *dashboard_apipb.CreateChartRequest {
-	if title == "" {
-		title = studyChartTitle
-	}
-	return &dashboard_apipb.CreateChartRequest{
-		Parent:  validator.ConstructExperimentName(xid),
-		ChartId: validator.StudyChartID(xid),
-		Chart: &dashboard_apipb.Chart{
-			Title:      title,
-			Xid:        xid,
-			Plots:      []*dashboard_apipb.PlotSpec{{PlotId: studyChartPlotID, Title: title, Type: dashboard_apipb.PlotType_PARALLEL_COORDINATES}},
-			PlotLayout: &dashboard_apipb.LayoutSpec{Type: dashboard_apipb.LayoutSpec_GRID, Columns: 1},
-		},
-	}
-}
-
-// chartRequest builds the CreateChart request for a ChartArtifact under (xid, wid); wid 0 builds
-// the server-provisioned study parallel coordinates chart.
+// chartRequest builds the CreateChart request for a work-unit ChartArtifact under (xid, wid).
 func chartRequest(ctx context.Context, xid, wid int64, cArtifact *essmsgpb.ChartArtifact) *dashboard_apipb.CreateChartRequest {
-	if wid == 0 {
-		return studyChartRequest(xid, cArtifact.GetTitle())
-	}
 	title := cArtifact.GetTitle()
 	if title == "" {
 		title = fmt.Sprintf("Chart for XID %d WID %d", xid, wid)
@@ -222,11 +194,6 @@ func chartRequest(ctx context.Context, xid, wid int64, cArtifact *essmsgpb.Chart
 			PlotLayout: &dashboard_apipb.LayoutSpec{Type: dashboard_apipb.LayoutSpec_GRID, Columns: plotLayoutColumns},
 		},
 	}
-}
-
-func isStudyChartArtifact(artifact *essmsgpb.Artifact) bool {
-	_, wid, err := validator.ValidateArtifactParent(artifact.GetParent())
-	return err == nil && wid == 0
 }
 
 func markChartFailed(cArtifact *essmsgpb.ChartArtifact, msg string) {
@@ -257,18 +224,12 @@ func (o *dashboardObserver) OnArtifactCreated(ctxBg context.Context, artifactToP
 func (o *dashboardObserver) provisionChartArtifact(ctxBg context.Context, artifactToProvision *essmsgpb.Artifact) {
 	ctxBg, cancel := context.WithTimeout(ctxBg, 2*time.Minute)
 	defer cancel()
-	createErr := o.createDashboardChart(ctxBg, artifactToProvision.GetParent(), artifactToProvision.GetPayload().GetChart())
-	writeErr := o.persistProvisionedArtifact(ctxBg, artifactToProvision)
-	if isStudyChartArtifact(artifactToProvision) && (createErr != nil || writeErr != nil) {
-		studyChartProvisioningFailuresTotal.WithLabelValues(studyChartStageChart).Inc()
-	}
+	_ = o.createDashboardChart(ctxBg, artifactToProvision.GetParent(), artifactToProvision.GetPayload().GetChart())
+	_ = o.persistProvisionedArtifact(ctxBg, artifactToProvision)
 }
 
 func (o *dashboardObserver) handleProvisionPanic(ctxBg context.Context, artifactToProvision *essmsgpb.Artifact, r any) {
 	logging.Error(ctxBg, "Recovered from panic in dashboardObserver", "panic", r)
-	if isStudyChartArtifact(artifactToProvision) {
-		studyChartProvisioningFailuresTotal.WithLabelValues(studyChartStageChart).Inc()
-	}
 	cArtifact := artifactToProvision.GetPayload().GetChart()
 	if cArtifact == nil || cArtifact.GetStatus() == essmsgpb.ChartArtifact_SUCCESS {
 		return
@@ -287,7 +248,7 @@ func (o *dashboardObserver) handleProvisionPanic(ctxBg context.Context, artifact
 }
 
 func (o *dashboardObserver) createDashboardChart(ctxBg context.Context, parent string, cArtifact *essmsgpb.ChartArtifact) error {
-	xid, wid, parentErr := validator.ValidateArtifactParent(parent)
+	xid, wid, parentErr := validator.ValidateWorkUnitName(parent)
 	if parentErr != nil {
 		logging.Error(ctxBg, "Invalid ChartArtifact parent", "error", parentErr)
 		markChartFailed(cArtifact, parentErr.Error())
@@ -299,11 +260,6 @@ func (o *dashboardObserver) createDashboardChart(ctxBg context.Context, parent s
 	}
 	created, err := o.client.CreateChart(ctxAuth, chartRequest(ctxBg, xid, wid, cArtifact))
 	if err != nil {
-		if recovered, ok := o.recoverStudyChart(ctxAuth, xid, wid, err); ok {
-			created, err = recovered, nil
-		}
-	}
-	if err != nil {
 		logging.Error(ctxBg, "Background Chart provisioning failed", "error", err)
 		markChartFailed(cArtifact, err.Error())
 		return err
@@ -311,28 +267,6 @@ func (o *dashboardObserver) createDashboardChart(ctxBg context.Context, parent s
 	logging.Info(ctxBg, "Background Chart provisioning succeeded")
 	cArtifact.Status, cArtifact.Chart = essmsgpb.ChartArtifact_SUCCESS, created
 	return nil
-}
-
-// recoverStudyChart reads back the deterministic study chart (wid 0) after CreateChart returned
-// AlreadyExists or DeadlineExceeded, which can both mean the chart was committed. GetChart accepts
-// only root "charts/{chart}" names, and the recovered chart must match (xid, wid=0) before linking.
-func (o *dashboardObserver) recoverStudyChart(ctxAuth context.Context, xid, wid int64, createErr error) (*dashboard_apipb.Chart, bool) {
-	if code := status.Code(createErr); wid != 0 || (code != codes.AlreadyExists && code != codes.DeadlineExceeded) {
-		return nil, false
-	}
-	getCtx, cancel := context.WithTimeout(context.WithoutCancel(ctxAuth), studyChartRecoveryTimeout)
-	defer cancel()
-	chart, err := o.client.GetChart(getCtx, &dashboard_apipb.GetChartRequest{Name: validator.ConstructRootChartName(validator.StudyChartID(xid))})
-	if err != nil {
-		logging.Warn(ctxAuth, "Failed to read back the study chart after CreateChart", "create_error", createErr, "error", err)
-		return nil, false
-	}
-	if chart.GetXid() != xid || chart.GetWid() != 0 {
-		logging.Warn(ctxAuth, "Recovered study chart does not match expected experiment scope",
-			"want_xid", xid, "got_xid", chart.GetXid(), "got_wid", chart.GetWid())
-		return nil, false
-	}
-	return chart, true
 }
 
 func (o *dashboardObserver) persistProvisionedArtifact(ctxBg context.Context, artifactToProvision *essmsgpb.Artifact) error {

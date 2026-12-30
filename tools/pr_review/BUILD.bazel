@@ -20,6 +20,7 @@ package(default_visibility = ["//visibility:public"])
 
 exports_files([
     "check_pr_body.py",
+    "check_pr_screenshots.py",
     "fetch_pr_comment.py",
     "generate_review_checklist.py",
     "github_utils.py",
@@ -72,6 +73,37 @@ py_test(
     imports = ["../.."],
     deps = [
         ":check_pr_body_lib",
+        "//tools/common:tool_utils",
+    ],
+)
+
+py_library(
+    name = "check_pr_screenshots_lib",
+    srcs = ["check_pr_screenshots.py"],
+    imports = ["../.."],
+    deps = [
+        ":check_pr_body_lib",
+        "//tools/common:tool_utils",
+    ],
+)
+
+py_binary(
+    name = "check_pr_screenshots",
+    srcs = ["check_pr_screenshots.py"],
+    imports = ["../.."],
+    deps = [
+        ":check_pr_body_lib",
+        ":check_pr_screenshots_lib",
+        "//tools/common:tool_utils",
+    ],
+)
+
+py_test(
+    name = "check_pr_screenshots_test",
+    srcs = ["check_pr_screenshots_test.py"],
+    imports = ["../.."],
+    deps = [
+        ":check_pr_screenshots_lib",
         "//tools/common:tool_utils",
     ],
 )

@@ -16,7 +16,7 @@ XMC CI workflows execute on standard GitHub-hosted runners (`ubuntu-latest`) wit
   build:ci --modify_execution_info=GoLink=+no-remote-cache
   test:ci --test_env=TESTCONTAINERS_RYUK_DISABLED=true
   ```
-- [`.github/actions/run-backend-tests/action.yml`](../.github/actions/run-backend-tests/action.yml) and [`.github/workflows/e2e-tests.yml`](../.github/workflows/e2e-tests.yml) restore `~/.cache/bazel-repo` and `~/.cache/bazel-disk`, pass `--disk_cache=${HOME}/.cache/bazel-disk` explicitly to Bazel (avoiding unexpanded `~` in `.bazelrc`), and save updated caches on `refs/heads/main`, `merge_group`, or initial cold-start (`cache-matched-key == ''`) runs (while [`.github/workflows/deploy-gke.yml`](../.github/workflows/deploy-gke.yml) restores both caches and configures `--disk_cache=${HOME}/.cache/bazel-disk` before building OCI images).
+- [`.github/actions/run-backend-tests/action.yml`](../.github/actions/run-backend-tests/action.yml) and [`.github/workflows/e2e-tests.yml`](../.github/workflows/e2e-tests.yml) restore `~/.cache/bazel-repo` and `~/.cache/bazel-disk`, pass `--disk_cache=${HOME}/.cache/bazel-disk` explicitly to Bazel (avoiding unexpanded `~` in `.bazelrc`), and save updated caches on `refs/heads/main` or initial cold-start (`cache-matched-key == ''`) runs (while [`.github/workflows/deploy-gke.yml`](../.github/workflows/deploy-gke.yml) restores both caches and configures `--disk_cache=${HOME}/.cache/bazel-disk` before building OCI images).
 
 ---
 
@@ -134,7 +134,7 @@ Choose one of the two options below for caching on GitHub-hosted runners:
 
       - name: 'Save Bazel Disk Cache'
         uses: 'actions/cache/save@d4323d4df104b026a6aa633fdb11d772146be0bf' # v4.2.2
-        if: (github.ref == 'refs/heads/main' || github.event_name == 'merge_group' || steps.cache-bazel-disk-restore.outputs.cache-matched-key == '') && steps.cache-bazel-disk-restore.outputs.cache-hit != 'true'
+        if: (github.ref == 'refs/heads/main' || steps.cache-bazel-disk-restore.outputs.cache-matched-key == '') && steps.cache-bazel-disk-restore.outputs.cache-hit != 'true'
         with:
           path: ~/.cache/bazel-disk
           key: bazel-disk-${{ runner.os }}-${{ github.sha }}
@@ -220,7 +220,10 @@ kubectl apply -f deploy/ci/bazel-remote-cache.yaml
 
 ## 5. Headless KinD & Playwright End-to-End (E2E) Pipeline
 
-The end-to-end test workflow ([`.github/workflows/e2e-tests.yml`](../.github/workflows/e2e-tests.yml)) spins up an entire ephemeral XMC environment for every merge queue entry (`merge_group`), on manual dispatch (`workflow_dispatch`), and via reusable workflow calls (`workflow_call`). On `pull_request` events targeting `main`, the heavy `execute-e2e` job is skipped via `if: github.event_name != 'pull_request'` while the lightweight `run-e2e` (`KinD & Playwright Headless E2E`) gate job completes with `conclusion: SUCCESS` so pull requests satisfy the required status check to enter the merge queue, where the full E2E suite executes on `merge_group`.
+The end-to-end test workflow ([`.github/workflows/e2e-tests.yml`](../.github/workflows/e2e-tests.yml)) spins up an ephemeral XMC environment across pull requests (`pull_request`), merge queue entries (`merge_group`), manual dispatches (`workflow_dispatch`), and reusable workflow calls (`workflow_call`), sharing its execution steps via [`.github/actions/run-e2e/action.yml`](../.github/actions/run-e2e/action.yml):
+
+- On `pull_request` events targeting `main`, `execute-e2e-pr` runs a hermetic `postgres`-only KinD E2E job without attaching `environment: e2e-test`, without `id-token: write`, and without GCP secrets (falling back cleanly to the upstream `kindest/node` image). The `run-e2e` (`KinD & Playwright Headless E2E`) gate job requires `execute-e2e-pr` to succeed.
+- On `merge_group`, `workflow_call`, and `workflow_dispatch`, `execute-e2e` runs the full `["spanner", "postgres"]` matrix (or the selected `db_backend` input) under `environment: e2e-test` with GCP Workload Identity Federation credentials for Cloud Spanner and the Artifact Registry `kindest/node` mirror. The `run-e2e` gate requires `execute-e2e` to succeed.
 
 ### Architecture & Resource Isolation
 
@@ -259,7 +262,7 @@ The end-to-end test workflow ([`.github/workflows/e2e-tests.yml`](../.github/wor
 
 ### GitHub Repository Secrets, Environment Protection & Break-Glass
 
-The E2E job references the `e2e-test` deployment environment (`environment: e2e-test`), which does not require manual approval. Access to the cloud credentials is limited by the job condition instead: `if: github.event_name != 'pull_request'` skips the job before a runner or environment secret is accessed on `pull_request` events, so pull request code (including code from forks) reaches the job only after a maintainer queues the pull request into the merge queue, and manual dispatch requires write access to the repository.
+The `execute-e2e` job references the `e2e-test` deployment environment (`environment: e2e-test`), which does not require manual approval. Access to cloud credentials and OIDC token minting (`id-token: write`) is isolated by splitting `pull_request` execution into the separate `execute-e2e-pr` job (`permissions: { contents: read }`, no `environment:`): `execute-e2e` is gated by `if: github.event_name != 'pull_request'`, so pull request code (including code from forks) reaches `e2e-test` secrets only after a maintainer queues the pull request into the merge queue, and manual dispatch requires write access to the repository.
 
 If a sustained external infrastructure outage (such as a regional Cloud Spanner incident) causes `KinD & Playwright Headless E2E` to fail in `merge_group` even after the harness's automatic infrastructure retry, a repository administrator can temporarily bypass the gate via **Settings → Rules → Rulesets** by disabling the E2E required status check rule until the outage is resolved.
 

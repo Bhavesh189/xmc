@@ -26,10 +26,15 @@ Note on OCI Image Build Architecture:
 from __future__ import annotations
 
 import logging
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from tools.common.tool_utils import log_info, log_success, run_command
+from test.e2e.lib.image_builder import (
+    build_and_load_service_images,
+    resolve_service_specs,
+    resolve_tarball_path,
+)
+from test.e2e.lib.kind import load_docker_images
+from tools.common.tool_utils import log_info, log_success
 from tools.dev_env.config import LocalDevConfig
 
 _LOGGER = logging.getLogger("xmc.dev_env.image_builder")
@@ -99,9 +104,9 @@ class ImageBuilder:
         """Resolves Bazel package, tarball target, and image tag specifications.
 
         Derives build parameters using the standard repository convention:
-        - Bazel package: `cmd/{service}`
+        - Bazel package: `cmd/{service}` (or `internal/storage/postgres/migrations` for `postgres_migrator`)
         - Bazel target: `{service}_image_tarball`
-        - Docker tag: `{service.lower()}_image:latest`
+        - Docker tag: `ui-image:latest` for `ui`, otherwise `{service.lower()}_image:latest`
 
         Deduplicates service names while preserving order and validates that
         service names contain only safe alphanumeric and dash/underscore characters.
@@ -123,27 +128,7 @@ class ImageBuilder:
             active_services = self.config.enabled_services
         else:
             active_services = services
-
-        active_services = list(dict.fromkeys(active_services))
-        specs: list[tuple[str, str, str]] = []
-        seen_pkgs: set[str] = set()
-        for s in active_services:
-            if not s or not all(c.isalnum() or c in "_-" for c in s):
-                raise ValueError(
-                    f"Invalid service name '{s}'. Service names must only contain "
-                    "alphanumeric characters, underscores, or dashes."
-                )
-            target_svc = "xmc_bridge" if s == "components" else s
-            pkg = (
-                _POSTGRES_MIGRATOR_PACKAGE
-                if target_svc == "postgres_migrator"
-                else f"cmd/{target_svc}"
-            )
-            if pkg in seen_pkgs:
-                continue
-            seen_pkgs.add(pkg)
-            specs.append((pkg, f"{target_svc}_image_tarball", f"{target_svc.lower()}_image:latest"))
-        return specs
+        return resolve_service_specs(active_services)
 
     def _resolve_tarball_path(self, bazel_bin: Path, pkg: str, target: str) -> Path:
         """Resolves path to the built image tarball under bazel-bin or bazel-out fallback.
@@ -159,21 +144,7 @@ class ImageBuilder:
         Raises:
             FileNotFoundError: If the tarball cannot be found under bazel-bin or bazel-out.
         """
-        tar_path = bazel_bin / pkg / f"{target}.tar"
-        if tar_path.is_file():
-            return tar_path
-
-        # Fallback: search under bazel-out to handle platform transitions and cross-compilation
-        bazel_out = self.repo_root / "bazel-out"
-        if bazel_out.is_dir():
-            candidates = list(bazel_out.glob(f"**/{pkg}/{target}.tar"))
-            if candidates:
-                return candidates[0]
-
-        raise FileNotFoundError(
-            f"Could not find built image tarball for {pkg}:{target}. "
-            f"Expected at {tar_path} or under bazel-out/."
-        )
+        return resolve_tarball_path(bazel_bin, pkg, target, workspace_root=self.repo_root)
 
     def build_images(
         self,
@@ -208,36 +179,13 @@ class ImageBuilder:
             return image_tags
 
         log_info(f"=== [Bazel] Building {len(specs)} container images in parallel ===")
-        bazel_targets = [f"//{pkg}:{target}" for pkg, target, _ in specs]
-        run_command(["bazel", "build", *bazel_targets], cwd=self.repo_root)
-
-        bazel_bin_res = run_command(
-            ["bazel", "info", "bazel-bin"],
-            capture_output=True,
-            cwd=self.repo_root,
+        built_tags = build_and_load_service_images(
+            specs,
+            self.repo_root,
+            parallel_load=True,
         )
-        stdout = bazel_bin_res.stdout
-        if isinstance(stdout, bytes):
-            stdout = stdout.decode("utf-8")
-        raw_bazel_bin = stdout.strip() if stdout else ""
-        if not raw_bazel_bin:
-            raise RuntimeError("Failed to resolve bazel-bin path from Bazel.")
-        bazel_bin = Path(raw_bazel_bin)
-        _LOGGER.debug("Resolved bazel-bin directory: %s", bazel_bin)
-
-        log_info("Loading built image tarballs into Docker daemon in parallel...")
-
-        def load_image(spec: tuple[str, str, str]) -> None:
-            pkg, target, _ = spec
-            tar_path = self._resolve_tarball_path(bazel_bin, pkg, target)
-            _LOGGER.debug("Loading image tarball into Docker: %s", tar_path)
-            run_command(["docker", "load", "-i", str(tar_path)], log_cmd=False)
-
-        with ThreadPoolExecutor() as executor:
-            list(executor.map(load_image, specs))
-
-        log_success(f"Successfully built and loaded {len(image_tags)} container images.")
-        return image_tags
+        log_success(f"Successfully built and loaded {len(built_tags)} container images.")
+        return built_tags
 
     def load_images_into_kind(self, image_tags: list[str]) -> None:
         """Loads container images from the host Docker daemon directly into KinD cluster nodes.
@@ -263,16 +211,7 @@ class ImageBuilder:
             f"=== [KinD] Loading {len(image_tags)} container images into cluster "
             f"'{self.config.cluster_name}' ==="
         )
-        run_command(
-            [
-                "kind",
-                "load",
-                "docker-image",
-                *image_tags,
-                "--name",
-                self.config.cluster_name,
-            ]
-        )
+        load_docker_images(self.config.cluster_name, image_tags)
         log_success("Container images loaded into KinD cluster.")
 
     def build_and_load_into_kind(

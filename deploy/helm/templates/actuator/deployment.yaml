@@ -30,6 +30,9 @@ spec:
         {{- with (include "xmanager-cloud.postgresSecretChecksumAnnotation" .) }}
         {{ . }}
         {{- end }}
+        {{- with (include "xmanager-cloud.redisSecretChecksumAnnotation" .) }}
+        {{ . }}
+        {{- end }}
       labels:
         app: actuator
     spec:
@@ -122,7 +125,7 @@ spec:
       volumes:
       - name: validation-public-key-volume
         secret:
-          secretName: validation-secret
+          secretName: {{ include "xmanager-cloud.validatorSecretName" . | quote }}
           items:
           - key: tls.crt
             path: tls.crt

@@ -35,7 +35,10 @@ import (
 	"xmanager_cloud/cmd/experiment_state_server/config"
 	"xmanager_cloud/internal/auth"
 	"xmanager_cloud/internal/experiment/experimenttest"
+	"xmanager_cloud/internal/featureflags"
 	"xmanager_cloud/internal/grpcerr"
+	"xmanager_cloud/internal/kubernetes/common/hibernaut"
+	"xmanager_cloud/internal/prototest"
 	"xmanager_cloud/internal/security/securitytest"
 	"xmanager_cloud/internal/storage"
 	tq "xmanager_cloud/internal/task_queue"
@@ -634,5 +637,118 @@ func TestCreateWorkUnit_RejectsStudyTrialFields(t *testing.T) {
 				t.Errorf("CreateWorkUnit(%s) = %v, inserted %v; want InvalidArgument and no insert", tt.name, err, st.InsertedWorkUnit)
 			}
 		})
+	}
+}
+
+// protectedExecutable returns testExecutable with its job requesting preemption protection on gpus
+// A100s. The job is eligible when gpus is between 1 and 8, and stays CPU-only when gpus is 0.
+func protectedExecutable(gpus int64) *msgpb.Executable {
+	return prototest.Modify(testExecutable, func(e *msgpb.Executable) {
+		job := e.GetJobset().GetJobs()[0]
+		job.PreemptionProtection = proto.Bool(true)
+		if gpus > 0 {
+			job.Spec.Resources = &msgpb.ResourceSet{Resources: &msgpb.ResourceSet_GpuResources{GpuResources: &msgpb.GpuResources{Type: "A100", Count: gpus}}}
+		}
+	})
+}
+
+// preemptionProtectionConfig returns a server config whose preemption protection flag is enabled.
+func preemptionProtectionConfig(enabled bool) *config.Config {
+	return &config.Config{DefaultExecutionEnvironment: "gke", FeatureFlags: featureflags.Flags{PreemptionProtectionEnabled: enabled}}
+}
+
+func TestCreateWorkUnit_PreemptionProtection(t *testing.T) {
+	labelled := prototest.Modify(testExecutable, func(e *msgpb.Executable) {
+		e.GetJobset().GetJobs()[0].Labels = map[string]string{hibernaut.LabelEnabled: "true"}
+	})
+	tests := []struct {
+		name        string
+		flagEnabled bool
+		executable  *msgpb.Executable
+		wantCode    codes.Code
+		wantErrSub  string
+	}{
+		{name: "flag off rejects a request for protection", executable: protectedExecutable(1), wantCode: codes.FailedPrecondition, wantErrSub: "preemption_protection is disabled on this cluster; ask your cluster administrator to enable it"},
+		{name: "flag off leaves the raw label alone", executable: labelled, wantCode: codes.OK},
+		{name: "flag on rejects an ineligible spec", flagEnabled: true, executable: protectedExecutable(0), wantCode: codes.InvalidArgument, wantErrSub: `primary container "test-job" must request at least 1 NVIDIA GPU`},
+		{name: "flag on rejects the raw label", flagEnabled: true, executable: labelled, wantCode: codes.InvalidArgument, wantErrSub: `do not set label "hibernaut.gke.io/enabled" directly`},
+		{name: "flag on accepts an eligible spec", flagEnabled: true, executable: protectedExecutable(1), wantCode: codes.OK},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			st := createdWorkUnitStorage()
+			server := newTestServer(t,
+				withConfig(preemptionProtectionConfig(tt.flagEnabled)),
+				withXidClient(&mockXidClient{
+					checkUserAuthorizationResp: &xidmsgpb.CheckUserAuthorizationResponse{Authorized: proto.Bool(true)},
+				}),
+				withStorage(st),
+			)
+			req := &msgpb.CreateWorkUnitRequest{
+				Parent:     "experiments/123",
+				WorkUnitId: 1,
+				WorkUnit:   &msgpb.WorkUnit{WorkUnitType: msgpb.WorkUnit_STANDARD, Executable: tt.executable},
+			}
+
+			_, err := server.CreateWorkUnit(context.Background(), req)
+
+			if status.Code(err) != tt.wantCode || !strings.Contains(fmt.Sprint(err), tt.wantErrSub) {
+				t.Fatalf("CreateWorkUnit() = %v, want code %v with a message containing %q", err, tt.wantCode, tt.wantErrSub)
+			}
+			if tt.wantCode != codes.OK {
+				if st.InsertedWorkUnit != nil {
+					t.Errorf("rejected CreateWorkUnit() inserted %v, want no insert", st.InsertedWorkUnit)
+				}
+				return
+			}
+			if diff := cmp.Diff(tt.executable, st.InsertedWorkUnit.GetExecutable(), protocmp.Transform()); diff != "" {
+				t.Errorf("inserted executable mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+type forbidStandaloneOpStorage struct {
+	*storage.MockStorage
+	txOpsCalled int
+}
+
+type recordingCreateOpTx struct {
+	storage.OperationTxRepository
+	onCall func()
+}
+
+func (r *recordingCreateOpTx) AddWorkUnitOperation(ctx context.Context, xid, wid int64, md *msgpb.OperationMetadata) (*lropb.Operation, error) {
+	r.onCall()
+	return r.OperationTxRepository.AddWorkUnitOperation(ctx, xid, wid, md)
+}
+
+func (s *forbidStandaloneOpStorage) RunInTransaction(ctx context.Context, fn func(ctx context.Context, tx *storage.Transaction) error) error {
+	return s.MockStorage.RunInTransaction(ctx, func(ctx context.Context, tx *storage.Transaction) error {
+		tx.Operations = &recordingCreateOpTx{OperationTxRepository: tx.Operations, onCall: func() { s.txOpsCalled++ }}
+		return fn(ctx, tx)
+	})
+}
+
+func (s *forbidStandaloneOpStorage) AddWorkUnitOperation(context.Context, int64, int64, *msgpb.OperationMetadata) (*lropb.Operation, error) {
+	return nil, errors.New("standalone post-commit AddWorkUnitOperation must not be called by CreateWorkUnit")
+}
+
+func TestCreateWorkUnit_CommitsOperationInTransaction(t *testing.T) {
+	st := &forbidStandaloneOpStorage{MockStorage: &storage.MockStorage{
+		Experiment: &msgpb.Experiment{Name: "experiments/123", Status: &msgpb.ExperimentStatus{}},
+	}}
+	actuator := &tq.FakeClient{}
+	server := newTestServer(t,
+		withConfig(&config.Config{DefaultExecutionEnvironment: "gke"}),
+		withXidClient(&mockXidClient{checkUserAuthorizationResp: &xidmsgpb.CheckUserAuthorizationResponse{Authorized: proto.Bool(true)}}),
+		withStorage(st), withWorkUnitActuator(actuator),
+	)
+	op, err := server.CreateWorkUnit(context.Background(), &msgpb.CreateWorkUnitRequest{
+		Parent: "experiments/123", WorkUnitId: 1,
+		WorkUnit: &msgpb.WorkUnit{WorkUnitType: msgpb.WorkUnit_STANDARD, Executable: testExecutable},
+	})
+	if err != nil || st.txOpsCalled != 1 || op == nil || actuator.LastEnqueuedOperationName != op.GetName() {
+		t.Fatalf("CreateWorkUnit() = (%v, %v), txOps=%d, enqueued=%q", op, err, st.txOpsCalled, actuator.LastEnqueuedOperationName)
 	}
 }

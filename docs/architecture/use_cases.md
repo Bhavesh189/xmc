@@ -59,8 +59,9 @@ Reconciler restart shows up as *state that stops advancing* rather than an error
 ### 1.3 Track training metrics
 
 **What you do.** Add the `xmc` Python SDK to your training script, call `log_metric`, and set
-`XMC_XID` and `XMC_GATEWAY_URL` as environment variables on the work unit — the SDK reads the rest
-of its identity from what the Actuator injects.
+`XMC_GATEWAY_URL` as an environment variable on the work unit (or study trial template) — the SDK
+reads its identity (`XMC_XID`, `XMC_WORK_UNIT_ID`, `XMC_EXECUTION_ID`) from what the Actuator
+injects.
 
 **What happens.** `log_metric` appends a small tuple to a bounded in-memory buffer and returns — no
 network, no serialisation, nothing that can stall a training step. A daemon thread pops batches
@@ -176,9 +177,11 @@ Each optional component is gated by a Helm value.
 A single GKE Gateway API `Gateway` fronts everything user-facing, with `HTTPRoute` and `GRPCRoute`
 resources per service and cert-manager issuing certificates through Google Trust Services.
 
-The exception is the Ingestion Gateway: `ClusterIP`, no `HTTPRoute`, guarded by a `NetworkPolicy`
-that admits only in-cluster pods. Its clients are training jobs, and a high-throughput unauthenticated
-ingest endpoint has no business being on the public internet.
+The Ingestion Gateway defaults to `ClusterIP` with no `HTTPRoute`, guarded by a `NetworkPolicy` that
+admits only in-cluster pods. When MultiKueue remote workers need external access, `stable-2026b`
+provides an opt-in external `HTTPRoute` (`metrics-ingest-route`) that fails closed unless Bearer
+JWT authentication (`requireAuth=true`) and `gatewayHostname` are configured, routing only to
+auth-enabled pods via `ingestion-gateway-external-service`.
 
 Authentication is OIDC, validated identically in production, CI, and local development — the
 **Zero-Bypass Authentication Invariant**. Ephemeral environments run CNCF Dex rather than a mock,

@@ -26,7 +26,13 @@ import os
 import re
 import unittest
 
-from chart_test_lib import BLUEPRINT_PATH, find_repo_file, render_chart, require_helm
+from chart_test_lib import (
+    BLUEPRINT_PATH,
+    extract_module_block,
+    find_repo_file,
+    render_chart,
+    require_helm,
+)
 
 # Every deployment the chart gates behind a toggle, turned on together: a service account that only
 # renders for one release still needs its binding, so the suite has to see all of them at once. The
@@ -50,6 +56,15 @@ HPO_COMPONENT_VALUES = {
     "hpoDeployment.essAddr": "grpc-service:50051",
     "hpoDeployment.essAudience": "test-ess-audience",
     "hpoDeployment.studyControllerServiceAccount": "xmc-sc-sa@example.iam.gserviceaccount.com",
+}
+INGESTION_GATEWAY_COMPONENT_CHART_PATH = os.path.join(
+    "deploy", "profiles", "stable-2026b", "components", "ingestion-gateway"
+)
+INGESTION_GATEWAY_COMPONENT_VALUES = {
+    "ingestionGatewayDeployment.enabled": "true",
+    "ingestionGatewayDeployment.requireAuth": "true",
+    "ingestionGatewayDeployment.secretsCsiEnabled": "true",
+    "ingestionGatewayDeployment.gcpServiceAccount": "xmc-wl-sa@example.iam.gserviceaccount.com",
 }
 
 # Manifests are matched with regexes rather than parsed, because the chart suites run under the
@@ -90,6 +105,7 @@ def bound_service_accounts(blueprint: str) -> set[str]:
 class WorkloadIdentityBindingTest(unittest.TestCase):
     """Covers the chart-to-blueprint agreement that gives annotated pods a usable identity."""
 
+    blueprint_text: str
     bound: set[str]
     annotated: set[str]
 
@@ -97,23 +113,68 @@ class WorkloadIdentityBindingTest(unittest.TestCase):
     def setUpClass(cls) -> None:
         require_helm()
         with open(find_repo_file(BLUEPRINT_PATH), encoding="utf-8") as blueprint:
-            cls.bound = bound_service_accounts(blueprint.read())
-        cls.annotated = annotated_service_accounts(
-            render_chart(ALL_SERVICES_ENABLED)
-        ) | annotated_service_accounts(
-            render_chart(
-                HPO_COMPONENT_VALUES,
-                chart_dir=HPO_COMPONENT_CHART_PATH,
-                release_name="xmc-cmp-hpo",
+            cls.blueprint_text = blueprint.read()
+        cls.bound = bound_service_accounts(cls.blueprint_text)
+        cls.annotated = (
+            annotated_service_accounts(render_chart(ALL_SERVICES_ENABLED))
+            | annotated_service_accounts(
+                render_chart(
+                    HPO_COMPONENT_VALUES,
+                    chart_dir=HPO_COMPONENT_CHART_PATH,
+                    release_name="xmc-cmp-hpo",
+                )
+            )
+            | annotated_service_accounts(
+                render_chart(
+                    INGESTION_GATEWAY_COMPONENT_VALUES,
+                    chart_dir=INGESTION_GATEWAY_COMPONENT_CHART_PATH,
+                    release_name="xmc-cmp-ingestion-gateway",
+                )
             )
         )
 
     def test_the_chart_annotates_service_accounts(self) -> None:
         """Guards the two set comparisons below from passing on an empty rendering."""
         self.assertIn("experiment-server", self.annotated)
+        self.assertIn("rod-data-provider-service-account", self.annotated)
         self.assertIn("dashboard-service-account", self.annotated)
         self.assertIn("xmc-bridge-sa", self.annotated)
         self.assertIn("xmc-study-controller", self.annotated)
+        self.assertIn("ingestion-gateway-service-account", self.annotated)
+
+    def test_rod_binding_targets_spanner_workload_service_account(self) -> None:
+        """Verifies ROD binds to workload_service_account, which holds Spanner databaseUser."""
+        rod_block = extract_module_block(self.blueprint_text, "xmc_wi_binding_rod")
+        self.assertRegex(
+            rod_block,
+            re.compile(
+                r"^\s+k8s_service_account_name:\s*rod-data-provider-service-account\s*$",
+                re.MULTILINE,
+            ),
+        )
+        self.assertRegex(
+            rod_block,
+            re.compile(
+                r"^\s+service_account_email:\s*\$\(workload_service_account\.service_account_email\)\s*$",
+                re.MULTILINE,
+            ),
+        )
+        spanner_block = extract_module_block(self.blueprint_text, "db_spanner")
+        ess_match = re.search(
+            r"(?ms)^(?P<indent>[ \t]+)ess:\s*\n(?P<body>.*?)(?=^(?P=indent)\S|\Z)",
+            spanner_block,
+        )
+        self.assertIsNotNone(ess_match, "ess database block not found in db_spanner")
+        assert ess_match is not None
+        ess_block = ess_match.group("body")
+        self.assertNotIn("xids-db-", ess_block)
+        self.assertRegex(
+            ess_block,
+            re.compile(
+                r'role:\s*roles/spanner\.databaseUser\s*\n\s+member:\s*"serviceAccount:\$\(workload_service_account\.service_account_email\)"',
+                re.MULTILINE,
+            ),
+        )
 
     def test_every_annotated_service_account_is_bound(self) -> None:
         """An annotation without a binding is what made the dashboard service unauthenticated."""
@@ -132,6 +193,17 @@ class WorkloadIdentityBindingTest(unittest.TestCase):
             f"{BLUEPRINT_PATH} binds these service accounts, but no template in deploy/helm or "
             f"{HPO_COMPONENT_CHART_PATH} renders a service account by that name carrying the "
             "annotation",
+        )
+
+    def test_ingestion_gateway_binding_does_not_use_workload_service_account(self) -> None:
+        """Verifies ingestion-gateway binds to its dedicated least-privilege GSA, not xmc-wl-sa."""
+        ig_block = extract_module_block(self.blueprint_text, "xmc_wi_binding_ingestion_gateway")
+        self.assertNotIn("workload_service_account", ig_block)
+        self.assertIn("ingestion_gateway_service_account.service_account_email", ig_block)
+        sa_block = extract_module_block(self.blueprint_text, "ingestion_gateway_service_account")
+        self.assertRegex(
+            sa_block,
+            re.compile(r"^\s+project_roles:\s*\[\]\s*$", re.MULTILINE),
         )
 
 

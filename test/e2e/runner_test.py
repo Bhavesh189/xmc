@@ -42,6 +42,7 @@ class TestMain(unittest.TestCase):
         cases = [
             (AttemptResult(Outcome.PASSED), 0),
             (AttemptResult.for_failed_phase(Phase.HELM_DEPLOY, images_built=True), 1),
+            (AttemptResult.for_failed_phase(Phase.HPO_DEPLOY, images_built=True), 1),
             (AttemptResult.for_failed_phase(Phase.KIND_CREATE, images_built=False), 3),
         ]
         for attempt, expected_exit_code in cases:
@@ -72,6 +73,17 @@ class TestMain(unittest.TestCase):
             runner.main()
 
         self.assertEqual(ctx.exception.code, 143)
+
+    def test_hpo_without_allow_preview_profile_exits_with_code_2(self):
+        with (
+            patch.object(runner, "parse_args", side_effect=SystemExit(2)),
+            self.assertRaises(SystemExit) as ctx,
+        ):
+            runner.main()
+
+        self.assertEqual(ctx.exception.code, 2)
+        self.controller.install_signal_handlers.assert_not_called()
+        self.append_step_summary.assert_not_called()
 
 
 if __name__ == "__main__":

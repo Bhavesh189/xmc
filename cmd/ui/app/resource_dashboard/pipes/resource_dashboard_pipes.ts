@@ -138,26 +138,6 @@ export class CohortStateInfoPipe implements PipeTransform {
   }
 }
 
-export interface PredictabilityMessageInfo {
-  text: string;
-  isHealthy: boolean;
-}
-
-/**
- * Pure Angular pipe to compute predictability status message and health status for a cluster queue.
- */
-@Pipe({
-  name: 'predictabilityMessage',
-  standalone: true,
-  pure: true,
-})
-export class PredictabilityMessagePipe implements PipeTransform {
-  transform(queue?: QueueOverview | null): PredictabilityMessageInfo | null {
-    if (!queue) return null;
-    return { text: 'System is healthy. Job will start immediately.', isHealthy: true };
-  }
-}
-
 export interface QueueStatusBadgeInfo {
   label: string;
   isHealthy: boolean;
@@ -183,6 +163,14 @@ const COMPACT_NUMBER_FORMATTER = new Intl.NumberFormat('en-US', {
   maximumFractionDigits: 1,
 });
 
+/** Formats large quota counts compactly (e.g. 100000000 -> "100M"). */
+export function formatCompactNumber(value: number | null | undefined): string {
+  if (value == null || !Number.isFinite(value)) {
+    return '';
+  }
+  return COMPACT_NUMBER_FORMATTER.format(value);
+}
+
 /**
  * Pure Angular pipe to format large quota counts compactly (e.g. 100000000 -> "100M").
  */
@@ -193,9 +181,6 @@ const COMPACT_NUMBER_FORMATTER = new Intl.NumberFormat('en-US', {
 })
 export class CompactNumberPipe implements PipeTransform {
   transform(value: number | null | undefined): string {
-    if (value == null || !Number.isFinite(value)) {
-      return '';
-    }
-    return COMPACT_NUMBER_FORMATTER.format(value);
+    return formatCompactNumber(value);
   }
 }

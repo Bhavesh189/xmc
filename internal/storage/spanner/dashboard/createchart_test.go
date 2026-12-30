@@ -83,37 +83,6 @@ func TestCreateChart_DuplicateIDReturnsAlreadyExists(t *testing.T) {
 	}
 }
 
-func TestCreateChart_NoArtifactChartsCreated(t *testing.T) {
-	ctx := context.Background()
-	repo := setupDashboardRepository(ctx, t)
-
-	chart := blankChartProto("test-create-chart-no-art", 100, 1)
-	if err := repo.CreateChart(ctx, chart); err != nil {
-		t.Fatalf("CreateChart failed: %v", err)
-	}
-
-	stmt := spanner.Statement{
-		SQL: "SELECT COUNT(1) FROM ArtifactCharts WHERE ChartId = @chartId",
-		Params: map[string]interface{}{
-			"chartId": "test-create-chart-no-art",
-		},
-	}
-	iter := repo.client.Single().Query(ctx, stmt)
-	defer iter.Stop()
-
-	row, err := iter.Next()
-	if err != nil {
-		t.Fatalf("Failed to query ArtifactCharts: %v", err)
-	}
-	var count int64
-	if err := row.Column(0, &count); err != nil {
-		t.Fatalf("Failed to read count: %v", err)
-	}
-	if count != 0 {
-		t.Errorf("Expected 0 ArtifactCharts rows for new chart, got %d", count)
-	}
-}
-
 func TestExperimentLevelChart_NullWidRoundTrip(t *testing.T) {
 	ctx := context.Background()
 	repo := setupDashboardRepository(ctx, t)
@@ -136,4 +105,22 @@ func TestExperimentLevelChart_NullWidRoundTrip(t *testing.T) {
 	assertWidNull()
 	storagetest.VerifyExperimentLevelChartRoundTrip(ctx, t, repo, e1)
 	assertWidNull()
+}
+
+func TestTxRepository_InsertChart(t *testing.T) {
+	ctx := context.Background()
+	repo := setupDashboardRepository(ctx, t)
+	chart := storagetest.ExperimentChartProto("tx-chart-1", 100)
+	if _, err := repo.client.ReadWriteTransaction(ctx, func(ctx context.Context, tx *spanner.ReadWriteTransaction) error {
+		return repo.WithTx(tx).InsertChart(ctx, chart)
+	}); err != nil {
+		t.Fatalf("InsertChart() failed: %v", err)
+	}
+	got, err := repo.GetChart(ctx, "tx-chart-1")
+	if err != nil || got.GetTitle() != chart.GetTitle() {
+		t.Fatalf("GetChart() = (%v, %v), want title %q", got, err, chart.GetTitle())
+	}
+	if err := (*TxRepository)(nil).InsertChart(ctx, chart); err == nil {
+		t.Error("nil TxRepository.InsertChart() = nil, want error")
+	}
 }

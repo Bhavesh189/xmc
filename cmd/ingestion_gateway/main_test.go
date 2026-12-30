@@ -17,9 +17,15 @@ package main
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"xmanager_cloud/cmd/ingestion_gateway/ingestiongateway"
+	"xmanager_cloud/pkg/auth/oauth2"
 	"xmanager_cloud/pkg/components/crreader/crreadertest"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -34,9 +40,12 @@ func (g *countingGetter) GetComponent(context.Context, string, string) (*unstruc
 	return nil, context.DeadlineExceeded
 }
 
-type stubProducer struct{}
+type stubProducer struct {
+	calls atomic.Int64
+}
 
 func (s *stubProducer) Produce(ctx context.Context, record *ingestiongateway.MetricRecord, promise func(*ingestiongateway.MetricRecord, error)) {
+	s.calls.Add(1)
 	if promise != nil {
 		promise(record, nil)
 	}
@@ -46,11 +55,65 @@ func (s *stubProducer) Close() {}
 
 func TestStartHTTPServerWithProducer(t *testing.T) {
 	mp := &stubProducer{}
-	srv := startHTTPServer(context.Background(), "0", "xmc-metrics", nil, mp)
+	cfg := &ingestiongateway.Config{Port: "0", TopicName: "xmc-metrics"}
+	srv := startHTTPServer(context.Background(), cfg, nil, mp)
 	defer srv.Close()
 
 	if srv == nil {
 		t.Fatalf("expected non-nil server from startHTTPServer")
+	}
+}
+
+func TestStartHTTPServer_RequireAuth(t *testing.T) {
+	const jwtSecret = "a-valid-32-byte-secret-for-start-http-server-tests"
+	cliToken, err := oauth2.GenerateCLISessionToken("worker@example.com", "Worker", "jti-main", time.Hour, []byte(jwtSecret))
+	if err != nil {
+		t.Fatalf("GenerateCLISessionToken() failed: %v", err)
+	}
+
+	mp := &stubProducer{}
+	cfg := &ingestiongateway.Config{
+		Port:        "0",
+		TopicName:   "xmc-metrics",
+		RequireAuth: true,
+		JWTSecret:   jwtSecret,
+	}
+	srv := startHTTPServer(context.Background(), cfg, ingestiongateway.NewGatewayMetrics(nil), mp)
+	defer srv.Close()
+
+	const validPayload = `[{"xid":1,"work_unit_id":1,"execution_id":1,"metric_name":"loss","metric_value":0.5,"step":1,"timestamp":1700000000}]`
+
+	// Unauthenticated POST /api/v1/metrics must return 401 and never reach the producer.
+	unauthReq := httptest.NewRequest(http.MethodPost, "/api/v1/metrics", strings.NewReader(validPayload))
+	unauthRR := httptest.NewRecorder()
+	srv.Handler.ServeHTTP(unauthRR, unauthReq)
+	if unauthRR.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated POST /api/v1/metrics status = %d, want %d", unauthRR.Code, http.StatusUnauthorized)
+	}
+	if got := mp.calls.Load(); got != 0 {
+		t.Fatalf("producer calls after unauthenticated request = %d, want 0", got)
+	}
+
+	// Authenticated POST /api/v1/metrics with a valid CLI token reaches the producer.
+	authReq := httptest.NewRequest(http.MethodPost, "/api/v1/metrics", strings.NewReader(validPayload))
+	authReq.Header.Set("Authorization", "Bearer "+cliToken)
+	authRR := httptest.NewRecorder()
+	srv.Handler.ServeHTTP(authRR, authReq)
+	if authRR.Code != http.StatusAccepted {
+		t.Fatalf("authenticated POST /api/v1/metrics status = %d, want %d (body: %s)", authRR.Code, http.StatusAccepted, authRR.Body.String())
+	}
+	if got := mp.calls.Load(); got != 1 {
+		t.Fatalf("producer calls after authenticated request = %d, want 1", got)
+	}
+
+	// Probe and metrics endpoints remain unauthenticated.
+	for _, path := range []string{"/healthz", "/readyz", "/metrics"} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		rr := httptest.NewRecorder()
+		srv.Handler.ServeHTTP(rr, req)
+		if rr.Code != http.StatusOK {
+			t.Errorf("GET %s without token status = %d, want %d", path, rr.Code, http.StatusOK)
+		}
 	}
 }
 

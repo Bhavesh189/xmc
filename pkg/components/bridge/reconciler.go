@@ -19,16 +19,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
-	"strconv"
 	"strings"
 	"time"
 
-	"google.golang.org/genproto/googleapis/rpc/errdetails"
-	"google.golang.org/protobuf/proto"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	componentspb "xmanager_cloud/api/protos/components/v1alpha1"
 	"xmanager_cloud/internal/logging"
@@ -36,23 +30,11 @@ import (
 	"xmanager_cloud/pkg/components/bridge/helm"
 	"xmanager_cloud/pkg/components/bridge/statusdetector"
 	"xmanager_cloud/pkg/components/naming"
-	"xmanager_cloud/pkg/components/store"
 )
 
 func componentKey(namespace, componentName string) string {
 	return namespace + "/" + componentName
 }
-
-const (
-	// ReasonDependenciesNotReady marks an enabled component waiting on unready spec.dependencies.
-	ReasonDependenciesNotReady = "DependenciesNotReady"
-	// ReasonDependencyCycle marks an enabled component that is part of a spec.dependencies cycle.
-	ReasonDependencyCycle = "DependencyCycle"
-	// ReasonStabilityInversion marks a STABLE or PREVIEW component that depends on an EXPERIMENTAL component.
-	ReasonStabilityInversion = "StabilityInversion"
-	// ReasonExperimentalNotAcknowledged marks an enabled EXPERIMENTAL component without acknowledgeExperimental: true.
-	ReasonExperimentalNotAcknowledged = "ExperimentalNotAcknowledged"
-)
 
 // AccessStatus encapsulates network and access metadata (such as environment variables) for a component.
 type AccessStatus struct {
@@ -91,36 +73,6 @@ type ReconcileResult struct {
 	// RequeueAfter optionally overrides ProbeInterval as the delay before the next pass. It is always
 	// honored, whether shorter or longer than ProbeInterval.
 	RequeueAfter time.Duration
-}
-
-var errStaleLocalIncarnation = errors.New("stale component incarnation superseded by a newer UID")
-
-// errStaleSnapshot reports that CMS rejected an intent with STALE_GENERATION because it already
-// applied a newer generation of the same custom resource than the reconciled informer snapshot.
-var errStaleSnapshot = errors.New("stale component snapshot older than the generation CMS already applied")
-
-// LiveUIDReader reads the current metadata.uid of a Component custom resource directly from the
-// Kubernetes API server (bypassing informer caches). It returns ("", nil) when the resource does
-// not exist.
-type LiveUIDReader func(ctx context.Context, namespace, name string) (string, error)
-
-// NewAPIReaderLiveUID returns a LiveUIDReader backed by an uncached controller-runtime client.Reader
-// (such as mgr.GetAPIReader()).
-func NewAPIReaderLiveUID(reader client.Reader) LiveUIDReader {
-	if reader == nil {
-		return nil
-	}
-	return func(ctx context.Context, namespace, name string) (string, error) {
-		u := newComponentObject()
-		err := reader.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, u)
-		if apierrors.IsNotFound(err) {
-			return "", nil
-		}
-		if err != nil {
-			return "", err
-		}
-		return string(u.GetUID()), nil
-	}
 }
 
 // Reconciler executes reconciliation cycles for XMC Component custom resources.
@@ -302,22 +254,6 @@ func (r *Reconciler) reconcilePass(ctx context.Context, in ReconcileComponentInp
 	return r.reconcileEnabled(ctx, in, canonicalName, res)
 }
 
-func (r *Reconciler) reconcileClusterFence(ctx context.Context, in ReconcileComponentInput, res *ReconcileResult) (bool, error) {
-	if r.fence == nil {
-		return false, nil
-	}
-	reason, msg, err := r.fence.Check(ctx)
-	if err != nil {
-		recordCMSSyncFailure(res, in, err)
-		return false, err
-	}
-	if reason == "" {
-		return false, nil
-	}
-	recordSourceConflict(res, in, reason, msg)
-	return true, nil
-}
-
 // reconcileEnabled rejects dependency cycles, registers intent (so CMS knows the dependency edges
 // that guard deactivation even while this component waits), then gates actuation: a not-yet-actuated
 // component (see isActuated) is held with DependenciesNotReady; an actuated one keeps its running
@@ -352,74 +288,6 @@ func (r *Reconciler) reconcileEnabled(ctx context.Context, in ReconcileComponent
 		setDependenciesReadyCondition(res, in, waitMsg)
 	}
 	return res, nil
-}
-
-// preserveDependenciesReady carries an existing DependenciesReady condition over an error pass. The
-// status write replaces all conditions, and dropping it would make isActuated treat an actuated
-// component (e.g. a 3P wrapper that is not Ready) as never actuated on the next pass.
-func preserveDependenciesReady(res *ReconcileResult, existing []Condition) {
-	prev := findCondition(existing, ConditionTypeDependenciesReady)
-	if res == nil || prev == nil || findCondition(res.Conditions, ConditionTypeDependenciesReady) != nil {
-		return
-	}
-	res.Conditions = append(res.Conditions, *prev)
-}
-
-// registerIntent applies intent to CMS regardless of dependency readiness and returns a "waiting on
-// dependencies" message when actuation must wait. A CMS rejection because a dependency is not
-// registered yet is reported as waiting, not as an error; the intent is retried next pass.
-func (r *Reconciler) registerIntent(ctx context.Context, in ReconcileComponentInput, canonicalName string, res *ReconcileResult) (string, error) {
-	waitMsg := unreadyDependenciesMessage(ctx, in)
-	err := r.applyIntent(ctx, in, canonicalName, res)
-	notRegistered := dependencyNotRegisteredMessage(err)
-	if notRegistered == "" {
-		return waitMsg, err
-	}
-	if waitMsg == "" {
-		waitMsg = "waiting on dependencies: " + notRegistered
-	}
-	return waitMsg, nil
-}
-
-// dependencyNotRegisteredMessage returns the CMS status message if err (possibly wrapped) is the
-// store's FailedPrecondition carrying a google.rpc.ErrorInfo with reason DEPENDENCY_NOT_REGISTERED
-// in the components domain, or "" otherwise. It matches the reason only, never the message.
-func dependencyNotRegisteredMessage(err error) string {
-	info, msg := extractErrorInfo(err)
-	if info == nil || info.GetReason() != store.ReasonDependencyNotRegistered {
-		return ""
-	}
-	return msg
-}
-
-// dependencyCycleMessage returns the CMS status message if err (possibly wrapped) is the store's
-// DEPENDENCY_CYCLE rejection, or "" otherwise.
-func dependencyCycleMessage(err error) string {
-	info, msg := extractErrorInfo(err)
-	if info == nil || info.GetReason() != store.ReasonDependencyCycle {
-		return ""
-	}
-	return msg
-}
-
-// stabilityInversionMessage returns the CMS status message if err (possibly wrapped) is the store's
-// STABILITY_INVERSION rejection, or "" otherwise.
-func stabilityInversionMessage(err error) string {
-	info, msg := extractErrorInfo(err)
-	if info == nil || info.GetReason() != store.ReasonStabilityInversion {
-		return ""
-	}
-	return msg
-}
-
-func stalledIntentRejection(err error) (string, string) {
-	if msg := dependencyCycleMessage(err); msg != "" {
-		return ReasonDependencyCycle, msg
-	}
-	if msg := stabilityInversionMessage(err); msg != "" {
-		return ReasonStabilityInversion, msg
-	}
-	return "", ""
 }
 
 func unacknowledgedExperimentalMessage(in ReconcileComponentInput, canonicalName string) string {
@@ -462,255 +330,6 @@ func resolveComponentRef(in ReconcileComponentInput) helm.ComponentRef {
 		ref.UID = in.UID
 	}
 	return ref
-}
-
-func (r *Reconciler) applyIntent(ctx context.Context, in ReconcileComponentInput, canonicalName string, res *ReconcileResult) error {
-	setResp, err := callWithOwnership(ctx, r, in, func(ctx context.Context, src *componentspb.RequestSource) (*componentspb.SetComponentIntentResponse, error) {
-		return r.cmsClient.SetComponentIntent(ctx, &componentspb.SetComponentIntentRequest{
-			Name:   canonicalName,
-			Spec:   in.Spec,
-			Source: src,
-		})
-	})
-	if err != nil {
-		return r.handleIntentError(ctx, in, canonicalName, res, err)
-	}
-	setSynced(res, in, ConditionStatusTrue, ReasonCMSSynced, cmsSyncedMessage)
-	applyIntentResponse(res, setResp)
-	logIntentApplied(ctx, in, canonicalName, res)
-	return nil
-}
-
-// logIntentApplied logs an applied intent at Info when it committed a CMS generation or ComponentId
-// other than the one in status.componentGeneration or status.componentId, or when the custom
-// resource reports no generation yet (a new or recreated custom resource adopting a record), and at
-// Debug for the idempotent re-apply that every pass performs.
-func logIntentApplied(ctx context.Context, in ReconcileComponentInput, canonicalName string, res *ReconcileResult) {
-	if in.ComponentGeneration == 0 || res.ComponentGeneration != in.ComponentGeneration || res.ComponentID != in.ComponentID {
-		logging.Info(ctx, "Applied component intent to CMS", "name", canonicalName, "generation", in.Generation,
-			"previousComponentGeneration", in.ComponentGeneration, "componentGeneration", res.ComponentGeneration,
-			"previousComponentId", in.ComponentID, "componentId", res.ComponentID, "state", res.State.String())
-	} else {
-		logging.Debug(ctx, "Applied component intent to CMS", "name", canonicalName, "generation", in.Generation,
-			"previousComponentGeneration", in.ComponentGeneration, "componentGeneration", res.ComponentGeneration,
-			"previousComponentId", in.ComponentID, "componentId", res.ComponentID, "state", res.State.String())
-	}
-}
-
-// applyIntentResponse copies the CMS state, component generation and ComponentId from a
-// SetComponentIntent response into res, leaving res unchanged when the response carries no
-// component.
-func applyIntentResponse(res *ReconcileResult, setResp *componentspb.SetComponentIntentResponse) {
-	if setResp == nil || setResp.GetComponent() == nil {
-		return
-	}
-	component := setResp.GetComponent()
-	if accessStatus := component.GetStatus(); accessStatus != nil {
-		res.State = accessStatus.GetState()
-	}
-	if spec := component.GetSpec(); spec != nil && spec.GetGeneration() > 0 {
-		res.ComponentGeneration = spec.GetGeneration()
-	}
-	if id := component.GetComponentId(); id > 0 {
-		res.ComponentID = strconv.FormatInt(id, 10)
-	}
-}
-
-// handleIntentError classifies a SetComponentIntent failure: an ownership or fence rejection is
-// recorded on the result and not returned, an unregistered dependency keeps Synced=True (CMS is
-// reachable, and registerIntent intercepts the returned intentErr to convert it into a non-error
-// dependency wait message so the pass finishes with err == nil via reportGated and advances
-// status.observedGeneration), a dependency cycle gates the component, and any other error records
-// a CMS sync failure and refreshes the local health of an actuated workload. Every error except an
-// ownership rejection returns the wrapped intent error.
-func (r *Reconciler) handleIntentError(ctx context.Context, in ReconcileComponentInput, canonicalName string, res *ReconcileResult, err error) error {
-	if handleOwnershipError(res, in, err) {
-		return nil
-	}
-	intentErr := fmt.Errorf("failed to apply component intent to CMS: %w", err)
-	if dependencyNotRegisteredMessage(err) != "" {
-		setSynced(res, in, ConditionStatusTrue, ReasonCMSSynced, cmsSyncedMessage)
-		return intentErr
-	}
-	if reason, msg := stalledIntentRejection(err); reason != "" {
-		if _, syncErr := r.reportGated(ctx, in, canonicalName, res, reason, msg); syncErr != nil {
-			return errors.Join(intentErr, syncErr)
-		}
-		return intentErr
-	}
-	recordCMSSyncFailure(res, in, err)
-	r.refreshLocalHealth(ctx, in, canonicalName, res, err)
-	return intentErr
-}
-
-// refreshLocalHealth keeps probing the workload of an already-actuated, enabled component while
-// CMS is unreachable, so Ready reflects the latest local probe rather than the value from before
-// the outage. Health is evaluated at the last evaluated generation, because the new spec has not
-// reached CMS; the pass never calls CMS and never changes the workload. Synced stays False.
-func (r *Reconciler) refreshLocalHealth(ctx context.Context, in ReconcileComponentInput, canonicalName string, res *ReconcileResult, cmsErr error) {
-	prev := findCondition(in.ExistingConditions, ConditionTypeReady)
-	if !in.Enabled || in.IsDeleting || prev == nil || !r.isActuated(in) {
-		return
-	}
-	local := in
-	local.Generation = prev.ObservedGeneration
-	r.evaluateLocalHealth(ctx, local, canonicalName, res)
-	setSynced(res, in, ConditionStatusFalse, ReasonCMSSyncFailed, cmsErr.Error())
-}
-
-// evaluateLocalHealth probes the running workload (3P wrapper status or 1P health) and records
-// Ready and access on res without calling CMS or changing the workload. Local failures are recorded
-// in Ready, so callers that report their own outcome ignore the probe's error.
-func (r *Reconciler) evaluateLocalHealth(ctx context.Context, in ReconcileComponentInput, canonicalName string, res *ReconcileResult) {
-	in.skipCMSSync = true
-	if in.Spec.GetType() == componentspb.ComponentType_COMPONENT_TYPE_CUSTOM_3P_WRAPPER {
-		_, _ = r.reconcile3PWrapper(ctx, in, canonicalName, res)
-		return
-	}
-	_, _ = r.evaluateHealth(ctx, in, canonicalName, res)
-}
-
-// callWithOwnership invokes fn with r.requestSource(in), re-declaring the cluster epoch on
-// CLUSTER_NOT_DECLARED and retrying with expected_owner_uid after an uncached GET proves a
-// same-cluster custom resource recreation on SOURCE_INCARNATION_MISMATCH (including when the
-// retry after re-declaring returns it). If the recorded owner was deleted before that retry, the
-// call is retried once more without expected_owner_uid (see retrySameClusterTakeover).
-// STALE_GENERATION, from the first call or any retry, becomes a stale-snapshot error (see
-// classifyOwnershipError), never a source conflict.
-func callWithOwnership[T any](
-	ctx context.Context,
-	r *Reconciler,
-	in ReconcileComponentInput,
-	fn func(context.Context, *componentspb.RequestSource) (T, error),
-) (T, error) {
-	src := r.requestSource(in)
-	resp, err := fn(ctx, src)
-	if err == nil || src == nil {
-		return resp, err
-	}
-	r.fence.RecordConflict(err)
-	info, _ := extractErrorInfo(err)
-	if info != nil && info.GetReason() == store.ReasonClusterNotDeclared && r.fence != nil {
-		if declErr := r.fence.Declare(ctx); declErr != nil {
-			var zero T
-			return zero, fmt.Errorf("failed to redeclare cluster epoch: %w", declErr)
-		}
-		src = r.requestSource(in)
-		resp, err = fn(ctx, src)
-		r.fence.RecordConflict(err)
-		info, _ = extractErrorInfo(err)
-	}
-	if info != nil && info.GetReason() == store.ReasonSourceIncarnationMismatch {
-		return retrySameClusterTakeover(ctx, r, in, src, info, err, fn)
-	}
-	return resp, classifyOwnershipError(ctx, r, in, err)
-}
-
-// classifyOwnershipError maps a sourced CMS error to its reconcile outcome: STALE_GENERATION becomes
-// a stale-snapshot error (see staleSnapshotError); other errors, including nil, are returned as is.
-// The fence rejections are recorded by RecordConflict at each call.
-func classifyOwnershipError(ctx context.Context, r *Reconciler, in ReconcileComponentInput, err error) error {
-	if info, _ := extractErrorInfo(err); info != nil && info.GetReason() == store.ReasonStaleGeneration {
-		return staleSnapshotError(ctx, r, in)
-	}
-	return err
-}
-
-// staleSnapshotError handles STALE_GENERATION: CMS already applied a newer generation of this
-// custom resource, so the reconciled informer snapshot is stale. It reads the live UID with an
-// uncached GET and returns errStaleLocalIncarnation if the custom resource was replaced,
-// errStaleSnapshot otherwise, or the read error. Both sentinels skip status writes and requeue
-// after staleComponentRetryDelay so the cache can catch up.
-func staleSnapshotError(ctx context.Context, r *Reconciler, in ReconcileComponentInput) error {
-	if r.liveUIDReader == nil {
-		return errStaleSnapshot
-	}
-	liveUID, err := r.liveUIDReader(ctx, in.Namespace, in.Name)
-	if err != nil {
-		return fmt.Errorf("failed to read live component UID after a stale generation: %w", err)
-	}
-	if liveUID != in.UID {
-		return errStaleLocalIncarnation
-	}
-	return errStaleSnapshot
-}
-
-func retrySameClusterTakeover[T any](
-	ctx context.Context,
-	r *Reconciler,
-	in ReconcileComponentInput,
-	src *componentspb.RequestSource,
-	info *errdetails.ErrorInfo,
-	origErr error,
-	fn func(context.Context, *componentspb.RequestSource) (T, error),
-) (T, error) {
-	var zero T
-	meta := info.GetMetadata()
-	ownerUID := meta[store.MetadataKeyOwnerUID]
-	clusterUID := src.GetCluster().GetUid()
-	if r.liveUIDReader == nil || ownerUID == "" || clusterUID == "" || meta[store.MetadataKeyOwnerClusterUID] != clusterUID || meta[store.MetadataKeyOwnerNamespace] != in.Namespace {
-		return zero, origErr
-	}
-	liveUID, err := r.liveUIDReader(ctx, in.Namespace, in.Name)
-	if err != nil {
-		return zero, fmt.Errorf("failed to read live component UID: %w", err)
-	}
-	if liveUID != in.UID {
-		return zero, errStaleLocalIncarnation
-	}
-	retrySrc := proto.Clone(src).(*componentspb.RequestSource)
-	retrySrc.ExpectedOwnerUid = ownerUID
-	resp, err := fn(ctx, retrySrc)
-	r.fence.RecordConflict(err)
-	if !isOwnerGoneRejection(err) {
-		return resp, classifyOwnershipError(ctx, r, in, err)
-	}
-	// R1: the recorded owner was deleted between the rejection and the CAS retry, so no active
-	// record exists. A plain sourced call creates a fresh record for this live incarnation.
-	resp, err = fn(ctx, src)
-	r.fence.RecordConflict(err)
-	return resp, classifyOwnershipError(ctx, r, in, err)
-}
-
-// isOwnerGoneRejection reports whether err is the SOURCE_INCARNATION_MISMATCH that CMS returns
-// for expected_owner_uid when no active record exists: it carries no owner metadata.
-func isOwnerGoneRejection(err error) bool {
-	info, _ := extractErrorInfo(err)
-	return info != nil && info.GetReason() == store.ReasonSourceIncarnationMismatch && info.GetMetadata()[store.MetadataKeyOwnerUID] == ""
-}
-
-func (r *Reconciler) requestSource(in ReconcileComponentInput) *componentspb.RequestSource {
-	cluster := in.Cluster
-	if cluster == nil && r.fence != nil {
-		cluster = r.fence.Identity()
-	}
-	if in.UID == "" || cluster == nil {
-		return nil
-	}
-	return &componentspb.RequestSource{
-		Uid:        in.UID,
-		Generation: max(in.Generation, 1),
-		Namespace:  in.Namespace,
-		Cluster:    cluster,
-	}
-}
-
-// unreadyDependenciesMessage returns "waiting on dependencies: ..." naming every unready dependency,
-// or "" when activation may proceed (disabled, no dependencies, or no resolver configured).
-func unreadyDependenciesMessage(ctx context.Context, in ReconcileComponentInput) string {
-	if !in.Enabled || in.Dependencies == nil {
-		return ""
-	}
-	var waiting []string
-	for _, dep := range in.Spec.GetDependencies() {
-		if ready, reason := in.Dependencies.IsDependencyReady(ctx, dep); !ready {
-			waiting = append(waiting, fmt.Sprintf("%s (%s)", dep, reason))
-		}
-	}
-	if len(waiting) == 0 {
-		return ""
-	}
-	return "waiting on dependencies: " + strings.Join(waiting, ", ")
 }
 
 // isActuated reports whether an enabled component already passed dependency gating: its 1P release
@@ -808,133 +427,6 @@ func (r *Reconciler) ensure1PComponent(ctx context.Context, in ReconcileComponen
 	r.helmManager.RecordActuation(ref, in.Generation)
 	logging.Debug(ctx, "Ensured 1P Helm component", "name", in.Name, "namespace", in.Namespace, "generation", in.Generation)
 	return false, nil
-}
-
-func isReadyAtGeneration(existing []Condition, generation int64) bool {
-	if generation <= 0 {
-		return false
-	}
-	for _, c := range existing {
-		if c.Type == ConditionTypeReady && c.Status == ConditionStatusTrue && c.ObservedGeneration == generation {
-			return true
-		}
-	}
-	return false
-}
-
-// evaluateHealth probes the runtime health of an active component (in.Enabled == true), sets the Ready and
-// Reconciling/Stalled conditions, updates state to COMPONENT_STATE_ENABLED (or PENDING_RECONCILIATION), and reports to CMS.
-// Note: Disabled components (in.Enabled == false) reach evaluateHealth only through evaluateLocalHealth,
-// while their deactivation is blocked and the workload keeps running.
-func (r *Reconciler) evaluateHealth(ctx context.Context, in ReconcileComponentInput, canonicalName string, res *ReconcileResult) (*ReconcileResult, error) {
-	isHealthy, reason, healthMsg := r.probeComponentHealth(ctx, in)
-	res.Access = &AccessStatus{EnvVars: make(map[string]string)}
-	preserveExistingAccess(res, in.ExistingAccess)
-	if reason == ReasonHelmStatusUnavailable && preserveHealthConditions(in, res) {
-		setSynced(res, in, ConditionStatusTrue, ReasonCMSSynced, cmsSyncedMessage)
-		logging.Warn(ctx, "Transient component health check failure; keeping previous health conditions", "name", canonicalName, "generation", in.Generation, "detail", healthMsg)
-		return res, nil
-	}
-
-	readyStatus := ConditionStatusFalse
-	res.State = componentspb.ComponentState_COMPONENT_STATE_PENDING_RECONCILIATION
-	if isHealthy {
-		readyStatus = ConditionStatusTrue
-		res.State = componentspb.ComponentState_COMPONENT_STATE_ENABLED
-	}
-	setReadiness(res, in, readyStatus, reason, healthMsg)
-	if err := r.syncReadyToCMS(ctx, in, canonicalName, res, readyStatus); err != nil {
-		return res, err
-	}
-	logHealthEvaluated(ctx, in, canonicalName, res)
-	return res, nil
-}
-
-// logHealthEvaluated logs a health evaluation at Info when it changed the Ready, Reconciling, or
-// Stalled condition recorded in the custom resource (see healthConditionsChanged), and at Debug for
-// the unchanged result that every periodic pass over a steady component produces. A local-only
-// evaluation (in.skipCMSSync, such as a workload kept running while its deactivation is blocked)
-// compares Ready only, because its caller sets Reconciling and Stalled afterwards. It logs the final
-// Ready condition, which differs from the probe result when reporting to CMS encountered a source conflict.
-func logHealthEvaluated(ctx context.Context, in ReconcileComponentInput, canonicalName string, res *ReconcileResult) {
-	condTypes := healthConditionTypes
-	if in.skipCMSSync {
-		condTypes = []string{ConditionTypeReady}
-	}
-	var healthy bool
-	var reason string
-	if ready := findCondition(res.Conditions, ConditionTypeReady); ready != nil {
-		healthy, reason = ready.Status == ConditionStatusTrue, ready.Reason
-	}
-	if conditionsChanged(in.ExistingConditions, res.Conditions, in.Generation, condTypes) {
-		logging.Info(ctx, "Evaluated component health", "name", canonicalName, "generation", in.Generation, "state", res.State.String(), "healthy", healthy, "reason", reason)
-	} else {
-		logging.Debug(ctx, "Evaluated component health", "name", canonicalName, "generation", in.Generation, "state", res.State.String(), "healthy", healthy, "reason", reason)
-	}
-}
-
-// healthConditionTypes are the conditions whose change makes a pass log at Info.
-var healthConditionTypes = []string{ConditionTypeReady, ConditionTypeReconciling, ConditionTypeStalled}
-
-// healthConditionsChanged reports whether the Ready, Reconciling, or Stalled condition in current
-// differs from existing in presence, status, or reason, or was last observed in existing at a
-// generation other than generation (a first evaluation, or the first one of a new custom resource generation).
-func healthConditionsChanged(existing, current []Condition, generation int64) bool {
-	return conditionsChanged(existing, current, generation, healthConditionTypes)
-}
-
-// conditionsChanged is healthConditionsChanged over the condition types condTypes.
-func conditionsChanged(existing, current []Condition, generation int64, condTypes []string) bool {
-	for _, condType := range condTypes {
-		prev, next := findCondition(existing, condType), findCondition(current, condType)
-		if (prev == nil) != (next == nil) {
-			return true
-		}
-		if prev == nil {
-			continue
-		}
-		if prev.Status != next.Status || prev.Reason != next.Reason || prev.ObservedGeneration != generation {
-			return true
-		}
-	}
-	return false
-}
-
-// preserveHealthConditions copies the existing Ready/Reconciling/Stalled conditions into res and derives the state from them.
-// It returns false (leaving res untouched) when there is no Ready condition observed at the current generation.
-func preserveHealthConditions(in ReconcileComponentInput, res *ReconcileResult) bool {
-	idx := slices.IndexFunc(in.ExistingConditions, func(c Condition) bool { return c.Type == ConditionTypeReady })
-	if idx < 0 || in.ExistingConditions[idx].ObservedGeneration != in.Generation {
-		return false
-	}
-	res.State = componentspb.ComponentState_COMPONENT_STATE_PENDING_RECONCILIATION
-	if in.ExistingConditions[idx].Status == ConditionStatusTrue {
-		res.State = componentspb.ComponentState_COMPONENT_STATE_ENABLED
-	}
-	deleteCondition(&res.Conditions, ConditionTypeReconciling)
-	deleteCondition(&res.Conditions, ConditionTypeStalled)
-	for _, c := range in.ExistingConditions {
-		if c.Type == ConditionTypeReady || c.Type == ConditionTypeReconciling || c.Type == ConditionTypeStalled {
-			upsertCondition(&res.Conditions, c)
-		}
-	}
-	return true
-}
-
-// probeComponentHealth returns the health verdict, condition reason, and message for an enabled component.
-// 1P components managed by a HelmManager report their real Helm release state; others fall back to the prober.
-func (r *Reconciler) probeComponentHealth(ctx context.Context, in ReconcileComponentInput) (bool, string, string) {
-	if in.Spec.GetType() == componentspb.ComponentType_COMPONENT_TYPE_CUSTOM_1P_COMPONENT && r.helmManager != nil {
-		return r.helmManager.ComponentHealth(ctx, resolveComponentRef(in))
-	}
-	if r.prober == nil {
-		return true, ReasonComponentHealthy, "Component is active"
-	}
-	healthy, msg := r.prober.ProbeHealth(ctx, in.Spec, in.Namespace)
-	if !healthy {
-		return false, ReasonHealthProbeFailed, msg
-	}
-	return true, ReasonComponentHealthy, msg
 }
 
 // Reconcile is the top-level reconciler entrypoint for an unstructured Kubernetes Component custom resource.

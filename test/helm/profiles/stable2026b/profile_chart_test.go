@@ -20,8 +20,6 @@ package stable2026b_test
 
 import (
 	"io/fs"
-	"os"
-	"path/filepath"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -96,6 +94,8 @@ func TestStable2026b_OverridesMatchStandalone(t *testing.T) {
 			"deletionProtection": false, "deletionPolicy": "Orphan", "acknowledgeExperimental": true, "dependencies": []any{"vizier"}}},
 		{name: "hpo maxTrialBudget override", component: "hpo", overrides: map[string]any{"enabled": true, "acknowledgeExperimental": true,
 			"parameters": map[string]any{"maxTrialBudget": "250"}}},
+		{name: "hpo maxParallelTrials override", component: "hpo", overrides: map[string]any{"enabled": true, "acknowledgeExperimental": true,
+			"parameters": map[string]any{"maxParallelTrials": "25"}}},
 		{name: "hpo studyControllerServiceAccount override", component: "hpo", overrides: map[string]any{"enabled": true, "acknowledgeExperimental": true,
 			"parameters": map[string]any{"studyControllerServiceAccount": "xmc-study-controller@my-project.iam.gserviceaccount.com"}}},
 	}
@@ -123,7 +123,7 @@ func TestStable2026b_ExperimentalComponentDefaults(t *testing.T) {
 		{name: "vizier omits acknowledgeExperimental", component: "vizier", field: "acknowledgeExperimental", want: nil},
 		{name: "hpo renders catalog EXPERIMENTAL stability", component: "hpo", field: "stability", want: "EXPERIMENTAL"},
 		{name: "hpo omits acknowledgeExperimental", component: "hpo", field: "acknowledgeExperimental", want: nil},
-		{name: "hpo renders default maxTrialBudget", component: "hpo", field: "parameters", want: map[string]any{"maxTrialBudget": "1000"}},
+		{name: "hpo renders default limit parameters", component: "hpo", field: "parameters", want: map[string]any{"maxTrialBudget": "1000", "maxParallelTrials": "100"}},
 		{name: "global imageTag reaches hpo", component: "hpo", field: "imageTag", want: "v2"},
 	}
 	for _, tt := range tests {
@@ -169,8 +169,8 @@ func vizierParameters(params map[string]any) map[string]any {
 	return profilecontract.ComponentOverrides("vizier", map[string]any{"enabled": true, "acknowledgeExperimental": true, "parameters": params})
 }
 
-func hpoMaxTrialBudget(value any) map[string]any {
-	return profilecontract.ComponentOverrides("hpo", map[string]any{"parameters": map[string]any{"maxTrialBudget": value}})
+func hpoParam(name string, value any) map[string]any {
+	return profilecontract.ComponentOverrides("hpo", map[string]any{"parameters": map[string]any{name: value}})
 }
 
 func TestStable2026b_RejectsInvalidValues(t *testing.T) {
@@ -189,12 +189,18 @@ func TestStable2026b_RejectsInvalidValues(t *testing.T) {
 		{name: "unknown parameter on hpo", overrides: profilecontract.ComponentOverrides("hpo", map[string]any{"parameters": map[string]any{"unknownParam": "foo"}}), wantErr: "unknownParam"},
 		{name: "stability override on vizier", overrides: profilecontract.ComponentOverrides("vizier", map[string]any{"stability": "STABLE"}), wantErr: "stability"},
 		{name: "stability override on hpo", overrides: profilecontract.ComponentOverrides("hpo", map[string]any{"stability": "STABLE"}), wantErr: "stability"},
-		{name: "boolean maxTrialBudget on hpo", overrides: hpoMaxTrialBudget(true), wantErr: "maxTrialBudget"},
-		{name: "zero maxTrialBudget on hpo", overrides: hpoMaxTrialBudget(0), wantErr: "maxTrialBudget"},
-		{name: "negative maxTrialBudget on hpo", overrides: hpoMaxTrialBudget(-1), wantErr: "maxTrialBudget"},
-		{name: "exponent maxTrialBudget on hpo", overrides: hpoMaxTrialBudget("1e6"), wantErr: "maxTrialBudget"},
-		{name: "ten-digit string maxTrialBudget on hpo", overrides: hpoMaxTrialBudget("2147483648"), wantErr: "maxTrialBudget"},
-		{name: "int32 overflow maxTrialBudget on hpo", overrides: hpoMaxTrialBudget(2147483648), wantErr: "maxTrialBudget"},
+		{name: "boolean maxTrialBudget on hpo", overrides: hpoParam("maxTrialBudget", true), wantErr: "maxTrialBudget"},
+		{name: "zero maxTrialBudget on hpo", overrides: hpoParam("maxTrialBudget", 0), wantErr: "maxTrialBudget"},
+		{name: "negative maxTrialBudget on hpo", overrides: hpoParam("maxTrialBudget", -1), wantErr: "maxTrialBudget"},
+		{name: "exponent maxTrialBudget on hpo", overrides: hpoParam("maxTrialBudget", "1e6"), wantErr: "maxTrialBudget"},
+		{name: "ten-digit string maxTrialBudget on hpo", overrides: hpoParam("maxTrialBudget", "2147483648"), wantErr: "maxTrialBudget"},
+		{name: "int32 overflow maxTrialBudget on hpo", overrides: hpoParam("maxTrialBudget", 2147483648), wantErr: "maxTrialBudget"},
+		{name: "boolean maxParallelTrials on hpo", overrides: hpoParam("maxParallelTrials", true), wantErr: "maxParallelTrials"},
+		{name: "zero maxParallelTrials on hpo", overrides: hpoParam("maxParallelTrials", 0), wantErr: "maxParallelTrials"},
+		{name: "negative maxParallelTrials on hpo", overrides: hpoParam("maxParallelTrials", -1), wantErr: "maxParallelTrials"},
+		{name: "exponent maxParallelTrials on hpo", overrides: hpoParam("maxParallelTrials", "1e6"), wantErr: "maxParallelTrials"},
+		{name: "ten-digit string maxParallelTrials on hpo", overrides: hpoParam("maxParallelTrials", "2147483648"), wantErr: "maxParallelTrials"},
+		{name: "int32 overflow maxParallelTrials on hpo", overrides: hpoParam("maxParallelTrials", 2147483648), wantErr: "maxParallelTrials"},
 		{name: "non-email studyControllerServiceAccount on hpo", overrides: profilecontract.ComponentOverrides("hpo", map[string]any{"parameters": map[string]any{"studyControllerServiceAccount": "xmc-study-controller"}}), wantErr: "studyControllerServiceAccount"},
 		{name: "display-name studyControllerServiceAccount on hpo", overrides: profilecontract.ComponentOverrides("hpo", map[string]any{"parameters": map[string]any{"studyControllerServiceAccount": "SC <sc@p.iam.gserviceaccount.com>"}}), wantErr: "studyControllerServiceAccount"},
 	}
@@ -206,60 +212,38 @@ func TestStable2026b_RejectsInvalidValues(t *testing.T) {
 	}
 }
 
-// TestStable2026b_MetadataOnlyComponentsMatchStable2026a guards the bridge fallback: a 1P catalog
-// component whose chart stable2026b.EmbeddedCharts does not embed gets its workload from the
-// stable-2026a chart of the same name, so its Chart.yaml name and version must match that chart.
-// Ship and embed a full chart before bumping either.
-func TestStable2026b_MetadataOnlyComponentsMatchStable2026a(t *testing.T) {
+// TestStable2026b_EmbedsIngestionGatewayChart confirms stable-2026b ships its own embedded
+// ingestion-gateway chart (version 0.2.0) rather than falling back to stable-2026a, and that
+// rendering the profile chart with gatewayEnabled=true emits only Component CRs (no leaked
+// HTTPRoute, HealthCheckPolicy, or NetworkPolicy workload manifests).
+func TestStable2026b_EmbedsIngestionGatewayChart(t *testing.T) {
 	t.Parallel()
-	s := stable2026b()
-	dirB := profilecontract.ChartDir(t, s)
-	dirA := profilecontract.ChartDir(t, profilecontract.Spec{ChartRelPath: "deploy/profiles/stable-2026a"})
-	metadataOnly := metadataOnly1PComponents(t, s)
-	if len(metadataOnly) == 0 {
-		t.Fatal("stable-2026b has no metadata-only 1P components; expected at least ingestion-gateway")
-	}
-	for _, name := range metadataOnly {
-		want := readChartIdentity(t, filepath.Join(dirA, "components", name))
-		if diff := cmp.Diff(want, readChartIdentity(t, filepath.Join(dirB, "components", name))); diff != "" {
-			t.Errorf("components/%s Chart.yaml differs from stable-2026a (-stable-2026a +stable-2026b):\n%s", name, diff)
-		}
-	}
-}
-
-// metadataOnly1PComponents returns the catalog components that render as 1P Components and whose
-// chart stable2026b.EmbeddedCharts does not embed.
-func metadataOnly1PComponents(t *testing.T, s profilecontract.Spec) []string {
-	t.Helper()
-	docs := profilecontract.RenderDocs(t, profilecontract.LoadProfile(t, s), nil)
-	var names []string
-	for _, name := range s.Components {
-		if profilecontract.Lookup(profilecontract.DocByName(t, docs, name), "spec", "componentType") != "COMPONENT_TYPE_CUSTOM_1P_COMPONENT" {
-			continue
-		}
-		if _, err := fs.Stat(stable2026bcharts.EmbeddedCharts, "components/"+name+"/Chart.yaml"); err == nil {
-			continue
-		}
-		names = append(names, name)
-	}
-	return names
-}
-
-// chartIdentity is the part of a Chart.yaml that identifies the chart a release installs.
-type chartIdentity struct {
-	Name    string `yaml:"name"`
-	Version string `yaml:"version"`
-}
-
-func readChartIdentity(t *testing.T, chartDir string) chartIdentity {
-	t.Helper()
-	raw, err := os.ReadFile(filepath.Join(chartDir, "Chart.yaml"))
+	raw, err := fs.ReadFile(stable2026bcharts.EmbeddedCharts, "components/ingestion-gateway/Chart.yaml")
 	if err != nil {
-		t.Fatalf("read Chart.yaml: %v", err)
+		t.Fatalf("read embedded ingestion-gateway Chart.yaml: %v", err)
 	}
-	var id chartIdentity
+	var id struct {
+		Name    string `yaml:"name"`
+		Version string `yaml:"version"`
+	}
 	if err := yaml.Unmarshal(raw, &id); err != nil {
-		t.Fatalf("parse %s/Chart.yaml: %v", chartDir, err)
+		t.Fatalf("parse embedded ingestion-gateway Chart.yaml: %v", err)
 	}
-	return id
+	if id.Name != "ingestion-gateway" || id.Version != "0.2.0" {
+		t.Errorf("embedded ingestion-gateway Chart.yaml = %+v, want {Name:ingestion-gateway Version:0.2.0}", id)
+	}
+
+	docs := profilecontract.RenderDocs(t, profilecontract.LoadProfile(t, stable2026b()), profilecontract.ComponentOverrides("ingestion-gateway", map[string]any{
+		"enabled": true,
+		"parameters": map[string]any{
+			"gatewayEnabled":  true,
+			"requireAuth":     true,
+			"gatewayHostname": "metrics-ingest.prod.example.com",
+		},
+	}))
+	for _, doc := range docs {
+		if kind := profilecontract.Lookup(doc, "kind"); kind != "Component" {
+			t.Errorf("stable-2026b profile leaked non-Component resource kind %v (name=%v)", kind, profilecontract.Lookup(doc, "metadata", "name"))
+		}
+	}
 }

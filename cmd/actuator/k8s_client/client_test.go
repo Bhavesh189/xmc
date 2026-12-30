@@ -21,7 +21,6 @@ import (
 	"strconv"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"google.golang.org/protobuf/proto"
@@ -45,7 +44,6 @@ import (
 )
 
 const (
-	timeDelta        = 1 * time.Minute
 	testExperimentID = 123
 	testWorkUnitID   = 456
 	testExecutionID  = 1
@@ -687,6 +685,75 @@ func TestWorkUnitOperations_UpdateOperationOnError(t *testing.T) {
 			}
 			if !strings.Contains(op.GetError().GetMessage(), tc.reactorFailureMsg) {
 				t.Errorf("Operation.GetError().GetMessage() = %q, want substring %q", op.GetError().GetMessage(), tc.reactorFailureMsg)
+			}
+		})
+	}
+}
+
+func TestWorkUnitOperations_RetryableErrorKeepsOperationOpen(t *testing.T) {
+	testCases := []struct {
+		name      string
+		createErr error
+		wantDone  bool
+	}{
+		{
+			name:      "retryable service unavailable leaves operation open",
+			createErr: apierrors.NewServiceUnavailable("temporary outage"),
+			wantDone:  false,
+		},
+		{
+			name:      "permanent bad request marks operation done with error",
+			createErr: apierrors.NewBadRequest("invalid jobset"),
+			wantDone:  true,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, actuatorClient, dynamicClient := setupTestClient(true /* createNewNamespaces */, &alwaysPassingPreconditionsValidator{})
+			_, spannerClient := emulator.Setup(ctx, t)
+			storageClient, err := spanner_lib.NewStorage(spannerClient)
+			if err != nil {
+				t.Fatalf("spanner_lib.NewStorage failed: %v", err)
+			}
+			actuatorClient.storage = storageClient
+
+			opName := addTestResourcesToStorage(ctx, t, storageClient)
+
+			dynamicClient.PrependReactor("create", "jobsets", func(action clientgotesting.Action) (handled bool, ret runtime.Object, err error) {
+				return true, nil, tc.createErr
+			})
+
+			payload := &actuatortaskpb.ActuatorPayload{
+				WorkUnit:   testWorkUnitWithJob,
+				Target:     proto.String(testTarget),
+				CreateTime: timestamppb.New(testTime),
+				Metadata:   &actuatortaskpb.Metadata{OperationName: proto.String(opName)},
+				Action: &actuatortaskpb.Action{
+					Action: &actuatortaskpb.Action_Create{Create: &actuatortaskpb.CreateAction{}},
+				},
+			}
+
+			if err := actuatorClient.CreateWorkUnit(ctx, payload); err == nil {
+				t.Fatalf("CreateWorkUnit(%v) succeeded, want error", payload)
+			}
+
+			xid, wid, oid, err := validator.ValidateOperationName(opName)
+			if err != nil {
+				t.Fatalf("validator.ValidateOperationName(%q) failed: %v", opName, err)
+			}
+			op, err := storageClient.FetchWorkUnitOperation(ctx, xid, wid, oid)
+			if err != nil {
+				t.Fatalf("storageClient.FetchWorkUnitOperation failed: %v", err)
+			}
+			if op.GetDone() != tc.wantDone {
+				t.Errorf("Operation.GetDone() = %v, want %v", op.GetDone(), tc.wantDone)
+			}
+			if tc.wantDone && op.GetError() == nil {
+				t.Errorf("Operation.GetError() = nil, want non-nil error")
+			}
+			if !tc.wantDone && op.GetError() != nil {
+				t.Errorf("Operation.GetError() = %v, want nil", op.GetError())
 			}
 		})
 	}

@@ -11,6 +11,9 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+
+//revive:disable:file-length-limit -- standalone Redis task-queue validation CLI; TODO: split by check suite
+
 // The validator program is a script to test redisclient functionality against a real Redis instance.
 package main
 

@@ -17,6 +17,7 @@ package main
 import (
 	"testing"
 
+	"xmanager_cloud/internal/auth"
 	"xmanager_cloud/internal/kubernetes/common/constants"
 )
 
@@ -96,5 +97,32 @@ func TestLoad_ComponentsNamespace(t *testing.T) {
 	cfg := Load()
 	if got := cfg.RuntimeConfig.ComponentsNamespace; got != "custom-release-ns" {
 		t.Errorf("Load().RuntimeConfig.ComponentsNamespace = %q, want %q", got, "custom-release-ns")
+	}
+}
+
+func TestLoad_OIDCIssuer(t *testing.T) {
+	origPort, origSA, origRedis := port, xmanagerServiceAccount, redisAddr
+	origAud, origJWKS, origOIDC := audience, jwksURL, oidcIssuerURL
+	t.Cleanup(func() {
+		port, xmanagerServiceAccount, redisAddr = origPort, origSA, origRedis
+		audience, jwksURL, oidcIssuerURL = origAud, origJWKS, origOIDC
+	})
+
+	t.Setenv("port", "8080")
+	t.Setenv("xmanager_service_account", "actuator@test-proj.iam.gserviceaccount.com")
+	t.Setenv("redis_addr", "redis:6379")
+	t.Setenv("audience", "https://actuator.example.com/actuate")
+	t.Setenv("jwks_url", "")
+	t.Setenv("oidc_issuer_url", "")
+	t.Setenv(auth.EnvIAPExpectedIssuer, "")
+	t.Setenv(auth.EnvOIDCIssuerURL, "")
+	registerConfigs()
+	if got := Load(); got.OIDCIssuerURL != "" || got.JWKSURL != "" {
+		t.Fatalf("Load() unset = (%q, %q), want empty issuer and JWKSURL", got.OIDCIssuerURL, got.JWKSURL)
+	}
+
+	t.Setenv(auth.EnvIAPExpectedIssuer, "https://iap.example.com/")
+	if got := Load(); got.OIDCIssuerURL != "https://iap.example.com/" || got.JWKSURL != "https://iap.example.com/keys" {
+		t.Errorf("Load() with issuer = (%q, %q), want (%q, %q)", got.OIDCIssuerURL, got.JWKSURL, "https://iap.example.com/", "https://iap.example.com/keys")
 	}
 }

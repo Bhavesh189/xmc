@@ -29,6 +29,8 @@ import (
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	spb "xmanager_cloud/api/protos/experiment"
+	tq "xmanager_cloud/internal/task_queue"
+	xmcoauth "xmanager_cloud/pkg/auth/oauth2"
 )
 
 type tokenSourceFactory func(context.Context, string, ...idtoken.ClientOption) (oauth2.TokenSource, error)
@@ -46,12 +48,20 @@ func New(ctx context.Context, addr, audience string) (*Client, error) {
 	return newWithFactory(ctx, addr, audience, idtoken.NewTokenSource)
 }
 
+// NewWithClient constructs a Client backed by an existing ExperimentStateServiceClient.
+func NewWithClient(ess spb.ExperimentStateServiceClient) (*Client, error) {
+	if ess == nil {
+		return nil, errors.New("ess service client must not be nil")
+	}
+	return &Client{ess: ess}, nil
+}
+
 func newWithFactory(ctx context.Context, addr, audience string, factory tokenSourceFactory) (*Client, error) {
 	addr = strings.TrimSpace(addr)
 	if addr == "" {
 		return nil, errors.New("ess address must not be empty")
 	}
-	creds, err := newIDTokenCredentials(ctx, audience, factory)
+	creds, err := resolvePerRPCCredentials(ctx, audience, factory)
 	if err != nil {
 		return nil, err
 	}
@@ -59,6 +69,7 @@ func newWithFactory(ctx context.Context, addr, audience string, factory tokenSou
 		addr,
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithPerRPCCredentials(creds),
+		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(essMaxRecvMsgSize)),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("create ESS gRPC client: %w", err)
@@ -66,12 +77,111 @@ func newWithFactory(ctx context.Context, addr, audience string, factory tokenSou
 	return &Client{conn: conn, ess: spb.NewExperimentStateServiceClient(conn)}, nil
 }
 
+func resolvePerRPCCredentials(ctx context.Context, audience string, factory tokenSourceFactory) (credentials.PerRPCCredentials, error) {
+	oidcCfg, err := xmcoauth.LoadNonProdOIDCConfig()
+	if err != nil {
+		return nil, err
+	}
+	if oidcCfg.Enabled {
+		return tq.NewOidcTokenProvider(tq.OidcTokenProviderConfig{
+			TokenURL:     oidcCfg.TokenURL,
+			ClientID:     oidcCfg.ClientID,
+			ClientSecret: oidcCfg.ClientSecret,
+			Username:     oidcCfg.Username,
+			Password:     oidcCfg.Password,
+			Scope:        "openid email profile",
+		}).PerRPCCredentials(oidcCfg.ClientID), nil
+	}
+	return newIDTokenCredentials(ctx, audience, factory)
+}
+
+const (
+	essMaxRecvMsgSize     = 32 << 20 // 32 MiB; accommodates full WorkUnit pages with JobSets/diagnostics.
+	listWorkUnitsPageSize = 100
+	listWorkUnitsOrderBy  = "work_unit_id"
+)
+
 // GetExperiment fetches the named experiment ("experiments/{xid}") from ESS.
 func (c *Client) GetExperiment(ctx context.Context, name string) (*spb.Experiment, error) {
 	if c == nil || c.ess == nil {
 		return nil, errors.New("ess client is not initialized")
 	}
 	return c.ess.GetExperiment(ctx, &spb.GetExperimentRequest{Name: name})
+}
+
+// ListWorkUnits lists all work units under experimentName ("experiments/{xid}"), paginating
+// deterministically by work_unit_id and rejecting repeating next_page_token cycles.
+func (c *Client) ListWorkUnits(ctx context.Context, experimentName string) ([]*spb.WorkUnit, error) {
+	if c == nil || c.ess == nil {
+		return nil, errors.New("ess client is not initialized")
+	}
+	var all []*spb.WorkUnit
+	var pageToken string
+	seenTokens := make(map[string]struct{})
+	for {
+		resp, err := c.ess.ListWorkUnits(ctx, &spb.ListWorkUnitsRequest{
+			Parent:    experimentName,
+			PageSize:  listWorkUnitsPageSize,
+			PageToken: pageToken,
+			OrderBy:   listWorkUnitsOrderBy,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("list work units for %s: %w", experimentName, err)
+		}
+		all = append(all, resp.GetWorkUnits()...)
+		next := resp.GetNextPageToken()
+		if next == "" {
+			return all, nil
+		}
+		if _, seen := seenTokens[next]; seen {
+			return nil, fmt.Errorf("list work units for %s: repeating next_page_token %q", experimentName, next)
+		}
+		seenTokens[next] = struct{}{}
+		pageToken = next
+	}
+}
+
+// BatchCreateWorkUnits creates a batch of work units in ESS.
+func (c *Client) BatchCreateWorkUnits(ctx context.Context, req *spb.BatchCreateWorkUnitsRequest) (*spb.BatchCreateWorkUnitsResponse, error) {
+	if c == nil || c.ess == nil {
+		return nil, errors.New("ess client is not initialized")
+	}
+	if req == nil {
+		return nil, errors.New("batch create work units request must not be nil")
+	}
+	return c.ess.BatchCreateWorkUnits(ctx, req)
+}
+
+// UpdateExperimentLaunchState updates the launch state of experiment name ("experiments/{xid}") in ESS.
+func (c *Client) UpdateExperimentLaunchState(ctx context.Context, name string, launchState spb.ExperimentStatus_LaunchState) (*spb.Experiment, error) {
+	if c == nil || c.ess == nil {
+		return nil, errors.New("ess client is not initialized")
+	}
+	return c.ess.UpdateExperimentLaunchState(ctx, &spb.UpdateExperimentLaunchStateRequest{
+		Name:        name,
+		LaunchState: launchState,
+	})
+}
+
+// CompleteStudyFinalization clears study_finalization_pending and persists result for a finalized
+// STUDY experiment in ESS.
+func (c *Client) CompleteStudyFinalization(ctx context.Context, name string, result *spb.StudyResult) (*spb.Experiment, error) {
+	if c == nil || c.ess == nil {
+		return nil, errors.New("ess client is not initialized")
+	}
+	return c.ess.CompleteStudyFinalization(ctx, &spb.CompleteStudyFinalizationRequest{
+		Name:        name,
+		StudyResult: result,
+	})
+}
+
+// RecordStudyReconcileHeartbeat records the latest healthy reconcile heartbeat for a STUDY experiment in ESS.
+func (c *Client) RecordStudyReconcileHeartbeat(ctx context.Context, name string) error {
+	if c == nil || c.ess == nil {
+		return errors.New("ess client is not initialized")
+	}
+	_, err := c.ess.RecordStudyReconcileHeartbeat(ctx, &spb.RecordStudyReconcileHeartbeatRequest{Name: name})
+	return err
 }
 
 // Close closes the underlying gRPC connection.
