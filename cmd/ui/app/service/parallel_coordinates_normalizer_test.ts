@@ -228,17 +228,23 @@ describe('parallel_coordinates_normalizer', () => {
   });
 
   it('enforces readonly trialId on RunTrajectory at compile time', () => {
+    type IsReadonlyProperty<T, K extends keyof T> =
+      (<G>() => G extends { [P in K]: T[P] } ? 1 : 2) extends <G>() => G extends {
+        -readonly [P in K]: T[P];
+      }
+        ? 1
+        : 2
+        ? false
+        : true;
+
     const normalized = normalizeParallelCoordinatesData({
       trajectories: [{ wid: '1', trialId: 'trial-1' }],
     });
     const trajectory: RunTrajectory | undefined = normalized?.trajectories[0];
     expect(trajectory?.trialId).toBe('trial-1');
 
-    const assertReadonly = (t: RunTrajectory) => {
-      // @ts-expect-error -- RunTrajectory.trialId must remain readonly
-      t.trialId = 'mutated';
-    };
-    expect(typeof assertReadonly).toBe('function');
+    const trialIdIsReadonly: IsReadonlyProperty<RunTrajectory, 'trialId'> = true;
+    expect(trialIdIsReadonly).toBe(true);
   });
 
   describe('DashboardService.getChartData to tooltip integration', () => {
