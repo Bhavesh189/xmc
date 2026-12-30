@@ -16,6 +16,7 @@ package metricsquery
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 )
@@ -90,16 +91,14 @@ func appendWorkUnitClauses(wid int64, wids []int64, clauses []string, args []any
 }
 
 func collectPositiveWorkUnitIDs(wid int64, wids []int64) []int64 {
-	seen := make(map[int64]struct{}, len(wids)+1)
+	if wid <= 0 && len(wids) == 0 {
+		return nil
+	}
 	ids := make([]int64, 0, len(wids)+1)
 	add := func(id int64) {
-		if id <= 0 {
+		if id <= 0 || slices.Contains(ids, id) {
 			return
 		}
-		if _, dup := seen[id]; dup {
-			return
-		}
-		seen[id] = struct{}{}
 		ids = append(ids, id)
 	}
 	add(wid)
