@@ -181,7 +181,7 @@ class Client:
         return self._disabled
 
     def _open_request(self, req: urllib.request.Request, req_headers: dict[str, str]) -> Any:
-        if "Authorization" in req_headers:
+        if any(k.lower() == "authorization" for k in req_headers):
             return urllib.request.build_opener(_NoRedirectHandler()).open(req, timeout=self.timeout)
         return urllib.request.urlopen(req, timeout=self.timeout)
 

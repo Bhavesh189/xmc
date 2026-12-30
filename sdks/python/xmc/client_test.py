@@ -310,6 +310,26 @@ class TestClientShortCircuit(unittest.TestCase):
             classification, status_code, _ = classify_outcome(ctx.exception)
             self.assertEqual(classification, "terminal")
             self.assertEqual(status_code, 301)
+
+            # Lowercase per-request Authorization header must also block redirects.
+            received_paths.clear()
+            client_no_env_key = Client(
+                env={
+                    "XMC_GATEWAY_URL": f"http://127.0.0.1:{port}",
+                    "XMC_XID": "1",
+                    "XMC_WORK_UNIT_ID": "2",
+                    "XMC_EXECUTION_ID": "3",
+                },
+            )
+            with self.assertLogs("xmc.client", level="ERROR"):
+                with self.assertRaises(XMCAPIError) as lower_ctx:
+                    client_no_env_key.post(
+                        "/api/v1/metrics",
+                        data={"metric": 1},
+                        headers={"authorization": "Bearer cli-jwt-token"},
+                    )
+            self.assertEqual(lower_ctx.exception.status_code, 301)
+            self.assertEqual(received_paths, ["/api/v1/metrics"])
         finally:
             server.shutdown()
             server.server_close()
