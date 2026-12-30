@@ -76,6 +76,7 @@ const BASE_RULES = {
   'valid-typeof': 'error',
   eqeqeq: ['error', 'always'],
   complexity: ['error', 15],
+  'max-lines': ['error', { max: 600, skipBlankLines: true, skipComments: true }],
   'max-lines-per-function': [
     'error',
     { max: 80, skipBlankLines: true, skipComments: true },
@@ -127,8 +128,12 @@ export default [
     },
   },
   {
-    files: ['**/*.test.js', '**/*_test.js'],
+    files: ['**/*.test.js', '**/*_test.js', '**/*.spec.js'],
     rules: {
+      'max-lines': [
+        'error',
+        { max: 1200, skipBlankLines: true, skipComments: true },
+      ],
       'max-lines-per-function': 'off',
       complexity: 'off',
     },
