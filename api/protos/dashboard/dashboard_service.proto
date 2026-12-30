@@ -285,7 +285,7 @@ message CompareTrialsRequest {
   string parent = 1 [
     (google.api.field_behavior) = REQUIRED,
     (google.api.resource_reference) = {
-      child_type: "cloud.xmanager.googleapis.com/Chart"
+      type: "cloud.xmanager.googleapis.com/Experiment"
     }
   ];
 
