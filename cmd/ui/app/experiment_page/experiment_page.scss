@@ -166,3 +166,13 @@ mat-card {
   gap: 16px;
   padding: 16px 16px 0;
 }
+
+@media (max-width: 960px) {
+  :host {
+    padding: 16px;
+  }
+  .experiment-title-container,
+  .experiment-summary-container {
+    flex-wrap: wrap;
+  }
+}

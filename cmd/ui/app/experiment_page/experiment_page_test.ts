@@ -12,8 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 import { getHarness } from '@angular/cdk/testing/catalyst/async';
+import { TestBed } from '@angular/core/testing';
 import { NoopAnimationsModule } from '@angular/platform-browser/animations';
-import { ActivatedRoute, convertToParamMap, ParamMap, provideRouter } from '@angular/router';
+import {
+  ActivatedRoute,
+  convertToParamMap,
+  ParamMap,
+  provideRouter,
+  Router,
+} from '@angular/router';
 import { BehaviorSubject, NEVER, of, Subject, throwError } from 'rxjs';
 
 import { AutoReloadService } from 'app/common/components/autoreloader/autoreloader_service';
@@ -91,21 +98,23 @@ describe('ExperimentPage Component', () => {
     workUnitsService.searchWorkUnits.mockReturnValue(of({ workUnits: [] }));
     artifactService.listArtifacts.mockReturnValue(of({ artifacts: [] }));
     statusMessageService.listStatusMessages.mockReturnValue(of({ statusMessages: [] }));
-    dashboardService.getChartData.mockReturnValue(
-      of({
-        plotsData: [
-          {
-            plotId: 'parallel',
-            type: PlotType.PARALLEL_COORDINATES,
-            parallelCoordinatesData: { axes: [], trajectories: [] },
-          },
-        ],
-      }),
-    );
+    const emptyParallelPlot = {
+      plotId: 'parallel',
+      type: PlotType.PARALLEL_COORDINATES,
+      parallelCoordinatesData: { axes: [], trajectories: [] },
+    };
+    dashboardService.getChartData.mockReturnValue(of({ plotsData: [emptyParallelPlot] }));
 
     const paramMap = new BehaviorSubject<ParamMap>(convertToParamMap({ xid: '123' }));
+    const queryParamMap = new BehaviorSubject<ParamMap>(convertToParamMap({}));
     const mockActivatedRoute = {
       paramMap: paramMap.asObservable(),
+      queryParamMap: queryParamMap.asObservable(),
+      snapshot: {
+        get queryParamMap() {
+          return queryParamMap.value;
+        },
+      },
     };
 
     setupModule({
@@ -115,10 +124,7 @@ describe('ExperimentPage Component', () => {
       ],
       providers: [
         provideRouter([]),
-        {
-          provide: AUTO_REFRESH_INTERVAL_MS,
-          useValue: DEFAULT_REFRESH_INTERVAL_MS,
-        },
+        { provide: AUTO_REFRESH_INTERVAL_MS, useValue: DEFAULT_REFRESH_INTERVAL_MS },
         { provide: ExperimentService, useValue: experimentService },
         { provide: WorkUnitsService, useValue: workUnitsService },
         { provide: SnackbarService, useValue: snackbarService },
@@ -141,6 +147,7 @@ describe('ExperimentPage Component', () => {
       sidePanelService,
       mockActivatedRoute,
       paramMap,
+      queryParamMap,
       artifactService,
       dashboardService,
       featureFlagService,
@@ -242,9 +249,10 @@ describe('ExperimentPage Component', () => {
 
       expect(await harness.hasStudyBudgetScorecard()).toBe(false);
       expect(await harness.hasStudyAlgorithmScorecard()).toBe(false);
+      expect(await harness.hasStudySearchSpaceScorecard()).toBe(false);
     });
 
-    it('renders StudyBudgetScorecard and StudyAlgorithmScorecard for STUDY experiments', async () => {
+    it('renders StudyBudgetScorecard, StudyAlgorithmScorecard, and StudySearchSpaceScorecard for STUDY experiments', async () => {
       state.experimentService.getExperiment.mockReturnValue(
         of({
           ...MOCK_EXPERIMENT,
@@ -253,6 +261,13 @@ describe('ExperimentPage Component', () => {
             maxTrialBudget: 10,
             algorithm: 'QUASI_RANDOM_SEARCH',
             maxParallelTrials: 4,
+            parameters: [
+              {
+                parameterId: 'learning_rate',
+                scaleType: 'LOG',
+                doubleValueSpec: { minValue: 0.0001, maxValue: 0.1 },
+              },
+            ],
           },
           status: {
             activeState: 'ACTIVE',
@@ -273,9 +288,14 @@ describe('ExperimentPage Component', () => {
       const algorithmCard = await harness.getStudyAlgorithmScorecard();
       expect(await algorithmCard.getAlgorithm()).toBe('Quasi-Random Search');
       expect(await algorithmCard.getParallelTrialsValue()).toBe('4');
+
+      expect(await harness.hasStudySearchSpaceScorecard()).toBe(true);
+      const searchSpaceCard = await harness.getStudySearchSpaceScorecard();
+      expect(await searchSpaceCard.getParameterCountText()).toBe('1 parameter');
+      expect(await searchSpaceCard.getChipNames()).toEqual(['learning_rate']);
     });
 
-    it('renders StudyAlgorithmScorecard when performance dashboards are disabled', async () => {
+    it('renders StudyAlgorithmScorecard and StudySearchSpaceScorecard when performance dashboards are disabled', async () => {
       state.featureFlagService.isPerformanceDashboardEnabled = false;
       state.experimentService.getExperiment.mockReturnValue(
         of({
@@ -285,6 +305,13 @@ describe('ExperimentPage Component', () => {
             maxTrialBudget: 20,
             algorithm: 'GRID_SEARCH',
             maxParallelTrials: 2,
+            parameters: [
+              {
+                parameterId: 'optimizer',
+                scaleType: 'SCALE_TYPE_UNSPECIFIED',
+                categoricalValueSpec: { values: ['adam', 'sgd'] },
+              },
+            ],
           },
         }),
       );
@@ -293,21 +320,49 @@ describe('ExperimentPage Component', () => {
 
       expect(await harness.hasStudyBudgetScorecard()).toBe(true);
       expect(await harness.hasStudyAlgorithmScorecard()).toBe(true);
+      expect(await harness.hasStudySearchSpaceScorecard()).toBe(true);
       const algorithmCard = await harness.getStudyAlgorithmScorecard();
       expect(await algorithmCard.getAlgorithm()).toBe('Grid Search');
       expect(await algorithmCard.getParallelTrialsValue()).toBe('2');
+      const searchSpaceCard = await harness.getStudySearchSpaceScorecard();
+      expect(await searchSpaceCard.getChipNames()).toEqual(['optimizer']);
       expect(state.dashboardService.getChartData).not.toHaveBeenCalled();
     });
 
-    it('updates StudyAlgorithmScorecard after a refresh', async () => {
+    it('updates StudyAlgorithmScorecard and StudySearchSpaceScorecard after a refresh', async () => {
       const initialStudy: Experiment = {
         ...MOCK_EXPERIMENT,
         experimentType: 'STUDY',
-        studyConfig: { algorithm: 'RANDOM_SEARCH', maxParallelTrials: 2 },
+        studyConfig: {
+          algorithm: 'RANDOM_SEARCH',
+          maxParallelTrials: 2,
+          parameters: [
+            {
+              parameterId: 'lr',
+              scaleType: 'LOG',
+              doubleValueSpec: { minValue: 0.001, maxValue: 0.1 },
+            },
+          ],
+        },
       };
       const refreshedStudy: Experiment = {
         ...initialStudy,
-        studyConfig: { algorithm: 'GRID_SEARCH', maxParallelTrials: 8 },
+        studyConfig: {
+          algorithm: 'GRID_SEARCH',
+          maxParallelTrials: 8,
+          parameters: [
+            {
+              parameterId: 'batch_size',
+              scaleType: 'LINEAR',
+              integerValueSpec: { minValue: '16', maxValue: '128' },
+            },
+            {
+              parameterId: 'dropout',
+              scaleType: 'SCALE_TYPE_UNSPECIFIED',
+              doubleValueSpec: { minValue: 0.1, maxValue: 0.5 },
+            },
+          ],
+        },
       };
       state.experimentService.getExperiment
         .mockReturnValueOnce(of(initialStudy))
@@ -316,12 +371,16 @@ describe('ExperimentPage Component', () => {
       const comp = bootstrap(ExperimentPage);
       const harness = await getHarness(ExperimentPageHarness);
       const algorithmCard = await harness.getStudyAlgorithmScorecard();
+      const searchSpaceCard = await harness.getStudySearchSpaceScorecard();
       expect(await algorithmCard.getAlgorithm()).toBe('Random Search');
       expect(await algorithmCard.getParallelTrialsValue()).toBe('2');
+      expect(await searchSpaceCard.getChipNames()).toEqual(['lr']);
 
       comp.refresh();
       expect(await algorithmCard.getAlgorithm()).toBe('Grid Search');
       expect(await algorithmCard.getParallelTrialsValue()).toBe('8');
+      expect(await searchSpaceCard.getParameterCountText()).toBe('2 parameters');
+      expect(await searchSpaceCard.getChipNames()).toEqual(['batch_size', 'dropout']);
     });
 
     it('recovers on subsequent refresh after a failed getExperiment refresh', async () => {
@@ -620,6 +679,23 @@ describe('ExperimentPage Component', () => {
       await getHarness(ExperimentPageHarness);
       expect(state.experimentService.getExperiment).toHaveBeenCalledTimes(3);
       expect(state.experimentService.getExperiment).toHaveBeenLastCalledWith('456');
+    });
+
+    it('syncs tabs bidirectionally with ?tab= query parameter', async () => {
+      bootstrap(ExperimentPage);
+      const navSpy = vi.spyOn(TestBed.inject(Router), 'navigate').mockResolvedValue(true);
+      const harness = await getHarness(ExperimentPageHarness);
+      await harness.selectTab('Work Units');
+      expect(navSpy).not.toHaveBeenCalled();
+      state.queryParamMap.next(convertToParamMap({ tab: 'artifacts' }));
+      expect(await harness.getSelectedTabLabel()).toBe('Artifacts');
+      state.queryParamMap.next(convertToParamMap({ tab: 'work-units' }));
+      expect(await harness.getSelectedTabLabel()).toBe('Work Units');
+      await harness.selectTab('Artifacts');
+      expect(navSpy).toHaveBeenCalledWith(
+        [],
+        expect.objectContaining({ queryParams: { tab: 'artifacts' }, replaceUrl: true }),
+      );
     });
   });
 });

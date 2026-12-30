@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Production target: reconciler.go (callWithOwnership, applyIntentResponse and NewAPIReaderLiveUID).
+// Production target: reconciler_ownership.go (callWithOwnership and NewAPIReaderLiveUID).
 //
 // Test type: Hermetic unit test suite in package bridge using a fake
 // sourceCallRecorder to script CMS ErrorInfo responses without a gRPC server
@@ -60,35 +60,6 @@ func (s *sourceCallRecorder) call(_ context.Context, src *componentspb.RequestSo
 		return "", s.script[i]
 	}
 	return "ok", nil
-}
-
-func TestApplyIntentResponse(t *testing.T) {
-	enabled := componentspb.ComponentState_COMPONENT_STATE_ENABLED
-	pending := componentspb.ComponentState_COMPONENT_STATE_PENDING_RECONCILIATION
-	tests := []struct {
-		name    string
-		resp    *componentspb.SetComponentIntentResponse
-		wantRes ReconcileResult
-	}{
-		{name: "nil response", wantRes: ReconcileResult{State: pending, ComponentGeneration: 2}},
-		{name: "no component", resp: &componentspb.SetComponentIntentResponse{}, wantRes: ReconcileResult{State: pending, ComponentGeneration: 2}},
-		{name: "status and generation", resp: &componentspb.SetComponentIntentResponse{Component: &componentspb.Component{
-			Spec:   &componentspb.ComponentSpec{Generation: 5},
-			Status: &componentspb.ComponentAccessStatus{State: enabled},
-		}}, wantRes: ReconcileResult{State: enabled, ComponentGeneration: 5}},
-		{name: "unknown generation keeps previous", resp: &componentspb.SetComponentIntentResponse{Component: &componentspb.Component{
-			Status: &componentspb.ComponentAccessStatus{State: enabled},
-		}}, wantRes: ReconcileResult{State: enabled, ComponentGeneration: 2}},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			res := ReconcileResult{State: pending, ComponentGeneration: 2}
-			applyIntentResponse(&res, tt.resp)
-			if diff := cmp.Diff(tt.wantRes, res); diff != "" {
-				t.Errorf("applyIntentResponse() mismatch (-want +got):\n%s", diff)
-			}
-		})
-	}
 }
 
 func TestCallWithOwnership_WithoutFence(t *testing.T) {

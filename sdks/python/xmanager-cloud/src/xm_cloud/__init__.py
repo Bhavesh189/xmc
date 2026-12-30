@@ -36,6 +36,9 @@ if TYPE_CHECKING:
     XManagerCloudExperiment = experiment.XManagerCloudExperiment
     XManagerCloudWorkUnit = experiment.XManagerCloudWorkUnit
     WorkUnitSettings = experiment.WorkUnitSettings
+    BestTrial = experiment.BestTrial
+    StudyResult = experiment.StudyResult
+    StudyResultStatus = experiment.StudyResultStatus
     KubernetesJobExecutor = executor.KubernetesJobExecutor
     KubernetesJobExecutorSpec = executor.KubernetesJobExecutorSpec
     create_experiment = experiment.create_experiment
@@ -68,6 +71,9 @@ _LAZY_EXPORTS: MappingProxyType[str, tuple[str, str]] = MappingProxyType(
         "XManagerCloudExperiment": ("xm_cloud.experiment", "XManagerCloudExperiment"),
         "XManagerCloudWorkUnit": ("xm_cloud.experiment", "XManagerCloudWorkUnit"),
         "WorkUnitSettings": ("xm_cloud.experiment", "WorkUnitSettings"),
+        "BestTrial": ("xm_cloud.experiment", "BestTrial"),
+        "StudyResult": ("xm_cloud.experiment", "StudyResult"),
+        "StudyResultStatus": ("xm_cloud.experiment", "StudyResultStatus"),
         "KubernetesJobExecutor": ("xm_cloud.executor", "KubernetesJobExecutor"),
         "KubernetesJobExecutorSpec": ("xm_cloud.executor", "KubernetesJobExecutorSpec"),
         "create_experiment": ("xm_cloud.experiment", "create_experiment"),
@@ -107,6 +113,7 @@ _LAZY_EXPORTS: MappingProxyType[str, tuple[str, str]] = MappingProxyType(
 __all__ = [
     "Acls",
     "Artifact",
+    "BestTrial",
     "Chart",
     "Dashboard",
     "KubernetesJobExecutor",
@@ -116,6 +123,8 @@ __all__ = [
     "SchedulingConstraints",
     "StructuredMessage",
     "Study",
+    "StudyResult",
+    "StudyResultStatus",
     "Url",
     "WorkUnitSettings",
     "XManagerCloudExperiment",
