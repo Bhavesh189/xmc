@@ -113,15 +113,15 @@ func TestWorkloadPredicateUpdate(t *testing.T) {
 			w.Status.AdmissionChecks = append(w.Status.AdmissionChecks, kueuev1beta2.AdmissionCheckState{Name: "extra", State: kueuev1beta2.CheckStatePending})
 		}, want: true},
 		{name: "admission check name changed", mutateNew: func(w *kueuev1beta2.Workload) { w.Status.AdmissionChecks[1].Name = "renamed" }, want: true},
-		{name: "slice replacement annotation added", mutateNew: func(w *kueuev1beta2.Workload) { w.Annotations[workloadSliceReplacementForAnnotation] = "prev" }, want: true},
 		{name: "component index annotation added empty", mutateNew: func(w *kueuev1beta2.Workload) { w.Annotations[componentWorkloadIndexAnnotation] = "" }, want: true},
 		{name: "component index annotation changed", mutateOld: func(w *kueuev1beta2.Workload) { w.Annotations[componentWorkloadIndexAnnotation] = "0" }, mutateNew: func(w *kueuev1beta2.Workload) { w.Annotations[componentWorkloadIndexAnnotation] = "1" }, want: true},
 		{name: "job owner gvk annotation added", mutateNew: func(w *kueuev1beta2.Workload) { w.Annotations[jobOwnerGVKAnnotation] = "apps/v1, Kind=StatefulSet" }, want: true},
 
 		// Ignored noise updates.
 		{name: "identical workload resync", want: false},
-		{name: "self-induced state annotation write", mutateNew: func(w *kueuev1beta2.Workload) {
+		{name: "self-induced state and unrelated annotations", mutateNew: func(w *kueuev1beta2.Workload) {
 			w.Annotations["multikueue-dispatcher.xmc.google.com/state"] = `{"nominatedClusters":["c1","c2"]}`
+			w.Annotations["kueue.x-k8s.io/workload-slice-replacement-for"] = "prev"
 			w.Annotations["other.example.io/note"] = "ignored"
 			w.ResourceVersion = "42"
 		}, want: false},

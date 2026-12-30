@@ -46,10 +46,9 @@ const (
 	// WorkloadOwnerUIDIndex is the field index key mapping a Workload to its OwnerReference UIDs.
 	WorkloadOwnerUIDIndex = "metadata.ownerReferences.uid"
 
-	multiKueueConfigKind                  = "MultiKueueConfig"
-	workloadSliceReplacementForAnnotation = "kueue.x-k8s.io/workload-slice-replacement-for"
-	jobOwnerGVKAnnotation                 = "kueue.x-k8s.io/job-owner-gvk"
-	componentWorkloadIndexAnnotation      = "kueue.x-k8s.io/component-workload-index"
+	multiKueueConfigKind             = "MultiKueueConfig"
+	jobOwnerGVKAnnotation            = "kueue.x-k8s.io/job-owner-gvk"
+	componentWorkloadIndexAnnotation = "kueue.x-k8s.io/component-workload-index"
 )
 
 // QueueStatus describes the existence, stop policy, and readiness of a worker queue.
@@ -191,18 +190,21 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 		r.p.Ledger.Release(req.NamespacedName)
 		return reconcile.Result{}, nil
 	}
-	mkAC, err := r.resolveMultiKueueCheck(ctx, &wl)
+	mkAC, missingAC, err := r.resolveMultiKueueCheck(ctx, &wl)
 	if err != nil {
 		return reconcile.Result{}, err
 	}
 	if mkAC == nil {
 		r.p.Ledger.Release(req.NamespacedName)
+		if missingAC {
+			return reconcile.Result{RequeueAfter: r.p.Config.WorkloadRetryDelay}, nil
+		}
 		return reconcile.Result{}, nil
 	}
 	if len(wl.Status.NominatedClusterNames) > 0 {
 		return reconcile.Result{}, nil
 	}
-	action, err := r.checkMultiComponentOrSlice(ctx, &wl)
+	action, err := r.checkMultiComponent(ctx, &wl)
 	if err != nil {
 		return reconcile.Result{}, err
 	}
@@ -244,10 +246,7 @@ const (
 	componentRequeue
 )
 
-func (r *Reconciler) checkMultiComponentOrSlice(ctx context.Context, wl *kueuev1beta2.Workload) (componentGuardAction, error) {
-	if strings.TrimSpace(wl.Annotations[workloadSliceReplacementForAnnotation]) != "" {
-		return componentSkip, nil
-	}
+func (r *Reconciler) checkMultiComponent(ctx context.Context, wl *kueuev1beta2.Workload) (componentGuardAction, error) {
 	ownerUID := matchingOwnerUID(wl)
 	if ownerUID == "" {
 		return componentProceed, nil
@@ -305,25 +304,28 @@ func isActiveSibling(other, wl *kueuev1beta2.Workload) bool {
 		!meta.IsStatusConditionTrue(other.Status.Conditions, kueuev1beta2.WorkloadFinished)
 }
 
-func (r *Reconciler) resolveMultiKueueCheck(ctx context.Context, wl *kueuev1beta2.Workload) (*kueuev1beta2.AdmissionCheck, error) {
+func (r *Reconciler) resolveMultiKueueCheck(ctx context.Context, wl *kueuev1beta2.Workload) (*kueuev1beta2.AdmissionCheck, bool, error) {
 	var mkAC *kueuev1beta2.AdmissionCheck
 	for _, acs := range wl.Status.AdmissionChecks {
 		var ac kueuev1beta2.AdmissionCheck
 		if err := r.p.Client.Get(ctx, types.NamespacedName{Name: string(acs.Name)}, &ac); err != nil {
-			return nil, client.IgnoreNotFound(fmt.Errorf("get admission check %s: %w", acs.Name, err))
+			if client.IgnoreNotFound(err) == nil {
+				return nil, true, nil
+			}
+			return nil, false, fmt.Errorf("get admission check %s: %w", acs.Name, err)
 		}
 		if ac.Spec.ControllerName == kueuev1beta2.MultiKueueControllerName {
 			if mkAC != nil || acs.State != kueuev1beta2.CheckStatePending {
-				return nil, nil
+				return nil, false, nil
 			}
 			mkAC = &ac
 			continue
 		}
 		if acs.State != kueuev1beta2.CheckStateReady {
-			return nil, nil
+			return nil, false, nil
 		}
 	}
-	return mkAC, nil
+	return mkAC, false, nil
 }
 
 func (r *Reconciler) resolveCandidates(ctx context.Context, logger *slog.Logger, wl *kueuev1beta2.Workload, mkAC *kueuev1beta2.AdmissionCheck) ([]CandidateCluster, error) {
@@ -388,14 +390,13 @@ func evaluateWorkerQueues(snap WorkerSnapshot) (queueHeld, ok bool) {
 	if !lq.Exists || !cq.Exists || lq.StopPolicy == kueuev1beta2.HoldAndDrain || cq.StopPolicy == kueuev1beta2.HoldAndDrain {
 		return false, false
 	}
-	// Check StopPolicy before Active: Kueue v0.18.2 sets Active=False (Stopped) on Hold queues too.
-	if lq.StopPolicy == kueuev1beta2.Hold || cq.StopPolicy == kueuev1beta2.Hold {
-		return true, true
-	}
-	if !lq.Active || !cq.Active {
+	lqHeld, cqHeld := lq.StopPolicy == kueuev1beta2.Hold, cq.StopPolicy == kueuev1beta2.Hold
+	// Check StopPolicy before Active: Kueue v0.18.2 sets Active=False on Hold queues,
+	// and a held ClusterQueue makes its LocalQueue inactive, but not the other way round.
+	if (!cq.Active && !cqHeld) || (!lq.Active && !lqHeld && !cqHeld) {
 		return false, false
 	}
-	return false, true
+	return lqHeld || cqHeld, true
 }
 
 func parseClusterPriority(logger *slog.Logger, cluster, key string, labels map[string]string) int {

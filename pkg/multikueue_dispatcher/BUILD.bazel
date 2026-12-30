@@ -68,6 +68,7 @@ go_test(
         "@io_k8s_apimachinery//pkg/runtime",
         "@io_k8s_apimachinery//pkg/types",
         "@io_k8s_client_go//rest",
+        "@io_k8s_client_go//tools/cache",
         "@io_k8s_client_go//tools/events",
         "@io_k8s_sigs_controller_runtime//pkg/cache",
         "@io_k8s_sigs_controller_runtime//pkg/client",

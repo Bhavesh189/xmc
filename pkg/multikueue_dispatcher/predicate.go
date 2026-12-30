@@ -31,7 +31,6 @@ var relevantWorkloadConditions = [...]string{
 }
 
 var relevantGuard5Annotations = [...]string{
-	workloadSliceReplacementForAnnotation,
 	componentWorkloadIndexAnnotation,
 	jobOwnerGVKAnnotation,
 }
