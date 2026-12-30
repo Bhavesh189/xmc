@@ -247,6 +247,47 @@ func TestSanitizePath(t *testing.T) {
 	}
 }
 
+func TestSanitizeMethod_HTTPMiddleware(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	m := NewGatewayMetrics(reg)
+	handler := m.HTTPMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+
+	for _, method := range []string{"FOOBAR", "CUSTOM_1", "ATTACK_999"} {
+		req := httptest.NewRequest(method, "/api/v1/metrics", nil)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+	}
+
+	mfs, err := reg.Gather()
+	if err != nil {
+		t.Fatalf("Gather failed: %v", err)
+	}
+	var count float64
+	var seriesCount int
+	for _, mf := range mfs {
+		if mf.GetName() != "xmc_ingestion_http_requests_total" {
+			continue
+		}
+		seriesCount = len(mf.GetMetric())
+		for _, metric := range mf.GetMetric() {
+			for _, lp := range metric.GetLabel() {
+				if lp.GetName() == "method" && lp.GetValue() != "other" {
+					t.Errorf("unexpected method label %q; want \"other\"", lp.GetValue())
+				}
+			}
+			count += metric.GetCounter().GetValue()
+		}
+	}
+	if seriesCount != 1 {
+		t.Errorf("expected 1 aggregated 'other' series, got %d", seriesCount)
+	}
+	if count != 3 {
+		t.Errorf("expected counter value 3, got %v", count)
+	}
+}
+
 func TestStatusResponseWriterImplicitWrite(t *testing.T) {
 	rec := httptest.NewRecorder()
 	sw := &statusResponseWriter{ResponseWriter: rec, statusCode: http.StatusOK}
