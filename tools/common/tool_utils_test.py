@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# pylint: disable=too-many-lines  # unit tests covering CLI parsing, schema helpers, subprocess hardening, config loading, Docker builds and component profiles
+# pylint: disable=too-many-lines  # 1-to-1 test suite for oversized tool_utils.py; TODO: split alongside tool_utils.py
 
 """Unit tests for tool_utils module."""
 

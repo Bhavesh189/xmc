@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# pylint: disable=too-many-lines  # mixes CLI subcommand handlers and argparse definitions for deploy, upgrade, cluster, Spanner, logs, gateway cleanup and image builds
+# pylint: disable=too-many-lines  # mixes CLI subcommand handlers and argparse definitions for deploy, upgrade, cluster, Spanner, logs, gateway cleanup and image builds; TODO: review SRP/DRY and split by responsibility
 
 """XMC Unified Development Environment CLI Tool.
 

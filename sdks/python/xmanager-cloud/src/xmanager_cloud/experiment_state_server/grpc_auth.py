@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# pylint: disable=too-many-lines  # mixes endpoint/CLI token loading, JWT/ADC identity resolution, IAM ID token provider and gRPC auth/audit interceptors
+# pylint: disable=too-many-lines  # mixes endpoint/CLI token loading, JWT/ADC identity resolution, IAM ID token provider and gRPC auth/audit interceptors; TODO: review SRP/DRY and split by responsibility
 
 """Authentication, identity resolution, and gRPC channel setup for XMC."""
 

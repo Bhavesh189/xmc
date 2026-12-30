@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# pylint: disable=too-many-lines  # unit tests covering dev-env config validation, preflight checks, DNS transactions and deploy steps
+# pylint: disable=too-many-lines  # 1-to-1 test suite for oversized deploy_dev_env.py; TODO: split alongside deploy_dev_env.py
 
 """Unit tests for deploy_dev_env.py."""
 

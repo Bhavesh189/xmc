@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# pylint: disable=too-many-lines  # mixes PKCE OAuth flow, token exchange/probe HTTP client, interactive CLI prompts and credential cache expiry checks
+# pylint: disable=too-many-lines  # mixes PKCE OAuth flow, token exchange/probe HTTP client, interactive CLI prompts and credential cache expiry checks; TODO: review SRP/DRY and split by responsibility
 
 """`xmc login` subcommand implementation (browser loopback + manual PKCE flow).
 
