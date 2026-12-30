@@ -30,6 +30,10 @@ export class ChartArtifactViewHarness extends ComponentHarness {
   private readonly summaryBoxes = this.locatorForAll(SummaryBoxHarness);
   private readonly plotCards = this.locatorForAll(PlotCardHarness);
   private readonly errorBanner = this.locatorForOptional(ErrorBannerHarness);
+  private readonly viewInWorkUnitsLink = this.locatorForOptional(
+    '[data-testid="view-in-work-units-link"]',
+  );
+  private readonly refreshButton = this.locatorForOptional('[aria-label="Refresh chart data"]');
 
   async getTitle(): Promise<string> {
     return (await this.title()).text();
@@ -57,4 +61,7 @@ export class ChartArtifactViewHarness extends ComponentHarness {
   async getPlotCardCount(): Promise<number> {
     return (await this.plotCards()).length;
   }
+  getViewInWorkUnitsHref = async (): Promise<string | null> =>
+    (await this.viewInWorkUnitsLink())?.getAttribute('href') ?? null;
+  hasRefreshButton = async (): Promise<boolean> => !!(await this.refreshButton());
 }

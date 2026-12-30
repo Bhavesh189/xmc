@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import datetime
+import enum
 import functools
 import itertools
 import logging
@@ -29,13 +30,13 @@ import sys
 import threading
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from concurrent import futures
-from types import TracebackType
+from types import MappingProxyType, TracebackType
 from typing import Any, cast, overload
 
 import attr
 import termcolor
 from google.longrunning import operations_pb2
-from google.protobuf import field_mask_pb2
+from google.protobuf import field_mask_pb2, json_format
 from xmanager import xm
 from xmanager.xm import (
     async_packager,
@@ -228,6 +229,116 @@ class WorkUnitSettings(xm.WorkUnitRole):
 Artifact = artifact.Artifact
 
 
+class StudyResultStatus(enum.StrEnum):
+    """Status of a hyperparameter optimization study's persisted result."""
+
+    PENDING = "PENDING"
+    BEST_TRIAL_FOUND = "BEST_TRIAL_FOUND"
+    NO_ELIGIBLE_TRIAL = "NO_ELIGIBLE_TRIAL"
+    NOT_RECORDED = "NOT_RECORDED"
+
+
+@dataclasses.dataclass(frozen=True)
+class BestTrial:
+    """Winning trial of a finalized hyperparameter optimization study.
+
+    Attributes:
+        work_unit_id: Positive integer work unit ID (WID) of the winning trial.
+        trial_id: Optimization engine trial ID persisted on the winning trial.
+        objective_value: Measured final objective value of the winning trial.
+        step: Step at which `objective_value` was recorded.
+        parameters: Read-only mapping of trial hyperparameter values, typed
+            according to the study's `StudyConfig.parameters`.
+    """
+
+    work_unit_id: int
+    trial_id: str
+    objective_value: float
+    step: int
+    parameters: Mapping[str, Any]
+
+
+@dataclasses.dataclass(frozen=True)
+class StudyResult:
+    """Persisted final result of a hyperparameter optimization study.
+
+    Attributes:
+        status: Current or final outcome of the study result.
+        best_trial: Winning trial details when `status` is
+            `StudyResultStatus.BEST_TRIAL_FOUND`; otherwise `None`.
+    """
+
+    status: StudyResultStatus
+    best_trial: BestTrial | None = None
+
+
+def _is_finite_integral(value: Any) -> bool:
+    """Returns whether `value` is a non-bool finite number with an integer value."""
+    return (
+        not isinstance(value, bool)
+        and isinstance(value, (int, float))
+        and math.isfinite(value)
+        and float(value).is_integer()
+    )
+
+
+def _is_integral_discrete_spec(spec: study_pb2.ParameterSpec) -> bool:
+    """Returns whether every feasible value of a discrete parameter is integral."""
+    values = spec.discrete_value_spec.values
+    return bool(values) and all(_is_finite_integral(v) for v in values)
+
+
+def _coerce_study_parameter(value: Any, spec: study_pb2.ParameterSpec | None) -> Any:
+    """Restores the Python scalar type of a `Struct`-decoded study parameter."""
+    if spec is None or isinstance(value, bool):
+        return value
+    kind = spec.WhichOneof("parameter_value_spec")
+    if kind == "integer_value_spec":
+        return int(value) if _is_finite_integral(value) else value
+    if kind == "discrete_value_spec":
+        if _is_integral_discrete_spec(spec) and _is_finite_integral(value):
+            return int(value)
+        return float(value) if isinstance(value, (int, float)) else value
+    if kind == "double_value_spec":
+        return float(value) if isinstance(value, (int, float)) else value
+    return value
+
+
+def _extract_study_parameters(
+    work_unit_proto: work_unit_pb2.WorkUnit,
+    study_config: study_pb2.StudyConfig,
+) -> Mapping[str, Any]:
+    """Extracts typed, immutable trial parameters from a winning WorkUnit."""
+    if not work_unit_proto.HasField("parameters"):
+        return MappingProxyType({})
+    raw_params = json_format.MessageToDict(work_unit_proto.parameters)
+    specs_by_id = {spec.parameter_id: spec for spec in study_config.parameters}
+    typed_params = {
+        key: _coerce_study_parameter(val, specs_by_id.get(key)) for key, val in raw_params.items()
+    }
+    return MappingProxyType(typed_params)
+
+
+def _parse_best_trial_work_unit_id(
+    work_unit_name: str,
+    expected_experiment_id: int,
+) -> int:
+    """Validates and parses the work unit ID of a study's winning trial."""
+    match = _WORK_UNIT_NAME_RE.fullmatch(work_unit_name)
+    if match is None:
+        raise ValueError(
+            "Invalid best_trial.work_unit resource name: expected "
+            "'experiments/<positive-int>/workUnits/<positive-int>'."
+        )
+    wu_experiment_id = _validate_positive_id(int(match.group(1)), "experiment_id")
+    if wu_experiment_id != expected_experiment_id:
+        raise ValueError(
+            f"best_trial.work_unit {work_unit_name!r} does not belong to "
+            f"experiments/{expected_experiment_id}."
+        )
+    return _validate_positive_id(int(match.group(2)), "work_unit_id")
+
+
 @dataclasses.dataclass(frozen=True)
 class _PendingExperimentRequest:
     """Deferred metadata for creating an experiment on demand."""
@@ -394,6 +505,83 @@ class XManagerCloudExperiment(xm.Experiment):
     def status(self) -> status_pb2.ExperimentStatus:
         """The current status of the experiment."""
         return self._get_experiment_proto().status
+
+    @property
+    def study_result(self) -> StudyResult | None:
+        """The persisted result of a STUDY experiment, re-read from ESS.
+
+        Re-reads the experiment from the Experiment State Server on every access
+        and, when a winning trial is recorded, fetches the winning work unit to
+        populate its immutable hyperparameters.
+
+        Returns:
+            `None` for non-`STUDY` (`STANDARD`) experiments. For `STUDY`
+            experiments, a `StudyResult` whose `status` is one of:
+            - `StudyResultStatus.PENDING`: active, launching, or awaiting study
+              finalization.
+            - `StudyResultStatus.BEST_TRIAL_FOUND`: finalized with `best_trial`
+              populated.
+            - `StudyResultStatus.NO_ELIGIBLE_TRIAL`: finalized with no eligible
+              completed trial.
+            - `StudyResultStatus.NOT_RECORDED`: finalized without a persisted
+              result (e.g., finished before result persistence existed or a
+              failed study).
+
+        Raises:
+            ValueError: If the server returns a malformed `StudyResult`.
+        """
+        experiment_proto = self._experiment_state_stub.get_experiment(
+            experiment_state_service_pb2.GetExperimentRequest(name=self.resource_name),
+            timeout=_DEFAULT_RPC_TIMEOUT_SECONDS,
+        )
+        self._experiment_proto = experiment_proto
+        if not _has_study_type(experiment_proto):
+            return None
+        status = experiment_proto.status
+        if (
+            status.active_state == status_pb2.ExperimentStatus.ACTIVE
+            or status.launch_state == status_pb2.ExperimentStatus.LAUNCHING
+            or status.study_finalization_pending
+        ):
+            return StudyResult(status=StudyResultStatus.PENDING)
+        if not experiment_proto.HasField("study_result"):
+            return StudyResult(status=StudyResultStatus.NOT_RECORDED)
+        return self._resolve_study_result(experiment_proto)
+
+    def _resolve_study_result(
+        self,
+        experiment_proto: experiment_pb2.Experiment,
+    ) -> StudyResult:
+        """Converts a persisted `Experiment.study_result` proto into `StudyResult`."""
+        result_proto = experiment_proto.study_result
+        outcome = result_proto.outcome
+        if outcome == study_pb2.StudyResult.NO_ELIGIBLE_TRIAL:
+            return StudyResult(status=StudyResultStatus.NO_ELIGIBLE_TRIAL)
+        if outcome == study_pb2.StudyResult.OUTCOME_UNSPECIFIED:
+            return StudyResult(status=StudyResultStatus.NOT_RECORDED)
+        if outcome != study_pb2.StudyResult.BEST_TRIAL_FOUND:
+            raise ValueError(f"Unsupported StudyResult outcome: {outcome}.")
+        if not result_proto.HasField("best_trial"):
+            raise ValueError("StudyResult with BEST_TRIAL_FOUND is missing best_trial.")
+        best = result_proto.best_trial
+        exp_id = _parse_experiment_id(experiment_proto.name)
+        work_unit_id = _parse_best_trial_work_unit_id(best.work_unit, exp_id)
+        work_unit_proto = self._experiment_state_stub.get_work_unit(
+            experiment_state_service_pb2.GetWorkUnitRequest(name=best.work_unit),
+            timeout=_DEFAULT_RPC_TIMEOUT_SECONDS,
+        )
+        return StudyResult(
+            status=StudyResultStatus.BEST_TRIAL_FOUND,
+            best_trial=BestTrial(
+                work_unit_id=work_unit_id,
+                trial_id=str(best.trial_id),
+                objective_value=float(best.objective_value),
+                step=int(best.step),
+                parameters=_extract_study_parameters(
+                    work_unit_proto, experiment_proto.study_config
+                ),
+            ),
+        )
 
     @property
     def work_units(self) -> Mapping[int, xm.ExperimentUnit]:

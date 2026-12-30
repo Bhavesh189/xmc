@@ -524,8 +524,6 @@ describe('ParallelCoordinatesDashboard', () => {
 
     bootstrapTemplate('<xmc-parallel-coordinates-dashboard [xid]="xid()" />', { xid });
     const harness = await getHarness(ParallelCoordinatesDashboardHarness);
-    const comp = getDebugEl(ParallelCoordinatesDashboard)
-      .componentInstance as ParallelCoordinatesDashboard;
 
     triggerChartEvent('click', { componentType: 'series', name: BIG_WID });
     expect(await harness.hasRowClass(0, 'trajectory-row-pinned')).toBe(true);
@@ -542,9 +540,9 @@ describe('ParallelCoordinatesDashboard', () => {
     expect(await harness.getRows()).toHaveLength(3);
     expect(await harness.hasRowClass(0, 'trajectory-row-pinned')).toBe(true);
 
-    comp.refresh();
+    await harness.clickRefresh();
     expect(await harness.hasRowClass(0, 'trajectory-row-pinned')).toBe(true);
-    comp.refresh();
+    await harness.clickRefresh();
     expect(await harness.hasRowClass(0, 'trajectory-row-pinned')).toBe(false);
 
     await harness.dispatchRowEvent(0, 'mouseenter');

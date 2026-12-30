@@ -153,6 +153,7 @@ export default tseslint.config(
     files: [
       '**/*_test.ts',
       '**/*.spec.ts',
+      '**/*.test.ts',
       '**/*.d.ts',
       '**/testing/**',
       '**/mock_*.ts',
@@ -196,6 +197,7 @@ export default tseslint.config(
     ignores: [
       '**/*_test.ts',
       '**/*.spec.ts',
+      '**/*.test.ts',
       '**/*.d.ts',
       '**/testing/**',
       '**/mock_*.ts',
@@ -213,6 +215,18 @@ export default tseslint.config(
             'Identifiers starting with "Mock" or "mock" are not allowed in production files. Move mock classes and data to dedicated testing/mock files, and only reference them in app_config.ts for DI provisioning.',
         },
       ],
+    },
+  },
+  {
+    files: ['**/*.{js,mjs,cjs}'],
+    rules: {
+      'max-lines': ['error', { max: 600, skipBlankLines: true, skipComments: true }],
+    },
+  },
+  {
+    files: ['**/*.test.{js,mjs,cjs}', '**/*_test.{js,mjs,cjs}', '**/*.spec.{js,mjs,cjs}'],
+    rules: {
+      'max-lines': ['error', { max: 1200, skipBlankLines: true, skipComments: true }],
     },
   },
   {

@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//revive:disable:file-length-limit -- OAuth2 middleware and verifier test suite; TODO: split by flow
+
 package oauth2
 
 import (

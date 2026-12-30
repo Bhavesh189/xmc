@@ -129,6 +129,38 @@ A trial that completes without logging the metric keeps its parallel slot for 5 
 marked `INFEASIBLE`, so it contributes no result to the study. See
 [Study Lifecycle](../../../docs/flows/study_lifecycle.md#trial-reporting-dispatch--study-completion).
 
+### Reading the study result
+
+Read `experiment.study_result` to re-fetch a `STUDY` experiment from the Experiment State Server
+and inspect its final outcome (returns `None` on non-study `STANDARD` experiments):
+
+```python
+import xm_cloud
+
+experiment = xm_cloud.get_experiment(experiment_id)
+result = experiment.study_result
+
+if result is None:
+    print("Not a study experiment.")
+elif result.status == xm_cloud.StudyResultStatus.PENDING:
+    print("Study is still running or finalizing.")
+elif result.status == xm_cloud.StudyResultStatus.BEST_TRIAL_FOUND:
+    best = result.best_trial
+    assert best is not None
+    print(
+        f"Best trial {best.trial_id} (work unit {best.work_unit_id}): "
+        f"objective={best.objective_value} at step {best.step}, "
+        f"parameters={dict(best.parameters)}"
+    )
+elif result.status == xm_cloud.StudyResultStatus.NO_ELIGIBLE_TRIAL:
+    print("Study finished with no eligible trial.")
+elif result.status == xm_cloud.StudyResultStatus.NOT_RECORDED:
+    print("Study finished without a recorded result.")
+```
+
+Note: `best.trial_id` is a `str`, matching the XManager on Cloud API (whereas PyVizier's
+`Trial.id` is an `int`).
+
 See [STUDY Experiments](../../../cmd/experiment_state_server/README.md#study-experiments) for the
 full Experiment State Server validation rules on `StudyConfig` and `TrialTemplate`.
 

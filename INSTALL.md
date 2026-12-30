@@ -137,7 +137,8 @@ If your organization maintains a delegated DNS zone (e.g. in [Cloud DNS](https:/
    - UI: `my-dev.example.com`
    - API: `api.my-dev.example.com`
    - gRPC: `grpc.my-dev.example.com`
-3. Map the Gateway's static IP (retrieved during deployment) to these domain names by adding **A records** in the DNS managed zone of your shared domain.
+   - Metrics Ingestion *(optional, only when `gateway_metrics_ingest_enabled: true` / `gateway.metricsIngestEnabled: true`)*: `metrics-ingest.my-dev.example.com`
+3. Map the Gateway's static IP (retrieved during deployment) to these domain names by adding **A records** in the DNS managed zone of your shared domain. If you enable external metrics ingestion for MultiKueue workers, provision the `metrics-ingest.<environment>.<domain>` A record *before* enabling the flag so TLS certificate authorization succeeds without interrupting existing UI/API/gRPC certificates.
 
 ##### Option B: Using Google Cloud-provided Endpoints Domains (`cloud.goog`)
 If you do not have any custom domain or DNS zone, you can use Google Cloud Endpoints to register free public DNS records under Google's managed `cloud.goog` domain.
@@ -146,6 +147,7 @@ The domain names will have the following structure:
 - UI: `<environment>.endpoints.<project_id>.cloud.goog`
 - API: `api.<environment>.endpoints.<project_id>.cloud.goog`
 - gRPC: `grpc.<environment>.endpoints.<project_id>.cloud.goog`
+- Metrics Ingestion *(optional, only when `gateway_metrics_ingest_enabled: true` / `gateway.metricsIngestEnabled: true`)*: `metrics-ingest.<environment>.endpoints.<project_id>.cloud.goog`
 
 To configure this:
 1. In your configuration file (e.g. `xmanager-cloud-deployment.yaml`), set the `domain_name` variable to:
@@ -154,7 +156,7 @@ To configure this:
    ```
    *(Replace `<project_id>` with your Google Cloud Project ID)*
 
-2. After compiling and deploying the core infrastructure to retrieve the Gateway's global static IP address (Step 6 of the deployment process), you must register the three subdomains. Create three YAML configuration files containing the Endpoint configurations:
+2. After compiling and deploying the core infrastructure to retrieve the Gateway's global static IP address (Step 6 of the deployment process), you must register the three required subdomains (and optionally a fourth for external metrics ingestion when `gateway_metrics_ingest_enabled: true` / `gateway.metricsIngestEnabled: true`). Create YAML configuration files containing the Endpoint configurations:
 
    **`ui-dns.yaml`**:
    ```yaml
@@ -198,11 +200,27 @@ To configure this:
    paths: {}
    ```
 
+   **`metrics-ingest-dns.yaml`** *(optional — only needed when `gateway_metrics_ingest_enabled: true` / `gateway.metricsIngestEnabled: true`)*:
+   ```yaml
+   swagger: "2.0"
+   info:
+     description: "Metrics Ingestion DNS for XMC"
+     title: "XMC Metrics Ingestion DNS"
+     version: "1.0.0"
+   host: "metrics-ingest.<environment>.endpoints.<project_id>.cloud.goog"
+   x-google-endpoints:
+   - name: "metrics-ingest.<environment>.endpoints.<project_id>.cloud.goog"
+     target: "<gateway_external_ip>"
+   paths: {}
+   ```
+
 3. Deploy these service configurations to Google Cloud Endpoints:
    ```bash
    gcloud endpoints services deploy ui-dns.yaml
    gcloud endpoints services deploy api-dns.yaml
    gcloud endpoints services deploy grpc-dns.yaml
+   # Optional: only when enabling external metrics ingestion
+   gcloud endpoints services deploy metrics-ingest-dns.yaml
    ```
    *Note: Creating these Endpoints automatically registers public DNS A records pointing to `<gateway_external_ip>` under the `cloud.goog` zone.*
 
@@ -455,6 +473,7 @@ For direct control over your infrastructure:
    | `health-service-account` | `healthService.gcpServiceAccount` | Health Service GSA | Enabled by default (`healthServiceDeployment.enabled: true`). Needs `roles/spanner.databaseUser` on `ess` and `xid` when using Spanner. |
    | `log-monitor-service-account` | `logMonitor.gcpServiceAccount` | Log Monitor GSA | Enabled by default (`logMonitorDeployment.enabled: true`). Needs `roles/spanner.databaseUser` on `ess` when using Spanner. |
    | `xmc-study-controller` | `parameters.studyControllerServiceAccount` (`xmc-profile`) | Study Controller GSA | Only required when enabling the optional `hpo` component in `stable-2026b`. |
+   | `ingestion-gateway-service-account` | `parameters.gcpServiceAccount` (`xmc-profile`) | Ingestion Gateway GSA (`xmc-ig-sa`, `project_roles: []`) | Only required when enabling `secretsCsiEnabled: true` on `ingestion-gateway` in `stable-2026b` (with `secrets.csi.enabled: true` in `deploy/helm`; the stock CTK blueprint does not turn `secrets.csi.enabled` on). Grant this GSA `roles/secretmanager.secretAccessor` only on the JWT Secret Manager secret (`secrets.csi.jwtSecretName`) so `gcp-jwt-secret-provider` can mount `jwt-secret`. |
 
    Bind every service account enabled by default before installing the chart:
 

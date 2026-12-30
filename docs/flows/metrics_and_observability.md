@@ -104,10 +104,17 @@ Redpanda is the default backend but not the only one: `-message_bus pubsub` publ
 Pub/Sub topic instead, using the same composite key for ordering. The rest of this section
 describes the Redpanda path, which is what the ClickHouse consumer below expects.
 
-The Gateway is deliberately unreachable from outside the cluster — a `ClusterIP` service behind a
-`NetworkPolicy` (`ingestion-gateway-network-policy`), with no `HTTPRoute`. Its clients are pods
-labeled `xmc.google.com/metrics-client: "true"` running in queue namespaces labeled
+By default, the Gateway is unreachable from outside the cluster — a `ClusterIP` service behind a
+`NetworkPolicy` (`ingestion-gateway-network-policy`), with no `HTTPRoute`. Its in-cluster clients are
+pods labeled `xmc.google.com/metrics-client: "true"` running in queue namespaces labeled
 `xmc.google.com/metrics-client-namespace: "true"` (or in the gateway's own namespace).
+
+For remote MultiKueue worker pods across separate VPCs or GCP projects, the `stable-2026b` profile
+provides an opt-in external `HTTPRoute` (`metrics-ingest-route`, gated on `gatewayEnabled=true`,
+`requireAuth=true`, and a non-empty `gatewayHostname`) backed by `ingestion-gateway-external-service`
+(selecting only pods with `xmc.google.com/metrics-auth: "true"`), a `HealthCheckPolicy` on `/readyz`,
+and an additive `NetworkPolicy` for load balancer proxies. Remote workers push metrics over HTTPS by
+setting `XMC_GATEWAY_URL=https://metrics-ingest.<env>.<domain>` and `XMC_API_KEY=<cli-jwt-token>`.
 
 ### 1.3 Storage — Redpanda to ClickHouse
 

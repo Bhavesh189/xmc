@@ -11,6 +11,39 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+.study-dashboard-container {
+  min-width: 0;
+  width: 100%;
+}
+.parallel-chart-scroll {
+  width: 100%;
+  overflow-x: auto;
+}
+.parallel-chart-canvas {
+  min-width: 520px;
+}
+.bar-row {
+  min-width: 0;
+  padding: 0 12px;
+}
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+}
+.refresh-btn {
+  margin-left: auto;
+  flex-shrink: 0;
+}
+.trajectories-table {
+  th.mat-mdc-header-cell,
+  td.mat-mdc-cell {
+    white-space: nowrap;
+  }
+}
 .pin-col {
   width: 56px;
   white-space: nowrap;
@@ -36,4 +69,17 @@
 .trajectory-row-pinned {
   background: #e8f0fe;
   box-shadow: inset 4px 0 0 #174ea6;
+}
+@media (max-width: 960px) {
+  .bar-row {
+    gap: 6px;
+    padding: 0 8px;
+  }
+  .trajectories-table-scroll {
+    overflow-x: auto;
+    max-width: 100%;
+  }
+  .paginator {
+    justify-content: flex-start;
+  }
 }

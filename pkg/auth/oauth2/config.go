@@ -40,10 +40,10 @@ func DevAuthCompiledIn() bool { return devAuthCompiledIn }
 // EnvOIDCIssuerURL is the environment variable name for the OIDC issuer URL.
 const EnvOIDCIssuerURL = "OIDC_ISSUER_URL"
 
-// minJWTSecretLen is the minimum length (bytes) required for JWT_SECRET when
+// MinJWTSecretLen is the minimum length (bytes) required for JWT_SECRET when
 // authentication is enabled, so operators cannot configure a weak, easily
 // brute-forced HS256 signing key. 32 bytes matches the HS256 output size.
-const minJWTSecretLen = 32
+const MinJWTSecretLen = 32
 
 const defaultSessionTTL = time.Hour
 
@@ -283,7 +283,30 @@ func validateAuthModes(mockAuth, disableAuth bool) error {
 	return nil
 }
 
+// LoadJWTSecretFromEnv reads JWT_SECRET (or JWT_SECRET_FILE) from the environment.
+// When required is true, an empty secret is rejected; whenever a non-empty secret is
+// loaded, it must be at least MinJWTSecretLen bytes long.
+func LoadJWTSecretFromEnv(required bool) (string, error) {
+	jwtSecret, err := getEnvOrFile("JWT_SECRET", "")
+	if err != nil {
+		return "", fmt.Errorf("failed to load JWT_SECRET: %w", err)
+	}
+	if jwtSecret == "" {
+		if required {
+			return "", fmt.Errorf("jwt_secret must be set (via JWT_SECRET or JWT_SECRET_FILE) when authentication is enabled")
+		}
+		return "", nil
+	}
+	if len(jwtSecret) < MinJWTSecretLen {
+		return "", fmt.Errorf("jwt_secret must be at least %d bytes when authentication is enabled", MinJWTSecretLen)
+	}
+	return jwtSecret, nil
+}
+
 func loadJWTSecret(mockAuth, disableAuth bool) (string, error) {
+	if !mockAuth && !disableAuth {
+		return LoadJWTSecretFromEnv(true)
+	}
 	jwtSecret, err := getEnvOrFile("JWT_SECRET", "")
 	if err != nil {
 		return "", fmt.Errorf("failed to load JWT_SECRET: %w", err)
@@ -291,14 +314,8 @@ func loadJWTSecret(mockAuth, disableAuth bool) (string, error) {
 	if jwtSecret == "" {
 		// validateAuthModes guarantees both modes are false in binaries without the mockauth tag,
 		// so the dev-only fallback is only reachable where devOnlyJWTSecret is compiled in.
-		if mockAuth || disableAuth {
-			logging.Warn(context.Background(), "Non-production auth active: using ephemeral dev-only JWT secret", "mock_auth", mockAuth, "disable_authentication", disableAuth)
-			return devOnlyJWTSecret, nil
-		}
-		return "", fmt.Errorf("jwt_secret must be set (via JWT_SECRET or JWT_SECRET_FILE) when authentication is enabled")
-	}
-	if !mockAuth && !disableAuth && len(jwtSecret) < minJWTSecretLen {
-		return "", fmt.Errorf("jwt_secret must be at least %d bytes when authentication is enabled", minJWTSecretLen)
+		logging.Warn(context.Background(), "Non-production auth active: using ephemeral dev-only JWT secret", "mock_auth", mockAuth, "disable_authentication", disableAuth)
+		return devOnlyJWTSecret, nil
 	}
 	return jwtSecret, nil
 }

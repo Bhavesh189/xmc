@@ -55,6 +55,11 @@ func generateSessionTokenAt(email, name, picture string, expiry time.Duration, s
 	return jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString(secretKey)
 }
 
+// GenerateCLISessionToken issues a new signed JWT session token scoped to CLIAudience.
+func GenerateCLISessionToken(email, name, jti string, expiry time.Duration, secretKey []byte) (string, error) {
+	return generateCLISessionTokenAt(email, name, jti, expiry, secretKey, time.Now())
+}
+
 // generateCLISessionTokenAt issues the CLI session token: CLIAudience, `sub` set to the email and
 // `jti` set so the token can be identified in logs.
 func generateCLISessionTokenAt(email, name, jti string, expiry time.Duration, secretKey []byte, now time.Time) (string, error) {

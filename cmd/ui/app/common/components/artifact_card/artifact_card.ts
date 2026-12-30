@@ -21,8 +21,12 @@ import { MatIconModule } from '@angular/material/icon';
 import { RouterLink } from '@angular/router';
 
 import {
+  ChartArtifactStatus,
+  chartStatusName,
+  extractChartExperimentId,
   getArtifactDisplayProperties,
   hasPayloadContent,
+  isStudyParallelCoordinatesArtifact,
 } from 'app/common/artifacts/artifact_mapper';
 import { PayloadType, TypedArtifact } from 'app/common/artifacts/interfaces';
 import { SafeUrlPipe, SplitPipe } from 'app/common/pipes/pipes';
@@ -31,7 +35,31 @@ import { parseWorkUnitName } from 'app/common/resource_name_extractor';
 import { Tag } from '../tag/tag';
 
 const SHORT_NOTE_MAX_LENGTH = 40;
-export const ADDITIONAL_INFO_COLLAPSE_THRESHOLD = 200;
+const ADDITIONAL_INFO_COLLAPSE_THRESHOLD = 200;
+
+interface ChartStatusDisplay {
+  readonly label: string;
+  readonly cssClass: string;
+  readonly icon: string;
+}
+
+const CHART_STATUS_DISPLAY: Readonly<Partial<Record<ChartArtifactStatus, ChartStatusDisplay>>> = {
+  PROVISIONING: {
+    label: 'Provisioning',
+    cssClass: 'chart-status-chip chart-status-provisioning',
+    icon: 'hourglass_empty',
+  },
+  SUCCESS: {
+    label: 'Ready',
+    cssClass: 'chart-status-chip chart-status-success',
+    icon: 'check_circle',
+  },
+  FAILED: {
+    label: 'Failed',
+    cssClass: 'chart-status-chip chart-status-failed',
+    icon: 'error',
+  },
+};
 
 /**
  * Component for displaying a single artifact card.
@@ -95,4 +123,26 @@ export class ArtifactCard {
   });
 
   protected readonly hasPayloadContent = computed(() => hasPayloadContent(this.artifact()));
+
+  protected readonly chartStatus = computed<ChartStatusDisplay | null>(() => {
+    const art = this.artifact();
+    if (art.type !== PayloadType.CHART) return null;
+    const status = chartStatusName(art.payload.status);
+    return status ? (CHART_STATUS_DISPLAY[status] ?? null) : null;
+  });
+
+  protected readonly chartErrorMessage = computed<string | null>(() => {
+    const art = this.artifact();
+    if (art.type !== PayloadType.CHART || chartStatusName(art.payload.status) !== 'FAILED') {
+      return null;
+    }
+    return art.payload.errorMessage || 'Chart provisioning failed.';
+  });
+
+  protected readonly studyWorkUnitsLink = computed<readonly string[] | null>(() => {
+    const art = this.artifact();
+    if (art.type !== PayloadType.CHART || !isStudyParallelCoordinatesArtifact(art)) return null;
+    const xid = extractChartExperimentId(art);
+    return xid ? ['/experiments', xid] : null;
+  });
 }

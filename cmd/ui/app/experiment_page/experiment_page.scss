@@ -13,8 +13,6 @@
 // limitations under the License.
 @use 'consts' as *;
 
-$max-page-width: 1500px;
-
 :host {
   @include page-layout;
   max-width: 100%;
@@ -150,8 +148,7 @@ mat-card {
   background-color: #ffffff;
 }
 
-.experiment-tabs-section,
-.experiment-tabs-card {
+.experiment-tabs-section {
   border: 1px solid var(--mat-sys-outline-variant, #dadce0);
   box-shadow: none;
 
@@ -165,4 +162,14 @@ mat-card {
   grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
   gap: 16px;
   padding: 16px 16px 0;
+}
+
+@media (max-width: 960px) {
+  :host {
+    padding: 16px;
+  }
+  .experiment-title-container,
+  .experiment-summary-container {
+    flex-wrap: wrap;
+  }
 }

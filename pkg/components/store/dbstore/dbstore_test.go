@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//revive:disable:file-length-limit -- dbstore persistence test suite; TODO: split by entity
+
 package dbstore_test
 
 import (
