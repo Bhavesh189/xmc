@@ -68,7 +68,7 @@ type ListParams struct {
 // CombinedFilter returns the effective filter: the trusted BaseFilter
 // ANDed with the already-normalized user filter. Either side may be
 // empty.
-func (p ListParams) CombinedFilter(normalizedUserFilter string) string {
+func (p *ListParams) CombinedFilter(normalizedUserFilter string) string {
 	switch {
 	case p.BaseFilter == "":
 		return normalizedUserFilter

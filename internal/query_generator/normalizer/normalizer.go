@@ -128,8 +128,9 @@ func fixValue(t Token, primType filtervisitor.PrimType) string {
 			// syntax (e.g. xid = "1) OR xid != 0 OR (xid = 2").
 			// Non-integer text stays quoted so the parser rejects
 			// it for an integer field.
-			if _, err := strconv.ParseInt(strings.TrimSpace(t.Literal), 10, 64); err == nil {
-				return strings.TrimSpace(t.Literal)
+			trimmed := strings.TrimSpace(t.Literal)
+			if _, err := strconv.ParseInt(trimmed, 10, 64); err == nil {
+				return trimmed
 			}
 			return t.Raw
 		}
